@@ -63,7 +63,7 @@ use crate::service_loop::{ServiceEvent, ServiceLoop, service_status_text};
 use crate::store::programs::{ActivationStatus, StoreActivation, StoredProgram};
 use crate::store::{ServiceStore, StoreRecord, StoreRecordKind, StoreStatus};
 use crate::store_path::{RETIRED_STORE_MESSAGE, resolve_actor_identity, uses_retired_service};
-use crate::upgrade::bundle::bundle_from_path;
+use crate::upgrade::bundle::{attach_migration_file, bundle_from_path};
 use crate::upgrade::compile::{CompileJob, CompilePoll, compile_image_sync_for};
 use crate::upgrade::{
     UpgradeChildren, UpgradeImage, UpgradeReport, compare_programs, program_metadata,
@@ -84,6 +84,7 @@ pub struct ServeOptions<'a> {
     pub upgrade: bool,
     pub adopt: bool,
     pub migration: Option<&'a str>,
+    pub migrate_file: Option<&'a [u8]>,
     pub unconfined: bool,
     pub limits: Limits,
     pub executable: PathBuf,
@@ -489,6 +490,7 @@ pub fn open_or_upgrade_durable_service(
         let _ = write!(errors, "{}", report.to_text());
         return Err(1);
     };
+    report.candidate = Some(cand_img.program.source);
 
     if changed && let Some(ref prev_prog) = recorded {
         let old_meta = program_metadata(prev_prog);
@@ -545,9 +547,10 @@ pub fn open_or_upgrade_durable_service(
                 let _ = write!(errors, "{}", report.to_text());
                 return Err(1);
             };
+            let (mig_img, mig_svc) = cand_img.migration_target();
             let Some(migrated) = run_migration_state(
-                &cand_img.image,
-                cand_img.service,
+                mig_img,
+                mig_svc,
                 spec.migration,
                 None,
                 &head_snap.bytes,
@@ -655,9 +658,10 @@ pub fn open_or_upgrade_durable_service(
                 .get(old_svc.service_def().state_type)
                 .name
                 .as_deref();
+            let (mig_img, mig_svc) = cand_img.migration_target();
             let Some(migrated) = run_migration_state(
-                &cand_img.image,
-                cand_img.service,
+                mig_img,
+                mig_svc,
                 spec.migration,
                 old_state_type_name,
                 old_svc.encoded_state(),
@@ -905,44 +909,42 @@ pub fn run_serve_service(
         return 1;
     }
 
-    if let Err(reason) = crate::store_path::refuse_legacy_actor_store(opts.data_dir) {
+    if let Err(reason) = crate::store_path::validate_data_dir(opts.data_dir) {
         emit_diag(errors, ErrorCode::ToolServiceStart, &reason);
         return 1;
-    }
-
-    match std::fs::metadata(opts.data_dir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => {
-            emit_diag(
-                errors,
-                ErrorCode::ToolServiceStart,
-                &format!(
-                    "mo serve can't use the data folder {}: Not a directory",
-                    opts.data_dir.display()
-                ),
-            );
-            return 1;
-        }
-        Err(e) => {
-            emit_diag(
-                errors,
-                ErrorCode::ToolServiceStart,
-                &format!(
-                    "mo serve can't use the data folder {}: {}",
-                    opts.data_dir.display(),
-                    io_err_short(&e)
-                ),
-            );
-            return 1;
-        }
     }
 
     let mut candidate_bundle: Option<(Vec<u8>, [u8; 32])> = None;
     if let Some(entry_raw) = opts.entry_file {
         let mut sources = SourceMap::new();
         let mut diags = DiagBag::new();
-        match bundle_from_path(entry_raw, opts.library, true, &mut diags, &mut sources) {
-            Some(pair) => candidate_bundle = Some(pair),
+        match bundle_from_path(
+            entry_raw,
+            opts.library,
+            opts.migrate_file.is_none(),
+            &mut diags,
+            &mut sources,
+        ) {
+            Some(mut pair) => {
+                if let Some(mf) = opts.migrate_file {
+                    match attach_migration_file(&pair.0, mf, &mut diags, &mut sources) {
+                        Some(attached) => pair = attached,
+                        None => {
+                            if diags.has_any() {
+                                emit_diag_bag(errors, &sources, &mut diags);
+                            } else {
+                                emit_diag(
+                                    errors,
+                                    ErrorCode::ToolServiceStart,
+                                    "mo serve could not bundle the migration file",
+                                );
+                            }
+                            return 1;
+                        }
+                    }
+                }
+                candidate_bundle = Some(pair);
+            }
             None => {
                 if diags.has_any() {
                     emit_diag_bag(errors, &sources, &mut diags);
@@ -1237,14 +1239,5 @@ fn run_startup_check_child(
                 Err(e) => return Err(e),
             },
         }
-    }
-}
-
-fn io_err_short(e: &std::io::Error) -> &'static str {
-    match e.kind() {
-        std::io::ErrorKind::NotFound => "No such file or directory",
-        std::io::ErrorKind::PermissionDenied => "Permission denied",
-        std::io::ErrorKind::NotADirectory => "Not a directory",
-        _ => "I/O error",
     }
 }

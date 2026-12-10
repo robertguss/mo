@@ -93,7 +93,12 @@ pub(crate) fn inspect_bundle_actor_records(
             .files
             .iter()
             .filter(|f| f.path == parsed.entry)
-            .chain(parsed.files.iter().filter(|f| f.path != parsed.entry))
+            .chain(parsed.files.iter().filter(|f| {
+                f.path != parsed.entry
+                    && !f
+                        .path
+                        .starts_with(crate::binary::bundle::MIGRATE_FILE_PREFIX)
+            }))
         {
             sources
                 .add_bytes(f.path.as_bytes().to_vec(), f.content.clone())
@@ -115,7 +120,11 @@ pub(crate) fn inspect_bundle_actor_records(
     let mut actors = Vec::new();
     let mut entry_has_main = false;
     for f in &parsed.files {
-        if f.path == "mo.lock" || f.path.ends_with("/mo.lock") {
+        if f.path == "mo.lock"
+            || f.path.ends_with("/mo.lock")
+            || f.path
+                .starts_with(crate::binary::bundle::MIGRATE_FILE_PREFIX)
+        {
             continue;
         }
         let mut sources = SourceMap::new();
@@ -230,6 +239,33 @@ pub(crate) fn refuse_legacy_actor_store(data_dir: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+pub(crate) fn validate_data_dir(data_dir: &Path) -> Result<(), String> {
+    refuse_legacy_actor_store(data_dir)?;
+    match std::fs::metadata(data_dir) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(format!(
+            "mo serve can't use the data folder {}: Not a directory",
+            data_dir.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "mo serve can't use the data folder {}: No such file or directory (create it first with `mkdir -p {}`; mo serve does not auto-create --data)",
+            data_dir.display(),
+            data_dir.display()
+        )),
+        Err(e) => {
+            let short = match e.kind() {
+                std::io::ErrorKind::PermissionDenied => "Permission denied",
+                std::io::ErrorKind::NotADirectory => "Not a directory",
+                _ => "I/O error",
+            };
+            Err(format!(
+                "mo serve can't use the data folder {}: {short}",
+                data_dir.display()
+            ))
+        }
+    }
 }
 
 fn parse_store_identity_actor_name(

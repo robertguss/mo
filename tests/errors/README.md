@@ -77,6 +77,12 @@ E0103 before upgrade compilation succeeds (reported as E1419 by admission).
 The source refusal is covered by the upgrade driver; it is not a runtime E1427
 message test. Revisit this exemption if computed timer intervals become legal.
 
+E0101 (`ErrorCode::ServiceStateResult`) became unreachable when read-only actor
+`calls` were permitted to return `State` or `Result(State, E)` directly (timers
+are distinguished by `every` clauses, and wire visibility remains checked by
+`E0105`). Revisit this exemption if bare-state callable results are ever
+restricted again.
+
 E0102 (the service token environment-variable check) became unreachable once
 standalone `service ... end` blocks and their `token from env` clauses were
 retired; durable actors expose authentication through `api` `auth` / `wrap`

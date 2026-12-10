@@ -58,6 +58,17 @@ pub struct UpgradeImage {
     pub service: u32,
     pub program: StoredProgram,
     pub schema_synthesized: bool,
+    pub migration_image: Option<(Image, u32)>,
+}
+
+impl UpgradeImage {
+    #[must_use]
+    pub fn migration_target(&self) -> (&Image, u32) {
+        match &self.migration_image {
+            Some((img, svc)) => (img, *svc),
+            None => (&self.image, self.service),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -6,6 +6,7 @@ use mo_def::limits::{
 use super::{read_u32_le, sha256_bytes};
 
 pub const BUNDLE_MAGIC: &[u8; 5] = b"MOSB\x01";
+pub const MIGRATE_FILE_PREFIX: &str = ".mo/migrate/";
 
 const MAX_MANIFESTS: u64 = MO_LIMIT_DEPENDENCIES + 1;
 
@@ -198,4 +199,34 @@ pub fn read_bundle(bytes: &[u8]) -> Option<SourceBundle> {
 #[must_use]
 pub fn validate_bundle(bytes: &[u8]) -> Option<[u8; 32]> {
     read_bundle(bytes).map(|b| b.digest)
+}
+
+#[must_use]
+pub fn bundle_has_migration_files(bytes: &[u8]) -> bool {
+    read_bundle(bytes).is_some_and(|b| {
+        b.files
+            .iter()
+            .any(|f| f.path.starts_with(MIGRATE_FILE_PREFIX))
+    })
+}
+
+#[must_use]
+pub fn strip_migration_files(bytes: &[u8]) -> Option<(Vec<u8>, [u8; 32])> {
+    let parsed = read_bundle(bytes)?;
+    if parsed.entry.starts_with(MIGRATE_FILE_PREFIX) {
+        return None;
+    }
+    if !parsed
+        .files
+        .iter()
+        .any(|f| f.path.starts_with(MIGRATE_FILE_PREFIX))
+    {
+        return Some((bytes.to_vec(), parsed.digest));
+    }
+    let kept: Vec<BundleFile> = parsed
+        .files
+        .into_iter()
+        .filter(|f| !f.path.starts_with(MIGRATE_FILE_PREFIX))
+        .collect();
+    write_bundle(&parsed.entry, &kept)
 }

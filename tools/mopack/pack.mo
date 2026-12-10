@@ -358,7 +358,7 @@ fn pack_folder(
   prefix = if target_dir == ".": "" else: "#{target_dir}/"
   var loaded: List((Text, Bytes)) = []
   for entry in walked
-    if entry.kind == File
+    if entry.kind == EntryKind.File
       full = "#{prefix}#{entry.name}"
       rel = canonical_path(entry.name)
       if not excluded?(rel, cfg.exclude) and

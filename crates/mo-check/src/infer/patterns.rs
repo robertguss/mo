@@ -952,6 +952,12 @@ impl<'a> InferState<'a> {
             }
             never = never && body.never;
         }
+        if never && expected.is_none() {
+            let root = self.root(result_ty);
+            if self.terms[root.index()].variable {
+                self.terms[root.index()].diverging = true;
+            }
+        }
         if let Some(gid) = emitted.graph {
             self.emitted[gid.index()].operands.truncate(operand);
         }
@@ -1081,15 +1087,14 @@ impl<'a> InferState<'a> {
             never = never && br.never;
         }
         if never {
-            result_ty = match expected {
-                Some(e) => e,
-                None => {
-                    let Some(u) = self.native("Unit", 0) else {
-                        return InferValue::none();
-                    };
-                    u
+            if let Some(e) = expected {
+                result_ty = e;
+            } else {
+                let root = self.root(result_ty);
+                if self.terms[root.index()].variable {
+                    self.terms[root.index()].diverging = true;
                 }
-            };
+            }
         }
         emitted.ty = Some(result_ty);
         emitted.never = never;

@@ -1,4 +1,5 @@
 # code, the unit test that pins it, why no source program raises it
+E0101	tests/errors/README.md	UNREACHABLE: read-only actor calls may return State or Result(State, E) directly; timers are distinguished by every clauses
 E0102	tests/errors/README.md	UNREACHABLE: standalone service token clauses were retired when durable actor unified with api auth/wrap
 E1012	crates/mo-def/src/lib.rs	registry only: generic instantiation depth is reported as E1153 by lowering, so no program raises E1012
 E1014	crates/mo-codegen/src/tests.rs	needs a function over 262144 instructions or a bytecode file over 256 MiB, which the Core path limit (E1153) and source limits stop first

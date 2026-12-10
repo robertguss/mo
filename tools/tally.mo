@@ -70,7 +70,7 @@ fn main(args: Args, console: Console, files: ReadFiles) : Int
   var passed = 0
   var ran = 0
   for session in sessions
-    continue if session.kind != Folder
+    continue if session.kind != EntryKind.Folder
     folder = "#{root}/#{session.name}"
     run_names = case files.entries(folder)
       Ok(entries): run_folders(entries)
@@ -106,9 +106,8 @@ end
 
 ## The names of the run folders among a session's entries, in the order of their numbers.
 fn run_folders(entries: List(Entry)) : List(Text)
-  entries.filter(fn(entry) entry.kind == Folder and run_number(entry.name) != None end).map(
-    fn(entry) entry.name end
-  ).sort_by(fn(name) run_number(name) or 0 end)
+  entries.filter(fn(entry) entry.kind == EntryKind.Folder and run_number(entry.name) != None end)
+    .map(fn(entry) entry.name end).sort_by(fn(name) run_number(name) or 0 end)
 end
 
 ## The number of a run folder's name: three digits or more.

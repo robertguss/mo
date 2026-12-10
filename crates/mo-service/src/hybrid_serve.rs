@@ -34,7 +34,7 @@ use crate::store_path::{
     inspect_bundle_actors, list_probe_store_paths, refuse_legacy_actor_store,
     resolve_durable_actor_stores_wait, validate_actor_name,
 };
-use crate::upgrade::bundle::{bundle_from_path, compile_bundle_for};
+use crate::upgrade::bundle::{attach_migration_file, bundle_from_path, compile_bundle_for};
 
 const UNICODE_METRICS: DisplayMetrics = DisplayMetrics {
     next_grapheme: mo_prim::unicode16::next_grapheme_bytes,
@@ -53,6 +53,7 @@ pub struct HybridServeOptions<'a> {
     pub upgrade: bool,
     pub adopt: bool,
     pub migration: Option<&'a str>,
+    pub migrate_file: Option<&'a [u8]>,
     pub unconfined: bool,
     pub limits: Limits,
     pub schedulers: Option<usize>,
@@ -621,6 +622,7 @@ fn format_diags_to_string(sources: &SourceMap, diags: &mut DiagBag) -> String {
 
 struct InitialBundle {
     candidate: Option<(Vec<u8>, [u8; 32])>,
+    migration_candidate: Option<(Vec<u8>, [u8; 32])>,
     bundle: Vec<u8>,
     old_bundle: Option<Vec<u8>>,
     context: Option<Vec<u8>>,
@@ -633,13 +635,29 @@ fn load_initial_bundle(
     if let Some(entry_raw) = opts.entry_file {
         let mut sources = SourceMap::new();
         let mut diags = DiagBag::new();
-        let Some((bundle, digest)) =
-            bundle_from_path(entry_raw, opts.library, true, &mut diags, &mut sources)
-        else {
+        let Some((bundle, digest)) = bundle_from_path(
+            entry_raw,
+            opts.library,
+            opts.migrate_file.is_none(),
+            &mut diags,
+            &mut sources,
+        ) else {
             let text = format_diags_to_string(&sources, &mut diags);
             let _ = write!(errors, "{text}");
             let _ = errors.flush();
             return Err(1);
+        };
+        let migration_candidate = if let Some(mf) = opts.migrate_file {
+            let Some(attached) = attach_migration_file(&bundle, mf, &mut diags, &mut sources)
+            else {
+                let text = format_diags_to_string(&sources, &mut diags);
+                let _ = write!(errors, "{text}");
+                let _ = errors.flush();
+                return Err(1);
+            };
+            Some(attached)
+        } else {
+            None
         };
         let mut old_bundle = None;
         let mut context = None;
@@ -678,6 +696,7 @@ fn load_initial_bundle(
         }
         return Ok(InitialBundle {
             candidate: Some((bundle.clone(), digest)),
+            migration_candidate,
             bundle,
             old_bundle,
             context,
@@ -702,6 +721,7 @@ fn load_initial_bundle(
     match read_store_identity_wait(first_path, true) {
         Ok((_, Some(prog))) => Ok(InitialBundle {
             candidate: None,
+            migration_candidate: None,
             bundle: prog.bundle,
             old_bundle: None,
             context: (!prog.context.is_empty()).then_some(prog.context),
@@ -972,32 +992,14 @@ pub fn run_serve_hybrid(
         );
         return 1;
     }
-    if let Err(reason) = refuse_legacy_actor_store(opts.data_dir) {
+    if let Err(reason) = crate::store_path::validate_data_dir(opts.data_dir) {
         let _ = writeln!(errors, "error E1409: {reason}");
         return 1;
-    }
-    match std::fs::metadata(opts.data_dir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => {
-            let _ = writeln!(
-                errors,
-                "error E1409: mo serve can't use the data folder {}: Not a directory",
-                opts.data_dir.display()
-            );
-            return 1;
-        }
-        Err(e) => {
-            let _ = writeln!(
-                errors,
-                "error E1409: mo serve can't use the data folder {}: {e}",
-                opts.data_dir.display()
-            );
-            return 1;
-        }
     }
 
     let InitialBundle {
         candidate: candidate_bundle,
+        migration_candidate,
         bundle: initial_bundle,
         old_bundle,
         context: initial_context,
@@ -1010,11 +1012,26 @@ pub fn run_serve_hybrid(
         inspect_bundle_actors(&initial_bundle).and_then(|(_, names)| names.into_iter().next());
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
+    let init_old = opts
+        .migrate_file
+        .is_none()
+        .then_some(old_bundle.as_deref())
+        .flatten();
+    let init_mig = opts
+        .migrate_file
+        .is_none()
+        .then_some(opts.migration)
+        .flatten();
+    let init_ctx = opts
+        .migrate_file
+        .is_none()
+        .then_some(initial_context.as_deref())
+        .flatten();
     let Some(compiled) = compile_bundle_for(
         &initial_bundle,
-        old_bundle.as_deref(),
-        opts.migration,
-        initial_context.as_deref(),
+        init_old,
+        init_mig,
+        init_ctx,
         opts.library,
         opts.build_digest,
         first_actor_name.as_deref(),
@@ -1096,10 +1113,15 @@ pub fn run_serve_hybrid(
                 || m.rsplit_once('.')
                     .is_some_and(|(mod_part, _)| mod_part == module_name || mod_part == name)
         });
+        let actor_candidate = if actor_mig.is_some() && migration_candidate.is_some() {
+            migration_candidate.clone()
+        } else {
+            candidate_bundle.clone()
+        };
         let cfg = DurableActorStartConfig {
             bundle_spec: OwnedDurableBundleSpec {
                 engine: opts.engine,
-                candidate: candidate_bundle.clone(),
+                candidate: actor_candidate,
                 initial_context: initial_context.clone(),
                 actor: selector.clone(),
                 db_path,

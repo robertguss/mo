@@ -7,10 +7,10 @@ fn main(console: Console, files: Files)
     Ok(entries):
       for entry in entries
         kind = case entry.kind
-          File: "file"
-          Folder: "folder"
-          Link: "link"
-          Other: "other"
+          EntryKind.File: "file"
+          EntryKind.Folder: "folder"
+          EntryKind.Link: "link"
+          EntryKind.Other: "other"
         end
         console.print("#{entry.name} #{kind}")
       end

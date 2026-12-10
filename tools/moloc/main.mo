@@ -216,13 +216,13 @@ fn scan_path(files: ReadFiles, target: Text) : Result(List(LangSummary), FileErr
       Ok(walked):
         prefix = if target == ".": "" else: "#{target}/"
         walked.filter_map(fn(e)
-          if e.kind == File: Some("#{prefix}#{e.name}") else: None
+          if e.kind == EntryKind.File: Some("#{prefix}#{e.name}") else: None
         end)
-      Error(Failed(path: _, reason: "not a folder")): [target]
+      Error(FileError.Failed(path: _, reason: "not a folder")): [target]
       Error(e): return Error(e)
     end
   else
-    return Error(NotFound(path: target))
+    return Error(FileError.NotFound(path: target))
   end
 
   var by_lang = {}
@@ -246,7 +246,7 @@ fn scan_path(files: ReadFiles, target: Text) : Result(List(LangSummary), FileErr
                 code: prev.code + c.code
               )
             )
-          Error(NotText(path: _)): Unit
+          Error(FileError.NotText(path: _)): Unit
           Error(e): return Error(e)
         end
       None: Unit

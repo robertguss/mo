@@ -175,9 +175,9 @@ def runner(binary):
             ("fn main() : Result(Int, FileError)\nOk(0)\nend", 0, b"", b""),
             ("fn main() : Result(Int, FileError)\nOk(2)\nend", 2, b"", b""),
             ("fn main() : Result(Int, FileError)\nOk(255)\nend", 255, b"", b""),
-            ('fn main() : Result(Unit, FileError)\nError(NotFound(path: "notes.txt"))\nend',
+            ('fn main() : Result(Unit, FileError)\nError(FileError.NotFound(path: "notes.txt"))\nend',
              1, b"", b"notes.txt: no such file\n"),
-            ('fn main() : Result(Int, FileError)\nError(NotFound(path: "notes.txt"))\nend',
+            ('fn main() : Result(Int, FileError)\nError(FileError.NotFound(path: "notes.txt"))\nend',
              1, b"", b"notes.txt: no such file\n"),
             ('enum Problem\nBadInput(Text)\nend\n'
              'fn to_text(p: Problem) : Text\ncase p\nBadInput(msg): "bad: #{msg}"\nend\nend\n'
@@ -288,7 +288,7 @@ def runner(binary):
         root_prog.write_text(
             'module RootCheck\n'
             'fn main(files: Files, sqlite: Sqlite, console: Console) : Int\n'
-            '  if not (files.read_text("../caller-cwd/secret.txt") is Error(NotAllowed(path: _)))\n'
+            '  if not (files.read_text("../caller-cwd/secret.txt") is Error(FileError.NotAllowed(path: _)))\n'
             '    return 11\n'
             '  end\n'
             '  if not (sqlite.open("../caller-cwd/bad.sqlite") is Error(Sqlite.OutsideFolder(path: _)))\n'

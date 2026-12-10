@@ -101,60 +101,35 @@ def service_commands(binary):
         result = run(test_helper(binary, "test-cli"), ['--run-bytecode', str(emitted)], 0)
         assert result.stdout == b'[9]\n' and not result.stderr
 
-        bare = (root / 'tests/errors/e0101/main.mo').read_text()
         path = main
-        path.write_text(bare.replace('expose increment\n', ''))
-        before = path.read_bytes()
-        items = records(run(binary, ['check', '--json', str(path)], 1), 'check')
-        assert len(items) == 3 and items[1]['code'] == 'E0101', items
-        diagnostic = items[1]
-        assert diagnostic['headline'] == 'a service tool returns only its state'
-        assert diagnostic['primary']['label'] == \
-            'a timer returns this; a tool returns (Int, reply)'
-        assert diagnostic['reason'] == (
-            'A tool changes the state only by returning (state, reply). Returning the state '
-            "alone is how a timer changes it, so a tool's result would never be saved "
-            '(reference 11.5).')
-        assert [fix['title'] for fix in diagnostic['fixes']] == [
-            'return (state, Unit) to save the new state',
-            'return the state inside a record, as read-only data']
-        assert all(fix['edits'] for fix in diagnostic['fixes'])
-        result = run(binary, ['fix', str(path)], 1)
-        assert not result.stdout and result.stderr.count(b'error E0101:') == 1
-        assert path.read_bytes() == before
-        path.write_text(bare)
-        items = records(run(binary, ['check', '--json', str(path)], 1), 'check')
-        assert items[1]['code'] == 'E0101' and items[1]['fixes'] == []
-        run(binary, ['fix', str(path)], 1)
-        assert path.read_text() == bare
-
-        for case, label in (
-            ('e0101-predicate', 'a timer returns this; a tool returns (Bool, reply)'),
-            ('e0101-result', 'a tool returns Result((Int, reply), E)'),
-        ):
-            source = (root / 'tests/errors' / case / 'main.mo').read_text()
-            path.write_text(source)
-            items = records(run(binary, ['check', '--json', str(path)], 1), 'check')
-            assert len(items) == 3 and items[1]['code'] == 'E0101', items
-            assert items[1]['primary']['label'] == label and items[1]['fixes'] == []
-            run(binary, ['fix', str(path)], 1)
-            assert path.read_text() == source
+        path.write_text(
+            'module Main\n'
+            'enum ReadErr\n  Empty\nend\n'
+            'durable actor Counter\n  state Int = 7\n  calls current, try_current, inc\nend\n'
+            'fn current(state: Int, _now: Time) : Int\n  state\nend\n'
+            'fn try_current(state: Int, _now: Time) : Result(Int, ReadErr)\n  Ok(state)\nend\n'
+            'fn inc(state: Int, _now: Time) : (Int, Int)\n  (state + 1, state + 1)\nend\n'
+            'test "read-only calls returning State do not mutate state"\n'
+            '  c = Actor.start(Counter)\n'
+            '  assert c.current == 7\n'
+            '  assert c.try_current == Ok(7)\n'
+            '  assert c.inc == 8\n'
+            '  assert c.current == 8\n'
+            'end\n'
+        )
+        checked = run(binary, ['check', str(path)], 0)
+        assert not checked.stdout and not checked.stderr
+        tested = run(binary, ['test', str(path)], 0)
+        assert b'passed Main.test.1' in tested.stdout, tested.stdout
 
         (folder / 'job-queue.mo').write_text((root / 'examples/job-queue.mo').read_text())
-        for handler in ('heartbeat', 'acknowledge', 'fail'):
-            path.write_text('module Main\nuse JobQueue\n'
-                            'durable actor Main\n  state JobQueue.Queue = JobQueue.empty\n'
-                            '  calls change\nend\n'
-                            'fn change(state: JobQueue.Queue, now: Time, id: Int, attempt: Int)'
-                            ' : Result(JobQueue.Queue, JobQueue.QueueError)\n'
-                            f'  JobQueue.{handler}(state, now, id, attempt)\nend\n')
-            items = records(run(binary, ['check', '--json', str(path)], 1), 'check')
-            assert len(items) == 3 and items[1]['code'] == 'E0101', items
-            assert items[1]['primary']['label'] == 'a tool returns Result((JobQueue.Queue, reply), E)'
-            assert items[1]['fixes'] == []
-            source = path.read_text()
-            run(binary, ['fix', str(path)], 1)
-            assert path.read_text() == source
+        path.write_text('module Main\nuse JobQueue\n'
+                        'durable actor Main\n  state JobQueue.Queue = JobQueue.empty\n'
+                        '  calls snapshot\nend\n'
+                        'fn snapshot(state: JobQueue.Queue, _now: Time) : JobQueue.Queue\n'
+                        '  state\nend\n')
+        items = records(run(binary, ['check', '--json', str(path)], 1), 'check')
+        assert len(items) == 3 and items[1]['code'] == 'E0105', items
 
 
 def service_refusals(binary):

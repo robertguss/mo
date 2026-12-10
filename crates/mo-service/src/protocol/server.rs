@@ -364,9 +364,10 @@ impl ProtocolServer {
             .get(self.service.service_def().state_type)
             .name
             .as_deref();
+        let (mig_img, mig_svc) = cand_img.migration_target();
         let Some(migrated_bytes) = run_migration_state(
-            &cand_img.image,
-            cand_img.service,
+            mig_img,
+            mig_svc,
             chosen_mig.as_deref(),
             old_state_type_name,
             self.service.encoded_state(),
@@ -2684,6 +2685,7 @@ impl ProtocolServer {
                 report.refuse(code, class, msg);
             }
             Ok(cand_img) => {
+                report.candidate = Some(cand_img.program.source);
                 let Some(active) = active_prog else {
                     report.refuse(
                         ErrorCode::UpgradeSourceMismatch as u16,
@@ -2708,13 +2710,21 @@ impl ProtocolServer {
                     migration.as_deref(),
                     &mut report,
                 ) {
+                    let sync_old = (cand_img.migration_image.is_none())
+                        .then(|| migration.as_ref().map(|_| active.bundle.as_slice()))
+                        .flatten();
+                    let sync_mig = cand_img
+                        .migration_image
+                        .is_none()
+                        .then_some(migration.as_deref())
+                        .flatten();
                     if let Some(ref sync) = upgrade_sync
                         && let Err(err) = sync.prepare(
                             &cand_img.program.bundle,
-                            migration.as_ref().map(|_| active.bundle.as_slice()),
+                            sync_old,
                             &cand_img.program.context,
                             upgrade_actor.as_deref(),
-                            migration.as_deref(),
+                            sync_mig,
                         )
                     {
                         report.activated = false;
@@ -2773,10 +2783,11 @@ impl ProtocolServer {
                             .get(self.service.service_def().state_type)
                             .name
                             .as_deref();
+                        let (mig_img, mig_svc) = cand_img.migration_target();
                         if report.code == 0
                             && let Some(migrated_bytes) = run_migration_state(
-                                &cand_img.image,
-                                cand_img.service,
+                                mig_img,
+                                mig_svc,
                                 migration.as_deref(),
                                 old_state_type_name,
                                 self.service.encoded_state(),

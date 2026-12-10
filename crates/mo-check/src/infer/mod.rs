@@ -242,6 +242,7 @@ pub(crate) struct Term {
     pub variable: bool,
     pub partial_default: bool,
     pub deferred: bool,
+    pub diverging: bool,
 }
 
 #[derive(Debug, Clone)]

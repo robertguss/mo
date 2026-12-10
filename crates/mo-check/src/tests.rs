@@ -2278,30 +2278,37 @@ fn services_fixes_promises_queries_migrations_and_apis() {
     let mres = check_migration_entry(&mut prog, b"migrate", old_ty, &mut mdiags);
     assert!(matches!(mres, QueryEntryStatus::Accepted(_)) && !mdiags.has_any());
 
-    let bare_state = "module Main\n\
-                      durable actor Counter\n  state Int = 0\n  calls bump\nend\n\
-                      fn bump(state: Int, _now: Time) : Int\n  state + 1\nend\n";
-    let (prog, diags) = check_inline_program(bare_state, false);
-    assert!(prog.is_none());
-    assert_eq!(diags.items()[0].code, ErrorCode::ServiceStateResult);
-    assert_eq!(diags.items()[0].fixes.len(), 2);
-    for fix in &diags.items()[0].fixes {
-        let mut edits = fix.edits.clone();
-        edits.sort_by_key(|b| std::cmp::Reverse(b.span.start));
-        let mut patched = bare_state.to_string();
-        for edit in edits {
-            patched.replace_range(
-                (edit.span.start as usize)..(edit.span.end as usize),
-                &edit.replacement.as_str_lossy(),
-            );
-        }
-        let (prog2, diags2) = check_inline_program(&patched, false);
-        assert!(
-            prog2.is_some() && !diags2.has_any(),
-            "patched bare-state failed:\n{patched}\n{:?}",
-            diags2.items()
-        );
-    }
+    let readonly_state = "module Main\n\
+                          struct Snap\n  count: Int\nend\n\
+                          enum ReadErr\n  Locked\nend\n\
+                          durable actor Counter\n  state Snap = Snap(count: 0)\n  calls current, try_current, inc\nend\n\
+                          fn current(state: Snap, _now: Time) : Snap\n  state\nend\n\
+                          fn try_current(state: Snap, _now: Time) : Result(Snap, ReadErr)\n  Ok(state)\nend\n\
+                          fn inc(state: Snap, _now: Time) : (Snap, Int)\n  next = Snap(count: state.count + 1)\n  (next, next.count)\nend\n";
+    let (prog, diags) = check_inline_program(readonly_state, false);
+    assert!(
+        prog.is_some() && !diags.has_any(),
+        "read-only actor calls returning State or Result(State, E) must be accepted: {:?}",
+        diags.items()
+    );
+    let prog = prog.unwrap();
+    assert_eq!(prog.services[0].tools[0].reply, ServiceReply::ReadOnly);
+    assert_eq!(prog.services[0].tools[1].reply, ServiceReply::ReadOnly);
+    assert_eq!(prog.services[0].tools[2].reply, ServiceReply::Update);
+
+    let int_state = "module Main\n\
+                     durable actor IntCounter\n  state Int = 0\n  calls get\nend\n\
+                     fn get(state: Int, _now: Time) : Int\n  state\nend\n";
+    let (prog, diags) = check_inline_program(int_state, false);
+    assert!(
+        prog.is_some() && !diags.has_any(),
+        "read-only actor call returning Int state must be accepted: {:?}",
+        diags.items()
+    );
+    assert_eq!(
+        prog.unwrap().services[0].tools[0].reply,
+        ServiceReply::ReadOnly
+    );
 
     let actor_src = "module Main\n\
                      struct CounterState\n  total: Int\nend\n\
@@ -3158,4 +3165,184 @@ fn stdlib_type_privacy_name_clash_qualified_ability_and_record_update() {
         true,
     );
     assert!(ok_with.is_some(), "{:?}", with_diags.items());
+}
+
+#[test]
+fn prelude_hygiene_qualifies_entry_kind_and_file_error_cases() {
+    let user_domain = r##"module Main
+struct Link
+  url: Text
+end
+struct File
+  name: Text
+end
+struct Folder
+  name: Text
+end
+struct Other
+  tag: Text
+end
+enum AppError
+  NotFound
+  NotAllowed
+  NotText
+  Failed(reason: Text)
+end
+fn demo(k: EntryKind, fe: FileError) : (Link, File, Folder, Other, AppError, Text)
+  ek = case k
+    EntryKind.File: "f"
+    EntryKind.Folder: "d"
+    EntryKind.Link: "l"
+    EntryKind.Other: "o"
+  end
+  msg = case fe
+    FileError.NotFound(path: p): p
+    FileError.NotAllowed(path: p): p
+    FileError.NotText(path: p): p
+    FileError.Failed(path: p, reason: _): p
+  end
+  (
+    Link(url: "https://example.com"),
+    File(name: "a"),
+    Folder(name: "b"),
+    Other(tag: "c"),
+    NotFound,
+    "#{ek}:#{msg}:#{EntryKind.Folder.to_text}:#{FileError.NotFound(path: "x").to_text}"
+  )
+end
+"##;
+    let (prog, diags) = check_inline_program(user_domain, true);
+    assert!(
+        prog.is_some() && !diags.has_any(),
+        "user Link/File/Folder/Other and NotFound/NotAllowed/NotText/Failed must compile cleanly: {:?}",
+        diags.items()
+    );
+
+    for unqualified in [
+        "module Main\nfn f() : EntryKind\n  Link\nend\n",
+        "module Main\nfn f() : EntryKind\n  Folder\nend\n",
+        "module Main\nfn f() : FileError\n  NotFound(path: \"a\")\nend\n",
+        "module Main\nfn f() : FileError\n  Failed(path: \"a\", reason: \"b\")\nend\n",
+    ] {
+        let (bad, bad_diags) = check_inline_program(unqualified, true);
+        assert!(bad.is_none(), "expected error for {unqualified}");
+        assert_eq!(
+            bad_diags.items()[0].code,
+            ErrorCode::NameUnknown,
+            "expected NameUnknown (E0050) for {unqualified}, got {:?}",
+            bad_diags.items()
+        );
+    }
+}
+
+#[test]
+fn diverging_if_and_case_statements_default_to_unit_without_e0054() {
+    let valid = r##"module Main
+
+fn guard_if(flag: Bool) : Int
+  if flag
+    return 1
+  else
+    return 2
+  end
+end
+
+fn guard_if_stmt(flag: Bool, other: Bool) : Int
+  if other
+    if flag
+      return 10
+    else
+      return 20
+    end
+  end
+  30
+end
+
+fn guard_case_stmt(opt: Option(Int), outer: Bool) : Int
+  if outer
+    case opt
+      Some(n): return n
+      None: return -1
+    end
+  end
+  0
+end
+
+fn loop_diverge(limit: Int) : Int
+  var i = 0
+  while i < limit
+    i += 1
+    if i == 3
+      break
+    else
+      continue
+    end
+  end
+  i
+end
+
+fn case_in_loop(items: List(Option(Int))) : Int
+  var seen = 0
+  for item in items
+    case item
+      Some(_): break
+      None: continue
+    end
+  end
+  seen
+end
+
+fn stop_branches(flag: Bool) : Int
+  if flag
+    stop "a"
+  else
+    stop "b"
+  end
+  0
+end
+
+fn take_text(s: Text) : Text
+  s
+end
+
+fn bound_diverge_polymorphic(flag: Bool, opt: Option(Int)) : Text
+  z = case opt
+    Some(_): return "some"
+    None: return "none"
+  end
+  _ = take_text(z)
+  w = if flag
+    return "yes"
+  else
+    return "no"
+  end
+  take_text(w)
+end
+
+fn nested_diverge(a: Bool, b: Bool) : Int
+  if a
+    if b
+      return 1
+    else
+      return 2
+    end
+  else
+    case Some(3)
+      Some(n): return n
+      None: stop "impossible"
+    end
+  end
+  99
+end
+"##;
+    let (prog, diags) = check_inline_program(valid, true);
+    assert!(
+        prog.is_some() && !diags.has_any(),
+        "diverging if/case statements must type-check without E0054: {:?}",
+        diags.items()
+    );
+
+    let (bad, bad_diags) = check_inline_program("module Main\nfn f()\n  _items = []\nend\n", true);
+    assert!(bad.is_none());
+    assert_eq!(bad_diags.items()[0].code, ErrorCode::CannotInfer);
 }

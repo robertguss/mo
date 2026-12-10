@@ -982,3 +982,647 @@ end
     assert!(exit2.success(), "serve2 failed to stop cleanly: {exit2}");
     Ok(())
 }
+
+#[test]
+fn missing_data_dir_reports_mkdir_hint_and_readonly_actor_state_calls_work() -> TestResult<()> {
+    let dir = TempDir::new("df012-serve-state")?;
+    let src = dir.path().join("main.mo");
+    let missing_data = dir.path().join("missing-data");
+    let program = r#"module Main
+
+enum ReadErr
+  Empty
+end
+
+struct State
+  count: Int
+end
+
+durable actor Counter
+  state State = State(count: 0)
+  calls increment, snapshot, try_snapshot
+end
+
+fn increment(s: State, _t: Time) : (State, Int)
+  next = State(count: s.count + 1)
+  (next, next.count)
+end
+
+fn snapshot(s: State, _t: Time) : State
+  s
+end
+
+fn try_snapshot(s: State, _t: Time) : Result(State, ReadErr)
+  if s.count == 0
+    Error(Empty)
+  else
+    Ok(s)
+  end
+end
+
+fn main(c: Counter) : Unit
+  _ = c
+  Unit
+end
+
+test "read-only actor calls can return State and Result(State, E)"
+  t0 = Time.parse("2026-01-01T00:00:00Z") or stop "time"
+  sim = Actor.start_at(Counter, t0)
+  assert Actor.send(sim, Counter.try_snapshot) == Ok(Error(Empty))
+  assert Actor.send(sim, Counter.increment) == Ok(1)
+  assert Actor.send(sim, Counter.snapshot) == Ok(State(count: 1))
+  assert Actor.send(sim, Counter.try_snapshot) == Ok(Ok(State(count: 1)))
+  assert Actor.send(sim, Counter.snapshot) == Ok(State(count: 1))
+end
+"#;
+    fs::write(&src, program)?;
+
+    let test_out = Command::new(mo_bin())
+        .args(["test", src.to_str().ok_or("src")?])
+        .output()?;
+    assert!(
+        test_out.status.success(),
+        "mo test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&test_out.stdout),
+        String::from_utf8_lossy(&test_out.stderr),
+    );
+
+    let serve_out = Command::new(mo_bin())
+        .args([
+            "serve",
+            src.to_str().ok_or("src")?,
+            "--data",
+            missing_data.to_str().ok_or("missing")?,
+            "--port",
+            "0",
+            "--unconfined",
+        ])
+        .output()?;
+    assert!(!serve_out.status.success(), "expected E1409 refusal");
+    let stderr = String::from_utf8_lossy(&serve_out.stderr);
+    assert!(
+        stderr.contains("error E1409:"),
+        "expected E1409 in stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("mkdir -p {}", missing_data.display())),
+        "expected mkdir -p hint in stderr, got: {stderr}"
+    );
+    assert!(
+        !missing_data.exists(),
+        "mo serve must not auto-create missing --data folder"
+    );
+    Ok(())
+}
+
+#[test]
+fn single_step_migrate_file_works_across_check_diff_rehearse_push_serve_and_restart()
+-> TestResult<()> {
+    let dir = TempDir::new("df013-migrate-file")?;
+    let v1_dir = dir.path().join("v1");
+    let v2_dir = dir.path().join("v2");
+    let mig_dir = dir.path().join("migrations");
+    let live_data = dir.path().join("live-data");
+    let offline_data = dir.path().join("offline-data");
+    for d in [&v1_dir, &v2_dir, &mig_dir, &live_data, &offline_data] {
+        fs::create_dir_all(d)?;
+    }
+
+    let v1_main = v1_dir.join("main.mo");
+    fs::write(
+        &v1_main,
+        r##"module Main
+use HttpServer
+use Web
+
+struct StateV1
+  count: Int
+end
+
+durable actor Counter
+  state StateV1 = StateV1(count: 0)
+  calls bump, read
+end
+
+fn bump(s: StateV1, _t: Time) : (StateV1, Int)
+  next = StateV1(count: s.count + 1)
+  (next, next.count)
+end
+
+fn read(s: StateV1, _t: Time) : Text
+  "v1:#{s.count}"
+end
+
+struct Ctx
+  counter: Counter
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, counter: Counter)
+  port = case env.get("MO_PORT")
+    Some(s): s.to_int or 0
+    None: 0
+  end
+  router = Web.new[Ctx]().get("/bump", fn(c, _w)
+    n = c.counter.bump
+    HttpServer.text(200, "#{n}")
+  end).get("/read", fn(c, _w)
+    HttpServer.text(200, c.counter.read)
+  end)
+  ctx = Ctx(counter: counter)
+  (_bound_port, _srv) = Web.start(router, ctx, http, procs, HttpServer.config("127.0.0.1", port)) or stop "start"
+  (_pid, hold) = Processes.open_mailbox[Unit](procs, 1) or stop "mb"
+  while true
+    case hold.receive(60.seconds)
+      Ok(_): return Unit
+      Error(_): Unit
+    end
+  end
+end
+"##,
+    )?;
+
+    let v2_main = v2_dir.join("main.mo");
+    fs::write(
+        &v2_main,
+        r##"module Main
+expose StateV2(..)
+use HttpServer
+use Web
+
+struct StateV2
+  count: Int
+  label: Text
+end
+
+durable actor Counter
+  state StateV2 = StateV2(count: 0, label: "init")
+  calls bump, read
+end
+
+fn bump(s: StateV2, _t: Time) : (StateV2, Int)
+  next = StateV2(count: s.count + 1, label: s.label)
+  (next, next.count)
+end
+
+fn read(s: StateV2, _t: Time) : Text
+  "#{s.label}:#{s.count}"
+end
+
+struct Ctx
+  counter: Counter
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, counter: Counter)
+  port = case env.get("MO_PORT")
+    Some(s): s.to_int or 0
+    None: 0
+  end
+  router = Web.new[Ctx]().get("/bump", fn(c, _w)
+    n = c.counter.bump
+    HttpServer.text(200, "#{n}")
+  end).get("/read", fn(c, _w)
+    HttpServer.text(200, c.counter.read)
+  end)
+  ctx = Ctx(counter: counter)
+  (_bound_port, _srv) = Web.start(router, ctx, http, procs, HttpServer.config("127.0.0.1", port)) or stop "start"
+  (_pid, hold) = Processes.open_mailbox[Unit](procs, 1) or stop "mb"
+  while true
+    case hold.receive(60.seconds)
+      Ok(_): return Unit
+      Error(_): Unit
+    end
+  end
+end
+
+test "v2 stays standalone with zero UpgradeOld imports"
+  t0 = Time.parse("2026-01-01T00:00:00Z") or stop "time"
+  sim = Actor.start_at(Counter, t0)
+  assert Actor.send(sim, Counter.bump) == Ok(1)
+  assert Actor.send(sim, Counter.read) == Ok("init:1")
+end
+"##,
+    )?;
+
+    let mig_file = mig_dir.join("v2.mo");
+    fs::write(
+        &mig_file,
+        r##"module MigrateV2
+use UpgradeOld
+use Main{StateV2}
+
+fn upgrade(old: UpgradeOld.StateV1) : StateV2
+  StateV2(count: old.count, label: "migrated")
+end
+"##,
+    )?;
+
+    let v1_s = v1_main.to_str().ok_or("v1")?;
+    let v2_s = v2_main.to_str().ok_or("v2")?;
+    let mig_s = mig_file.to_str().ok_or("mig")?;
+
+    let check_standalone = Command::new(mo_bin()).args(["check", v2_s]).output()?;
+    assert!(
+        check_standalone.status.success(),
+        "standalone mo check v2 failed: {}",
+        String::from_utf8_lossy(&check_standalone.stderr)
+    );
+    let test_standalone = Command::new(mo_bin()).args(["test", v2_s]).output()?;
+    assert!(
+        test_standalone.status.success(),
+        "standalone mo test v2 failed: {}",
+        String::from_utf8_lossy(&test_standalone.stderr)
+    );
+
+    let check_up = Command::new(mo_bin())
+        .args([
+            "check",
+            v2_s,
+            "--upgrade-from",
+            v1_s,
+            "--migrate-file",
+            mig_s,
+            "--migrate",
+            "MigrateV2.upgrade",
+            "--json",
+        ])
+        .output()?;
+    let check_up_out = String::from_utf8_lossy(&check_up.stdout);
+    assert!(
+        check_up.status.success(),
+        "mo check --upgrade-from --migrate-file failed: stdout={check_up_out} stderr={}",
+        String::from_utf8_lossy(&check_up.stderr)
+    );
+    assert!(
+        check_up_out.contains("\"status\":\"accepted\""),
+        "unexpected check output: {check_up_out}"
+    );
+
+    let diff_out = Command::new(mo_bin())
+        .args([
+            "diff",
+            "--json",
+            "--migrate-file",
+            mig_s,
+            "--migrate",
+            "MigrateV2.upgrade",
+            v1_s,
+            v2_s,
+        ])
+        .output()?;
+    let diff_stdout = String::from_utf8_lossy(&diff_out.stdout);
+    assert_eq!(
+        diff_out.status.code(),
+        Some(0),
+        "mo diff --migrate-file failed: stdout={diff_stdout} stderr={}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    assert!(diff_stdout.contains("\"alarms\":[]"), "{diff_stdout}");
+    assert!(diff_stdout.contains("\"verified\":true"), "{diff_stdout}");
+
+    let admin_socket = dir.path().join("admin.sock");
+    let ready1 = dir.path().join("ready1.json");
+    let mut serve1 = ChildGuard::new(
+        Command::new(mo_bin())
+            .args([
+                "serve",
+                v1_s,
+                "--data",
+                live_data.to_str().ok_or("live_data")?,
+                "--port",
+                "0",
+                "--bind",
+                "127.0.0.1",
+                "--admin-socket",
+                admin_socket.to_str().ok_or("sock")?,
+                "--ready-file",
+                ready1.to_str().ok_or("ready1")?,
+                "--unconfined",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let port1 = wait_for_ready_port(&ready1, &mut serve1)?;
+    assert_eq!(http_get_text(port1, "/bump")?.1, "1");
+    assert_eq!(http_get_text(port1, "/bump")?.1, "2");
+    assert_eq!(http_get_text(port1, "/read")?.1, "v1:2");
+
+    let export_file = dir.path().join("state.moex");
+    let fetch_out = Command::new(mo_bin())
+        .args([
+            "fetch",
+            "--admin-socket",
+            admin_socket.to_str().ok_or("sock")?,
+            "--export",
+            "state",
+            "--out",
+            export_file.to_str().ok_or("moex")?,
+        ])
+        .output()?;
+    assert!(
+        fetch_out.status.success(),
+        "mo fetch failed: {}",
+        String::from_utf8_lossy(&fetch_out.stderr)
+    );
+
+    let rehearse_out = Command::new(mo_bin())
+        .args([
+            "rehearse",
+            "--artifact",
+            export_file.to_str().ok_or("moex")?,
+            "--old-bundle",
+            v1_s,
+            "--candidate",
+            v2_s,
+            "--migrate-file",
+            mig_s,
+            "--migrate",
+            "MigrateV2.upgrade",
+            "--json",
+        ])
+        .output()?;
+    let rehearse_stdout = String::from_utf8_lossy(&rehearse_out.stdout);
+    assert!(
+        rehearse_out.status.success(),
+        "mo rehearse --migrate-file failed: stdout={rehearse_stdout} stderr={}",
+        String::from_utf8_lossy(&rehearse_out.stderr)
+    );
+    assert!(
+        rehearse_stdout.contains("\"state_valid\":true"),
+        "unexpected rehearse stdout: {rehearse_stdout}"
+    );
+
+    let push1 = Command::new(mo_bin())
+        .args([
+            "push",
+            v2_s,
+            "--admin-socket",
+            admin_socket.to_str().ok_or("sock")?,
+            "--migrate-file",
+            mig_s,
+            "--migrate",
+            "MigrateV2.upgrade",
+            "--json",
+        ])
+        .output()?;
+    let push1_stdout = String::from_utf8_lossy(&push1.stdout);
+    assert!(
+        push1.status.success(),
+        "mo push --migrate-file failed: stdout={push1_stdout} stderr={}",
+        String::from_utf8_lossy(&push1.stderr)
+    );
+    assert!(
+        push1_stdout.contains("\"status\":\"accepted\""),
+        "unexpected push1 stdout: {push1_stdout}"
+    );
+
+    wait_for_http_body(port1, "/read", "migrated:2")?;
+
+    let push_clean_again = Command::new(mo_bin())
+        .args([
+            "push",
+            v2_s,
+            "--admin-socket",
+            admin_socket.to_str().ok_or("sock")?,
+            "--json",
+        ])
+        .output()?;
+    let push_clean_stdout = String::from_utf8_lossy(&push_clean_again.stdout);
+    assert!(
+        push_clean_again.status.success(),
+        "clean re-push failed: stdout={push_clean_stdout} stderr={}",
+        String::from_utf8_lossy(&push_clean_again.stderr)
+    );
+    assert!(
+        push_clean_stdout.contains("\"status\":\"already_active\""),
+        "persisted bundle must match clean v2 digest (already_active): {push_clean_stdout}"
+    );
+
+    let exit1 = serve1.terminate_and_wait()?;
+    assert!(exit1.success(), "serve1 stop failed: {exit1}");
+
+    let ready2 = dir.path().join("ready2.json");
+    let mut serve2 = ChildGuard::new(
+        Command::new(mo_bin())
+            .args([
+                "serve",
+                "--data",
+                live_data.to_str().ok_or("live_data")?,
+                "--port",
+                "0",
+                "--bind",
+                "127.0.0.1",
+                "--ready-file",
+                ready2.to_str().ok_or("ready2")?,
+                "--unconfined",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let port2 = wait_for_ready_port(&ready2, &mut serve2)?;
+    assert_eq!(http_get_text(port2, "/read")?.1, "migrated:2");
+    assert_eq!(http_get_text(port2, "/bump")?.1, "3");
+    assert_eq!(http_get_text(port2, "/read")?.1, "migrated:3");
+    let exit2 = serve2.terminate_and_wait()?;
+    assert!(exit2.success(), "serve2 stop failed: {exit2}");
+
+    let ready3 = dir.path().join("ready3.json");
+    let mut off1 = ChildGuard::new(
+        Command::new(mo_bin())
+            .args([
+                "serve",
+                v1_s,
+                "--data",
+                offline_data.to_str().ok_or("offline_data")?,
+                "--port",
+                "0",
+                "--bind",
+                "127.0.0.1",
+                "--ready-file",
+                ready3.to_str().ok_or("ready3")?,
+                "--unconfined",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let port3 = wait_for_ready_port(&ready3, &mut off1)?;
+    assert_eq!(http_get_text(port3, "/bump")?.1, "1");
+    let exit3 = off1.terminate_and_wait()?;
+    assert!(exit3.success(), "off1 stop failed: {exit3}");
+
+    let ready4 = dir.path().join("ready4.json");
+    let mut off2 = ChildGuard::new(
+        Command::new(mo_bin())
+            .args([
+                "serve",
+                v2_s,
+                "--data",
+                offline_data.to_str().ok_or("offline_data")?,
+                "--port",
+                "0",
+                "--bind",
+                "127.0.0.1",
+                "--upgrade",
+                "--migrate-file",
+                mig_s,
+                "--migrate",
+                "MigrateV2.upgrade",
+                "--ready-file",
+                ready4.to_str().ok_or("ready4")?,
+                "--unconfined",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let port4 = wait_for_ready_port(&ready4, &mut off2)?;
+    assert_eq!(http_get_text(port4, "/read")?.1, "migrated:1");
+    let exit4 = off2.terminate_and_wait()?;
+    assert!(exit4.success(), "off2 stop failed: {exit4}");
+
+    let ready5 = dir.path().join("ready5.json");
+    let mut off3 = ChildGuard::new(
+        Command::new(mo_bin())
+            .args([
+                "serve",
+                v2_s,
+                "--data",
+                offline_data.to_str().ok_or("offline_data")?,
+                "--port",
+                "0",
+                "--bind",
+                "127.0.0.1",
+                "--ready-file",
+                ready5.to_str().ok_or("ready5")?,
+                "--unconfined",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let port5 = wait_for_ready_port(&ready5, &mut off3)?;
+    assert_eq!(http_get_text(port5, "/read")?.1, "migrated:1");
+    let exit5 = off3.terminate_and_wait()?;
+    assert!(exit5.success(), "off3 stop failed: {exit5}");
+    Ok(())
+}
+
+#[test]
+fn migrate_file_negative_cases_are_rejected_cleanly() -> TestResult<()> {
+    let dir = TempDir::new("df013-migrate-neg")?;
+    let v1_dir = dir.path().join("v1");
+    let v2_dir = dir.path().join("v2");
+    let leak_dir = dir.path().join("leak");
+    let mig_dir = dir.path().join("migrations");
+    for d in [&v1_dir, &v2_dir, &leak_dir, &mig_dir] {
+        fs::create_dir_all(d)?;
+    }
+
+    let v1 = v1_dir.join("main.mo");
+    fs::write(
+        &v1,
+        "module Main\nstruct S1\n  n: Int\nend\ndurable actor A\n  state S1 = S1(n: 0)\n  calls get\nend\nfn get(s: S1, _t: Time) : Int\n  s.n\nend\n",
+    )?;
+    let v2 = v2_dir.join("main.mo");
+    fs::write(
+        &v2,
+        "module Main\nexpose S2(..)\nstruct S2\n  n: Int\n  tag: Text\nend\ndurable actor A\n  state S2 = S2(n: 0, tag: \"a\")\n  calls get\nend\nfn get(s: S2, _t: Time) : Int\n  s.n\nend\n",
+    )?;
+    let leak = leak_dir.join("main.mo");
+    fs::write(
+        &leak,
+        "module Main\nuse MigrateV2\nexpose S2(..)\nstruct S2\n  n: Int\n  tag: Text\nend\ndurable actor A\n  state S2 = S2(n: 0, tag: \"a\")\n  calls get\nend\nfn get(s: S2, _t: Time) : Int\n  s.n\nend\n",
+    )?;
+    let bad_sig = mig_dir.join("bad_sig.mo");
+    fs::write(
+        &bad_sig,
+        "module MigrateV2\nuse Main{S2}\nfn upgrade(n: Int) : S2\n  S2(n: n, tag: \"bad\")\nend\n",
+    )?;
+    let good_mig = mig_dir.join("good.mo");
+    fs::write(
+        &good_mig,
+        "module MigrateV2\nuse UpgradeOld\nuse Main{S2}\nfn upgrade(old: UpgradeOld.S1) : S2\n  S2(n: old.n, tag: \"ok\")\nend\n",
+    )?;
+
+    let v1_s = v1.to_str().ok_or("v1")?;
+    let v2_s = v2.to_str().ok_or("v2")?;
+    let leak_s = leak.to_str().ok_or("leak")?;
+    let bad_sig_s = bad_sig.to_str().ok_or("bad_sig")?;
+    let good_mig_s = good_mig.to_str().ok_or("good_mig")?;
+    let missing_s = mig_dir.join("missing.mo");
+    let missing_s = missing_s.to_str().ok_or("missing")?;
+
+    let no_migrate_flag = Command::new(mo_bin())
+        .args([
+            "check",
+            v2_s,
+            "--upgrade-from",
+            v1_s,
+            "--migrate-file",
+            good_mig_s,
+        ])
+        .output()?;
+    assert_eq!(no_migrate_flag.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&no_migrate_flag.stderr)
+            .contains("--migrate-file needs --migrate Module.function")
+    );
+
+    let missing_file = Command::new(mo_bin())
+        .args([
+            "check",
+            v2_s,
+            "--upgrade-from",
+            v1_s,
+            "--migrate-file",
+            missing_s,
+            "--migrate",
+            "MigrateV2.upgrade",
+        ])
+        .output()?;
+    assert_eq!(missing_file.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&missing_file.stderr).contains("could not read migration file")
+    );
+
+    let bad_sig_out = Command::new(mo_bin())
+        .args([
+            "check",
+            v2_s,
+            "--upgrade-from",
+            v1_s,
+            "--migrate-file",
+            bad_sig_s,
+            "--migrate",
+            "MigrateV2.upgrade",
+            "--json",
+        ])
+        .output()?;
+    assert_eq!(bad_sig_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_sig_out.stdout).contains("\"code\":\"E1422\""),
+        "expected E1422: {}",
+        String::from_utf8_lossy(&bad_sig_out.stdout)
+    );
+
+    let leak_out = Command::new(mo_bin())
+        .args([
+            "check",
+            leak_s,
+            "--upgrade-from",
+            v1_s,
+            "--migrate-file",
+            good_mig_s,
+            "--migrate",
+            "MigrateV2.upgrade",
+        ])
+        .output()?;
+    assert_eq!(
+        leak_out.status.code(),
+        Some(1),
+        "candidate importing external migration module must be rejected"
+    );
+    Ok(())
+}

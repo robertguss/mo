@@ -102,6 +102,7 @@ impl<'a> InferState<'a> {
             variable: false,
             partial_default: false,
             deferred: false,
+            diverging: false,
         });
         Some(id)
     }
@@ -479,9 +480,11 @@ impl<'a> InferState<'a> {
             std::mem::swap(&mut a, &mut b);
         }
         let b_deferred = self.terms[b.index()].deferred;
+        let b_diverging = self.terms[b.index()].diverging;
         self.terms[b.index()].parent = Some(a);
         self.terms[a.index()].numeric = numeric;
         self.terms[a.index()].deferred = self.terms[a.index()].deferred || b_deferred;
+        self.terms[a.index()].diverging = self.terms[a.index()].diverging && b_diverging;
         if self.terms[a.index()].rank == self.terms[b.index()].rank {
             self.terms[a.index()].rank += 1;
         }
@@ -607,6 +610,7 @@ impl<'a> InferState<'a> {
                 variable: false,
                 partial_default: false,
                 deferred: false,
+                diverging: false,
             });
             return Some(id);
         }

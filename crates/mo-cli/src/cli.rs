@@ -167,6 +167,7 @@ pub struct Cli {
     pub upgrade_from: Option<Vec<u8>>,
     pub old_bundle: Option<Vec<u8>>,
     pub migration: Option<Vec<u8>>,
+    pub migrate_file: Option<Vec<u8>>,
     pub upgrade: bool,
     pub adopt: bool,
     pub unconfined: bool,
@@ -272,6 +273,7 @@ impl Default for Cli {
             upgrade_from: None,
             old_bundle: None,
             migration: None,
+            migrate_file: None,
             upgrade: false,
             adopt: false,
             unconfined: false,
@@ -615,6 +617,7 @@ enum FlagId {
     UpgradeFrom,
     OldBundle,
     Migrate,
+    MigrateFile,
     Upgrade,
     Adopt,
     Unconfined,
@@ -1172,6 +1175,21 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         ]),
     },
     FlagSpec {
+        id: FlagId::MigrateFile,
+        name: b"--migrate-file",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[
+            Command::Check,
+            Command::Serve,
+            Command::Rehearse,
+            Command::Push,
+            Command::Diff,
+        ]),
+    },
+    FlagSpec {
         id: FlagId::Upgrade,
         name: b"--upgrade",
         prefix: false,
@@ -1666,6 +1684,7 @@ fn set_flag(
         FlagId::UpgradeFrom => out.upgrade_from = op_bytes(),
         FlagId::OldBundle => out.old_bundle = op_bytes(),
         FlagId::Migrate => out.migration = op_bytes(),
+        FlagId::MigrateFile => out.migrate_file = op_bytes(),
         FlagId::Upgrade => out.upgrade = true,
         FlagId::Adopt => out.adopt = true,
         FlagId::Unconfined => out.unconfined = true,
@@ -2331,11 +2350,18 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     }
     if out.command == Command::Serve
         && out.files.is_empty()
-        && (out.upgrade || out.adopt || out.migration.is_some())
+        && (out.upgrade || out.adopt || out.migration.is_some() || out.migrate_file.is_some())
     {
         return Err(refuse(
             "upgrade or adoption needs a source file",
             Some(command),
+            None,
+        ));
+    }
+    if out.migrate_file.is_some() && out.migration.is_none() {
+        return Err(refuse(
+            "--migrate-file needs --migrate Module.function",
+            Some(b"--migrate-file"),
             None,
         ));
     }
@@ -2497,6 +2523,13 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
                 Some(b"--migrate"),
             ));
         }
+        if out.migrate_file.is_some() {
+            return Err(refuse(
+                "--recipe and --migrate-file cannot be combined",
+                Some(b"--recipe"),
+                Some(b"--migrate-file"),
+            ));
+        }
         if out.reuse {
             return Err(refuse(
                 "--recipe and --reuse cannot be combined",
@@ -2652,6 +2685,7 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         ),
         FlagId::OldBundle => ("FILE", "previous service source bundle"),
         FlagId::Migrate => ("MOD.FN", "migration function for state upgrade"),
+        FlagId::MigrateFile => ("FILE", "external migration module file for state upgrade"),
         FlagId::Upgrade => ("", "upgrade saved service state on startup"),
         FlagId::Adopt => ("", "adopt existing service data directory"),
         FlagId::Unconfined => ("", "disable child confinement where unavailable"),

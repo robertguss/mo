@@ -1,10 +1,10 @@
-use mo_base::DiagBag;
+use mo_base::{DiagBag, SourceMap};
 use mo_def::limits::MO_LIMIT_SERVICE_WORK;
 use mo_heap::saved::encode_value;
 use mo_host::HostContext;
 use mo_service::store::ServiceStore;
 use mo_service::store_path::resolve_offline_actor_store;
-use mo_service::upgrade::bundle::bundle_from_loaded_program;
+use mo_service::upgrade::bundle::{attach_migration_file, bundle_from_loaded_program};
 use mo_service::upgrade::compile::compile_image_sync_for;
 use mo_service::upgrade::{UpgradeReport, run_migration_state};
 use mo_vm::{Limits, Outcome, Process};
@@ -71,10 +71,10 @@ pub(super) fn rehearse_migration(
             "could not bundle OLD program for migration rehearsal".to_string(),
         );
     };
-    let Some((new_bundle, _)) = bundle_from_loaded_program(
+    let Some((mut new_bundle, _)) = bundle_from_loaded_program(
         &inp.new_p.modules,
         &inp.new_s.sources,
-        true,
+        inp.migrate_file.is_none(),
         false,
         &mut bdiags,
     ) else {
@@ -87,6 +87,22 @@ pub(super) fn rehearse_migration(
             "could not bundle NEW program for migration rehearsal".to_string(),
         );
     };
+    if let Some(mf) = inp.migrate_file {
+        let mut msources = SourceMap::new();
+        let Some((attached, _)) =
+            attach_migration_file(&new_bundle, mf, &mut bdiags, &mut msources)
+        else {
+            let msg = bdiags
+                .items()
+                .first()
+                .map(|d| d.message.to_string())
+                .unwrap_or_else(|| {
+                    "could not bundle migration file for migration rehearsal".to_string()
+                });
+            return fail_rehearsal(alarms, mig_name, true, "none", Some(mig_name), msg);
+        };
+        new_bundle = attached;
+    }
 
     let mut report = UpgradeReport::default();
     let Some(old_img) = compile_image_sync_for(
@@ -208,9 +224,10 @@ pub(super) fn rehearse_migration(
         .name
         .as_deref();
 
+    let (mig_img, mig_svc) = next_img.migration_target();
     let migrated = run_migration_state(
-        &next_img.image,
-        next_img.service,
+        mig_img,
+        mig_svc,
         Some(mig_name),
         old_state_type_name,
         &old_state_bytes,

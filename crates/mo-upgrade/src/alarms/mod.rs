@@ -46,6 +46,7 @@ pub(crate) struct AlarmInputs<'a> {
     pub changed_durable_actors: &'a [String],
     pub data_dir: Option<&'a Path>,
     pub migration: Option<&'a str>,
+    pub migrate_file: Option<&'a [u8]>,
     pub library: Option<&'a Path>,
     pub library_mode: &'a LibraryMode,
 }
