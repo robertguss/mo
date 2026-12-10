@@ -3159,3 +3159,71 @@ fn stdlib_type_privacy_name_clash_qualified_ability_and_record_update() {
     );
     assert!(ok_with.is_some(), "{:?}", with_diags.items());
 }
+
+#[test]
+fn prelude_hygiene_qualifies_entry_kind_and_file_error_cases() {
+    let user_domain = r##"module Main
+struct Link
+  url: Text
+end
+struct File
+  name: Text
+end
+struct Folder
+  name: Text
+end
+struct Other
+  tag: Text
+end
+enum AppError
+  NotFound
+  NotAllowed
+  NotText
+  Failed(reason: Text)
+end
+fn demo(k: EntryKind, fe: FileError) : (Link, File, Folder, Other, AppError, Text)
+  ek = case k
+    EntryKind.File: "f"
+    EntryKind.Folder: "d"
+    EntryKind.Link: "l"
+    EntryKind.Other: "o"
+  end
+  msg = case fe
+    FileError.NotFound(path: p): p
+    FileError.NotAllowed(path: p): p
+    FileError.NotText(path: p): p
+    FileError.Failed(path: p, reason: _): p
+  end
+  (
+    Link(url: "https://example.com"),
+    File(name: "a"),
+    Folder(name: "b"),
+    Other(tag: "c"),
+    NotFound,
+    "#{ek}:#{msg}:#{EntryKind.Folder.to_text}:#{FileError.NotFound(path: "x").to_text}"
+  )
+end
+"##;
+    let (prog, diags) = check_inline_program(user_domain, true);
+    assert!(
+        prog.is_some() && !diags.has_any(),
+        "user Link/File/Folder/Other and NotFound/NotAllowed/NotText/Failed must compile cleanly: {:?}",
+        diags.items()
+    );
+
+    for unqualified in [
+        "module Main\nfn f() : EntryKind\n  Link\nend\n",
+        "module Main\nfn f() : EntryKind\n  Folder\nend\n",
+        "module Main\nfn f() : FileError\n  NotFound(path: \"a\")\nend\n",
+        "module Main\nfn f() : FileError\n  Failed(path: \"a\", reason: \"b\")\nend\n",
+    ] {
+        let (bad, bad_diags) = check_inline_program(unqualified, true);
+        assert!(bad.is_none(), "expected error for {unqualified}");
+        assert_eq!(
+            bad_diags.items()[0].code,
+            ErrorCode::NameUnknown,
+            "expected NameUnknown (E0050) for {unqualified}, got {:?}",
+            bad_diags.items()
+        );
+    }
+}

@@ -305,7 +305,7 @@ pub const BUILTIN_CASES: &[BuiltinCase] = &[
         count: 0,
         parameter: 0,
         fields: &[None, None],
-        module: None,
+        module: Some("EntryKind"),
     },
     BuiltinCase {
         name: "Folder",
@@ -317,7 +317,7 @@ pub const BUILTIN_CASES: &[BuiltinCase] = &[
         count: 0,
         parameter: 0,
         fields: &[None, None],
-        module: None,
+        module: Some("EntryKind"),
     },
     BuiltinCase {
         name: "Link",
@@ -329,7 +329,7 @@ pub const BUILTIN_CASES: &[BuiltinCase] = &[
         count: 0,
         parameter: 0,
         fields: &[None, None],
-        module: None,
+        module: Some("EntryKind"),
     },
     BuiltinCase {
         name: "Other",
@@ -341,7 +341,7 @@ pub const BUILTIN_CASES: &[BuiltinCase] = &[
         count: 0,
         parameter: 0,
         fields: &[None, None],
-        module: None,
+        module: Some("EntryKind"),
     },
     BuiltinCase {
         name: "NotFound",
@@ -353,7 +353,7 @@ pub const BUILTIN_CASES: &[BuiltinCase] = &[
         count: 1,
         parameter: 0,
         fields: &[Some("path"), None],
-        module: None,
+        module: Some("FileError"),
     },
     BuiltinCase {
         name: "NotAllowed",
@@ -365,7 +365,7 @@ pub const BUILTIN_CASES: &[BuiltinCase] = &[
         count: 1,
         parameter: 0,
         fields: &[Some("path"), None],
-        module: None,
+        module: Some("FileError"),
     },
     BuiltinCase {
         name: "NotText",
@@ -377,7 +377,7 @@ pub const BUILTIN_CASES: &[BuiltinCase] = &[
         count: 1,
         parameter: 0,
         fields: &[Some("path"), None],
-        module: None,
+        module: Some("FileError"),
     },
     BuiltinCase {
         name: "Failed",
@@ -389,7 +389,7 @@ pub const BUILTIN_CASES: &[BuiltinCase] = &[
         count: 2,
         parameter: 0,
         fields: &[Some("path"), Some("reason")],
-        module: None,
+        module: Some("FileError"),
     },
     BuiltinCase {
         name: "Entry",

@@ -380,12 +380,12 @@ def guide_claims(binary):
                             f'  console.print("#{{{call}}}")\nend\n', encoding="utf-8")
         receivers = folder / "receivers.mo"
         receivers.write_text("module Receivers\n\nfn main(console: Console)\n"
-                             '  console.print("#{Less.compare(Greater)} #{Folder.to_text}")\nend\n',
+                             '  console.print("#{Less.compare(Greater)} #{EntryKind.Folder.to_text}")\nend\n',
                              encoding="utf-8")
         says("`T.to_text(x)` and `T.compare(a, b)` work as well as `x.to_text` and "
              "`a.compare(b)` for every type with `Text` or `Order`",
              "A case without fields can be the receiver directly, as in `Less.compare(Greater)` "
-             "or `Folder.to_text`.")
+             "or `EntryKind.Folder.to_text`.")
         assert run(binary, ["run", str(receivers)], 0).stdout == b"Less Folder\n"
         for path, printed in zip(qualified, (b"Less\n", b"[1]\n")):
             assert run(binary, ["run", str(path)], 0).stdout == printed, path
@@ -736,7 +736,7 @@ def guide_claims(binary):
             "  assert hdr.i64_be_at(6) == Some(-42)\n"
             "  assert Bytes.from_list(Bytes.empty.to_list) == Bytes.zeroed(0)\n"
             "  assert files.write_bytes(\"raw.bin\", Bytes.from_list([0, 255])) == Ok(Unit)\n"
-            "  assert files.read_text(\"raw.bin\") == Error(NotText(path: \"raw.bin\"))\n"
+            "  assert files.read_text(\"raw.bin\") == Error(FileError.NotText(path: \"raw.bin\"))\n"
             "  assert files.rename(\"raw.bin\", \"data.bin\") == Ok(Unit)\n"
             "  assert files.open(\"data.bin\") is Ok(fh)\n"
             "  assert fh.write_at(4, hdr) == Ok(Unit)\n"
@@ -749,8 +749,8 @@ def guide_claims(binary):
             "  assert fh.unlock == Ok(Unit)\n"
             "  assert files.read_only.open(\"data.bin\") is Ok(ro)\n"
             "  assert ro.lock_shared == Ok(Unit)\n"
-            "  assert ro.lock_exclusive == Error(NotAllowed(path: \"data.bin\"))\n"
-            "  assert ro.write_at(0, Bytes.empty) == Error(NotAllowed(path: \"data.bin\"))\n"
+            "  assert ro.lock_exclusive == Error(FileError.NotAllowed(path: \"data.bin\"))\n"
+            "  assert ro.write_at(0, Bytes.empty) == Error(FileError.NotAllowed(path: \"data.bin\"))\n"
             "  assert ro.unlock == Ok(Unit)\n"
             "  assert files.read_bytes(\"data.bin\") == Ok(Bytes.from_list([0, 255, 0, 0]))\n"
             "end\n")

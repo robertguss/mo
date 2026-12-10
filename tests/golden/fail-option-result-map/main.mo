@@ -29,5 +29,8 @@ fn main(console: Console, files: ReadFiles)
     console.print("#{name}: #{shown}")
   end
   console.print("#{Some(3).map(fn(n) n * n end)} #{"x".to_int.map(fn(n) n * n end)}")
-  console.print("#{NotFound(path: "a.md")}, #{Failed(path: "b", reason: "is a folder").to_text}")
+  console.print(
+    "#{FileError.NotFound(path: "a.md")}, #{FileError.Failed(path: "b", reason: "is a folder")
+      .to_text}"
+  )
 end

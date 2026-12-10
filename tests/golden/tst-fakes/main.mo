@@ -19,7 +19,8 @@ end
 test "a missing file is a failure and prints nothing more"
   console = Console.fake()
   files = Files.in_memory({"a.txt": "one\n"}).read_only
-  assert main(Args.of(["a.txt", "gone.txt"]), console, files) == Error(NotFound(path: "gone.txt"))
+  assert main(Args.of(["a.txt", "gone.txt"]), console, files) ==
+    Error(FileError.NotFound(path: "gone.txt"))
   assert console.printed == ["one"]
 end
 

@@ -35,12 +35,14 @@ fn main(console: Console) : Int
   less = Less
   equal = Equal
   greater = Greater
-  entry = Entry(name: "a\n\"λ", kind: Folder)
+  entry = Entry(name: "a\n\"λ", kind: EntryKind.Folder)
   map = {"b": Some(Less), "a": None}
   console.print("#{less}/#{equal.to_text}/#{render(greater)}")
   console.print("#{entry}")
   console.print("#{map}")
-  console.print("#{empty({})}/#{[(File, Link), (Other, Folder)]}")
+  console.print(
+    "#{empty({})}/#{[(EntryKind.File, EntryKind.Link), (EntryKind.Other, EntryKind.Folder)]}"
+  )
   console.print("#{less.compare(Greater)}/#{order(Greater, Equal)}/#{initial}")
   textify = Ordering.to_text
   if render(Less) == "Less" and
@@ -63,12 +65,12 @@ fn main(console: Console) : Int
     Equal <= Equal and
     Greater > Equal and
     Greater >= Less and
-    order(File, Folder) == Less and
-    order(entry, Entry(name: "z", kind: File)) == Less and
+    order(EntryKind.File, EntryKind.Folder) == Less and
+    order(entry, Entry(name: "z", kind: EntryKind.File)) == Less and
     Int.compare(-2, 7) == Less and
     Ordering.compare(Less, Greater) == Less and
     Option.compare(None, Some(1)) == Less and
-    qualified(entry, Entry(name: "z", kind: File)) == Less and
+    qualified(entry, Entry(name: "z", kind: EntryKind.File)) == Less and
     Text.to_text("x\n") == "x\n" and
     List.to_text([Less]) == "[Less]" and
     Label.to_text(Label(value: 7)) == "<7>" and

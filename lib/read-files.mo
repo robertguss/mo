@@ -5,16 +5,16 @@ fn walk(files: ReadFiles, folder: Text) : Result(List(Entry), FileError)
   examples
     Files.in_memory({"b.txt": "", "a/c.txt": "", "a/d/e.txt": ""}).read_only.walk(".") ==
       Ok([
-        Entry(name: "a", kind: Folder),
-        Entry(name: "a/c.txt", kind: File),
-        Entry(name: "a/d", kind: Folder),
-        Entry(name: "a/d/e.txt", kind: File),
-        Entry(name: "b.txt", kind: File)
+        Entry(name: "a", kind: EntryKind.Folder),
+        Entry(name: "a/c.txt", kind: EntryKind.File),
+        Entry(name: "a/d", kind: EntryKind.Folder),
+        Entry(name: "a/d/e.txt", kind: EntryKind.File),
+        Entry(name: "b.txt", kind: EntryKind.File)
       ])
     Files.in_memory({"a/b/c.txt": ""}).read_only.walk("a") ==
-      Ok([Entry(name: "b", kind: Folder), Entry(name: "b/c.txt", kind: File)])
+      Ok([Entry(name: "b", kind: EntryKind.Folder), Entry(name: "b/c.txt", kind: EntryKind.File)])
     Files.in_memory({}).read_only.walk(".") == Ok([])
-    Files.in_memory({}).read_only.walk("gone") == Error(NotFound(path: "gone"))
+    Files.in_memory({}).read_only.walk("gone") == Error(FileError.NotFound(path: "gone"))
   end
 
   walk_below(files, folder, "")
@@ -26,10 +26,10 @@ fn walk_below(files: ReadFiles, folder: Text, prefix: Text) : Result(List(Entry)
     name = below(prefix, entry.name)
     found = found.append(Entry(name: name, kind: entry.kind))
     case entry.kind
-      Folder: found = found.concat(try walk_below(files, folder, name))
-      File: Unit
-      Link: Unit
-      Other: Unit
+      EntryKind.Folder: found = found.concat(try walk_below(files, folder, name))
+      EntryKind.File: Unit
+      EntryKind.Link: Unit
+      EntryKind.Other: Unit
     end
   end
   Ok(found)

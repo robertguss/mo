@@ -5,16 +5,16 @@ fn walk(files: Files, folder: Text) : Result(List(Entry), FileError)
   examples
     Files.in_memory({"b.txt": "", "a/c.txt": "", "a/d/e.txt": ""}).walk(".") ==
       Ok([
-        Entry(name: "a", kind: Folder),
-        Entry(name: "a/c.txt", kind: File),
-        Entry(name: "a/d", kind: Folder),
-        Entry(name: "a/d/e.txt", kind: File),
-        Entry(name: "b.txt", kind: File)
+        Entry(name: "a", kind: EntryKind.Folder),
+        Entry(name: "a/c.txt", kind: EntryKind.File),
+        Entry(name: "a/d", kind: EntryKind.Folder),
+        Entry(name: "a/d/e.txt", kind: EntryKind.File),
+        Entry(name: "b.txt", kind: EntryKind.File)
       ])
     Files.in_memory({"a/b/c.txt": ""}).walk("a") ==
-      Ok([Entry(name: "b", kind: Folder), Entry(name: "b/c.txt", kind: File)])
+      Ok([Entry(name: "b", kind: EntryKind.Folder), Entry(name: "b/c.txt", kind: EntryKind.File)])
     Files.in_memory({}).walk(".") == Ok([])
-    Files.in_memory({}).walk("gone") == Error(NotFound(path: "gone"))
+    Files.in_memory({}).walk("gone") == Error(FileError.NotFound(path: "gone"))
   end
 
   files.read_only.walk(folder)
