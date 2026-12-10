@@ -1,6 +1,9 @@
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
+use mo_base::utf8::is_valid_utf8;
+use mo_base::{DiagBag, Diagnostic, SourceMap, Span, module_path};
 use mo_bytecode::load as load_bytecode;
 use mo_check::{
     CheckedProgram, LibraryMode, LoadOptions, check_migration_entry_for_actor, check_program,
@@ -11,12 +14,17 @@ use mo_codegen::compile_services;
 use mo_core::check_program_services;
 use mo_def::ErrorCode;
 use mo_def::limits::{
-    MO_CLI_CHECK_SIZE, MO_LIMIT_UPGRADE_RESTART_HEAP, MO_LIMIT_UPGRADE_RESTART_WORK,
+    MO_CLI_CHECK_SIZE, MO_LIMIT_BUNDLE_BYTES, MO_LIMIT_UPGRADE_RESTART_HEAP,
+    MO_LIMIT_UPGRADE_RESTART_WORK,
 };
 use mo_lower::{lower_query, lower_services};
+use mo_syntax::{ParseOptions, read_header_with_options};
 use mo_vm::{Image, Limits};
 
-use crate::binary::bundle::{BundleFile, read_bundle, valid_bundle_path, write_bundle};
+use crate::binary::bundle::{
+    BundleFile, MIGRATE_FILE_PREFIX, bundle_has_migration_files, read_bundle,
+    strip_migration_files, valid_bundle_path, write_bundle,
+};
 use crate::binary::compile_context::{
     CompileFile, read_compile_context, read_compile_metadata, write_compile_context,
 };
@@ -134,7 +142,7 @@ pub fn bundle_from_loaded_program(
             let sf = sources.get(m.file)?;
             let sf_path = sf.path_lossy();
             let rel = relative_bundle_path(&entry_dir, Path::new(sf_path.as_ref()))?;
-            if !valid_bundle_path(&rel) {
+            if !valid_bundle_path(&rel) || rel.starts_with(MIGRATE_FILE_PREFIX) {
                 let _ = diags.push(Diagnostic::new(
                     ErrorCode::UpgradeBundleFormat,
                     Span::NONE,
@@ -183,7 +191,7 @@ pub fn bundle_from_loaded_program(
             };
             let inner = relative_bundle_path(&pkg_real, &sf_path)?;
             let rel = format!("{}/{inner}", pkg_virtual_dirs[p]);
-            if !valid_bundle_path(&rel) {
+            if !valid_bundle_path(&rel) || rel.starts_with(MIGRATE_FILE_PREFIX) {
                 let _ = diags.push(Diagnostic::new(
                     ErrorCode::UpgradeBundleFormat,
                     Span::NONE,
@@ -305,6 +313,163 @@ pub fn bundle_from_loaded_program(
     })
 }
 
+#[cfg(unix)]
+fn read_migration_source_bytes(path: &Path) -> Option<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MO_LIMIT_BUNDLE_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity((meta.len() as usize).min(MO_LIMIT_BUNDLE_BYTES as usize));
+    let mut chunk = [0u8; 8192];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if (out.len() + n) as u64 > MO_LIMIT_BUNDLE_BYTES {
+                    return None;
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    is_valid_utf8(&out).then_some(out)
+}
+
+#[cfg(not(unix))]
+fn read_migration_source_bytes(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MO_LIMIT_BUNDLE_BYTES {
+        return None;
+    }
+    let out = std::fs::read(path).ok()?;
+    (out.len() as u64 <= MO_LIMIT_BUNDLE_BYTES && is_valid_utf8(&out)).then_some(out)
+}
+
+pub fn attach_migration_file(
+    bundle_bytes: &[u8],
+    migrate_file_path: &[u8],
+    diags: &mut DiagBag,
+    sources: &mut SourceMap,
+) -> Option<(Vec<u8>, [u8; 32])> {
+    #[cfg(unix)]
+    let path_cow: std::borrow::Cow<'_, Path> = {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        std::borrow::Cow::Borrowed(Path::new(OsStr::from_bytes(migrate_file_path)))
+    };
+    #[cfg(not(unix))]
+    let path_cow: std::borrow::Cow<'_, Path> = {
+        let s = std::str::from_utf8(migrate_file_path).ok()?;
+        std::borrow::Cow::Borrowed(Path::new(s))
+    };
+    let display_path = String::from_utf8_lossy(migrate_file_path);
+    let Some(content) = read_migration_source_bytes(path_cow.as_ref()) else {
+        let _ = diags.push(Diagnostic::new(
+            ErrorCode::UpgradeBundleFormat,
+            Span::NONE,
+            format!("could not read migration file `{display_path}`"),
+        ));
+        return None;
+    };
+
+    let Ok(fid) = sources.add_bytes(migrate_file_path.to_vec(), content.clone()) else {
+        let _ = diags.push(Diagnostic::new(
+            ErrorCode::UpgradeBundleSize,
+            Span::NONE,
+            "migration file exceeds source limits",
+        ));
+        return None;
+    };
+    let before = diags.len();
+    let opts = ParseOptions {
+        arena_limit: MO_CLI_CHECK_SIZE as usize,
+        ..ParseOptions::default()
+    };
+    let parsed_hdr = read_header_with_options(sources, fid, diags, opts)?;
+    if diags.len() != before || diags.dropped() != 0 {
+        return None;
+    }
+
+    let path_node = parsed_hdr.tree.node(parsed_hdr.header.path);
+    let mut segs = Vec::with_capacity(path_node.children.len());
+    for &ch in &path_node.children {
+        if let Some(cid) = ch
+            && let Some(bytes) = parsed_hdr.tree.node_text(cid)
+            && let Ok(seg) = std::str::from_utf8(bytes)
+        {
+            segs.push(seg);
+        }
+    }
+    let mod_name = segs.join(".");
+    if mod_name.is_empty() || mod_name == "UpgradeOld" || mod_name.starts_with("UpgradeOld.") {
+        let _ = diags.push(Diagnostic::new(
+            ErrorCode::UpgradeBundleFormat,
+            Span::NONE,
+            "migration file declares the reserved UpgradeOld namespace",
+        ));
+        return None;
+    }
+    let Ok(rel_mod_path) = module_path(mod_name.as_bytes()) else {
+        let _ = diags.push(Diagnostic::new(
+            ErrorCode::UpgradeBundleFormat,
+            Span::NONE,
+            format!("migration module name `{mod_name}` is not a valid bundle path"),
+        ));
+        return None;
+    };
+    let mig_rel = format!("{MIGRATE_FILE_PREFIX}{}", rel_mod_path.into_string());
+    if !valid_bundle_path(&mig_rel) {
+        let _ = diags.push(Diagnostic::new(
+            ErrorCode::UpgradeBundleFormat,
+            Span::NONE,
+            format!("migration path `{mig_rel}` cannot be stored in a bundle"),
+        ));
+        return None;
+    }
+
+    let Some(mut parsed_bundle) = read_bundle(bundle_bytes) else {
+        let _ = diags.push(Diagnostic::new(
+            ErrorCode::UpgradeBundleFormat,
+            Span::NONE,
+            "source bundle is malformed or unreadable",
+        ));
+        return None;
+    };
+    if parsed_bundle
+        .files
+        .iter()
+        .any(|f| f.path == mig_rel || f.path.starts_with(MIGRATE_FILE_PREFIX))
+    {
+        let _ = diags.push(Diagnostic::new(
+            ErrorCode::UpgradeBundleFormat,
+            Span::NONE,
+            "bundle already contains an external migration file",
+        ));
+        return None;
+    }
+    parsed_bundle.files.push(BundleFile {
+        path: mig_rel,
+        content,
+    });
+    write_bundle(&parsed_bundle.entry, &parsed_bundle.files).or_else(|| {
+        let _ = diags.push(Diagnostic::new(
+            ErrorCode::UpgradeBundleSize,
+            Span::NONE,
+            "source bundle exceeds its size limit",
+        ));
+        None
+    })
+}
+
 fn sanitize_bundle_slug(raw: &str) -> String {
     let s: String = raw
         .chars()
@@ -359,6 +524,8 @@ pub struct CompiledBundle {
     pub service_idx: u32,
     pub program: StoredProgram,
     pub schema_synthesized: bool,
+    pub migration_wire: Option<Vec<u8>>,
+    pub migration_image: Option<(Image, u32)>,
 }
 
 pub struct CheckedBundleProgram {
@@ -587,6 +754,15 @@ pub fn compile_bundle_for(
     diags: &mut DiagBag,
     sources: &mut SourceMap,
 ) -> Option<CompiledBundle> {
+    let has_external_migration = bundle_has_migration_files(bundle_bytes);
+    if has_external_migration && migration.filter(|m| !m.is_empty()).is_none() {
+        let _ = diags.push(Diagnostic::new(
+            ErrorCode::UpgradeBundleFormat,
+            Span::NONE,
+            "external migration file requires --migrate Module.function",
+        ));
+        return None;
+    }
     let CheckedBundleProgram {
         mut program,
         bundle_digest,
@@ -775,11 +951,60 @@ pub fn compile_bundle_for(
         context: ctx_bytes,
     };
 
+    if has_external_migration {
+        let Some((clean_bundle, _)) = strip_migration_files(bundle_bytes) else {
+            let _ = diags.push(Diagnostic::new(
+                ErrorCode::UpgradeBundleFormat,
+                Span::NONE,
+                "could not strip external migration files from candidate bundle",
+            ));
+            return None;
+        };
+        let mut clean_sources = SourceMap::new();
+        let mut clean_diags = DiagBag::new();
+        let Some(clean) = compile_bundle_for(
+            &clean_bundle,
+            None,
+            None,
+            None,
+            library,
+            build_digest,
+            actor,
+            &mut clean_diags,
+            &mut clean_sources,
+        ) else {
+            *sources = clean_sources;
+            for d in clean_diags.items() {
+                let _ = diags.push(d.clone());
+            }
+            return None;
+        };
+        if clean.program.schema != stored.schema {
+            let _ = diags.push(Diagnostic::new(
+                ErrorCode::UpgradeBundleFormat,
+                Span::NONE,
+                "candidate state schema changed after stripping external migration files",
+            ));
+            return None;
+        }
+        return Some(CompiledBundle {
+            wire: clean.wire,
+            image: clean.image,
+            service_idx: clean.service_idx,
+            program: clean.program,
+            schema_synthesized,
+            migration_wire: Some(wire),
+            migration_image: Some((image, service_idx)),
+        });
+    }
+
     Some(CompiledBundle {
         wire,
         image,
         service_idx,
         program: stored,
         schema_synthesized,
+        migration_wire: None,
+        migration_image: None,
     })
 }

@@ -10,7 +10,7 @@ use mo_service::binary::compile_context::read_compile_context;
 use mo_service::binary::export::read_export;
 use mo_service::binary::hex_encode;
 use mo_service::history::build_refusal;
-use mo_service::upgrade::bundle::bundle_from_path_opts;
+use mo_service::upgrade::bundle::{attach_migration_file, bundle_from_path_opts};
 use mo_service::upgrade::compile::compile_image_sync_for;
 use mo_service::upgrade::{UpgradeReport, compare_programs, program_metadata, run_migration_state};
 
@@ -20,6 +20,7 @@ pub struct RehearseOptions<'a> {
     pub candidate: &'a Path,
     pub actor: Option<&'a str>,
     pub migration: Option<&'a str>,
+    pub migrate_file: Option<&'a [u8]>,
     pub compile_context: Option<&'a Path>,
     pub library: Option<&'a Path>,
     pub json: bool,
@@ -144,7 +145,9 @@ pub fn run_rehearse(
         );
         return emit_rehearsal(opts.json, opts.migration, &report, output, errors);
     };
-    let Some(candidate) = load_rehearse_bundle(opts.candidate, opts.library, true) else {
+    let Some(mut candidate) =
+        load_rehearse_bundle(opts.candidate, opts.library, opts.migrate_file.is_none())
+    else {
         report.refuse(
             ErrorCode::UpgradeBundleFormat as u16,
             "bundle",
@@ -152,6 +155,21 @@ pub fn run_rehearse(
         );
         return emit_rehearsal(opts.json, opts.migration, &report, output, errors);
     };
+    if let Some(mf) = opts.migrate_file {
+        let mut mdiags = DiagBag::new();
+        let mut msources = SourceMap::new();
+        let Some((attached, _)) = attach_migration_file(&candidate, mf, &mut mdiags, &mut msources)
+        else {
+            let msg = mdiags
+                .items()
+                .first()
+                .map(|d| d.message.to_string())
+                .unwrap_or_else(|| "migration file could not be bundled".to_string());
+            report.refuse(ErrorCode::UpgradeBundleFormat as u16, "bundle", msg);
+            return emit_rehearsal(opts.json, opts.migration, &report, output, errors);
+        };
+        candidate = attached;
+    }
     let recorded_context = match opts.compile_context {
         None => None,
         Some(ctx_path) => {
@@ -246,9 +264,10 @@ pub fn run_rehearse(
         .name
         .as_deref();
 
+    let (mig_img, mig_svc) = next_img.migration_target();
     if run_migration_state(
-        &next_img.image,
-        next_img.service,
+        mig_img,
+        mig_svc,
         opts.migration,
         old_state_type_name,
         exp.state,

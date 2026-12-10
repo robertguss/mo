@@ -39,6 +39,7 @@ pub struct DiffOptions<'a> {
     pub new_file: &'a [u8],
     pub data_dir: Option<&'a Path>,
     pub migration: Option<&'a str>,
+    pub migrate_file: Option<&'a [u8]>,
     pub allow_alarms: bool,
     pub json: bool,
     pub library: Option<&'a Path>,
@@ -2075,6 +2076,7 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
     }
     let mut new_s = load_side(opts.new_file, opts.library);
     if new_s.program.is_none()
+        && opts.migrate_file.is_none()
         && let Some(upgraded) =
             load_side_with_upgrade_old(opts.new_file, &old_s, opts.migration, opts.library)
     {
@@ -2214,6 +2216,7 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
             changed_durable_actors: &changed_durable_actors,
             data_dir: opts.data_dir,
             migration: opts.migration,
+            migrate_file: opts.migrate_file,
             library: opts.library,
             library_mode: &lib_mode,
         });
@@ -2613,6 +2616,7 @@ mod tests {
                 new_file: main_mo.as_os_str().as_encoded_bytes(),
                 data_dir: None,
                 migration: None,
+                migrate_file: None,
                 allow_alarms: false,
                 json: false,
                 library: None,
@@ -2661,6 +2665,7 @@ mod tests {
                 new_file: v2.as_os_str().as_encoded_bytes(),
                 data_dir: None,
                 migration: None,
+                migrate_file: None,
                 allow_alarms: false,
                 json: false,
                 library: None,
@@ -2725,6 +2730,7 @@ mod tests {
                 new_file: v2.as_os_str().as_encoded_bytes(),
                 data_dir: None,
                 migration: None,
+                migrate_file: None,
                 allow_alarms: false,
                 json: false,
                 library: None,
@@ -2748,6 +2754,7 @@ mod tests {
                 new_file: v2.as_os_str().as_encoded_bytes(),
                 data_dir: None,
                 migration: None,
+                migrate_file: None,
                 allow_alarms: false,
                 json: true,
                 library: None,
@@ -2771,6 +2778,7 @@ mod tests {
                 new_file: v1.as_os_str().as_encoded_bytes(),
                 data_dir: None,
                 migration: None,
+                migrate_file: None,
                 allow_alarms: false,
                 json: true,
                 library: None,
@@ -2842,6 +2850,7 @@ mod tests {
                 new_file: dir.join("v2/main.mo").as_os_str().as_encoded_bytes(),
                 data_dir: None,
                 migration: None,
+                migrate_file: None,
                 allow_alarms: false,
                 json: true,
                 library: None,

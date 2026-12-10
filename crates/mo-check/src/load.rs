@@ -4023,11 +4023,12 @@ pub fn load_bundle_with_template(
             }
             if ok {
                 for i in 1..count {
-                    let is_upgrade_old = loader.sources.get(i).is_some_and(|s| {
+                    let is_extra_root = loader.sources.get(i).is_some_and(|s| {
                         s.path_bytes() == b"UpgradeOld"
                             || s.path_bytes().starts_with(b"UpgradeOld.")
+                            || s.path_bytes().starts_with(b".mo/migrate/")
                     });
-                    if is_upgrade_old
+                    if is_extra_root
                         && loader
                             .index_module_pkg(i, None, Span::NONE, false, Some(0))
                             .is_none()

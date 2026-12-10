@@ -93,7 +93,12 @@ pub(crate) fn inspect_bundle_actor_records(
             .files
             .iter()
             .filter(|f| f.path == parsed.entry)
-            .chain(parsed.files.iter().filter(|f| f.path != parsed.entry))
+            .chain(parsed.files.iter().filter(|f| {
+                f.path != parsed.entry
+                    && !f
+                        .path
+                        .starts_with(crate::binary::bundle::MIGRATE_FILE_PREFIX)
+            }))
         {
             sources
                 .add_bytes(f.path.as_bytes().to_vec(), f.content.clone())
@@ -115,7 +120,11 @@ pub(crate) fn inspect_bundle_actor_records(
     let mut actors = Vec::new();
     let mut entry_has_main = false;
     for f in &parsed.files {
-        if f.path == "mo.lock" || f.path.ends_with("/mo.lock") {
+        if f.path == "mo.lock"
+            || f.path.ends_with("/mo.lock")
+            || f.path
+                .starts_with(crate::binary::bundle::MIGRATE_FILE_PREFIX)
+        {
             continue;
         }
         let mut sources = SourceMap::new();

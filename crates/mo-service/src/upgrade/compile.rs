@@ -41,6 +41,7 @@ fn write_bundle_diags(sources: &SourceMap, diags: &mut DiagBag, errors: &mut dyn
     let _ = errors.flush();
 }
 
+use crate::binary::bundle::{bundle_has_migration_files, strip_migration_files};
 use crate::binary::compile_context::read_compile_context;
 use crate::binary::sha256_bytes;
 use crate::store::programs::StoredProgram;
@@ -94,6 +95,7 @@ pub struct CompileJob {
     ctx_path: Option<PathBuf>,
     output_bc: PathBuf,
     output_ctx: PathBuf,
+    output_mig: PathBuf,
     diag_file: PathBuf,
     check_diag_file: PathBuf,
     child: Child,
@@ -168,6 +170,7 @@ impl CompileJob {
 
         let output_bc = work_dir.join("candidate.bc");
         let output_ctx = work_dir.join("candidate.bc.context");
+        let output_mig = work_dir.join("candidate.bc.migration");
         let diag_file = work_dir.join("diagnostics.txt");
         let check_diag_file = work_dir.join("check-diagnostics.txt");
 
@@ -227,6 +230,7 @@ impl CompileJob {
             ctx_path,
             output_bc,
             output_ctx,
+            output_mig,
             diag_file,
             check_diag_file,
             child,
@@ -436,15 +440,54 @@ impl CompileJob {
                         ))));
                     }
                 };
+                let (stored_bundle, stored_source, migration_image) =
+                    if bundle_has_migration_files(&self.bundle) {
+                        let Ok(mig_wire) = fs::read(&self.output_mig) else {
+                            return CompilePoll::Finished(Box::new(Err((
+                                ErrorCode::UpgradeCompileDiagnostic as u16,
+                                "compile",
+                                "compiled migration bytecode could not be read".to_string(),
+                            ))));
+                        };
+                        let mig_loaded = match load_service_image_with_hint(
+                            &mig_wire,
+                            mo_vm::Limits::default(),
+                            self.actor.as_deref(),
+                            module_hint.as_deref(),
+                            Some(&meta.schema),
+                        ) {
+                            Ok(v) => v,
+                            Err(msg) => {
+                                return CompilePoll::Finished(Box::new(Err((
+                                    ErrorCode::UpgradeCompileDiagnostic as u16,
+                                    "compile",
+                                    msg,
+                                ))));
+                            }
+                        };
+                        let Some((clean_bundle, clean_digest)) =
+                            strip_migration_files(&self.bundle)
+                        else {
+                            return CompilePoll::Finished(Box::new(Err((
+                                ErrorCode::UpgradeBundleFormat as u16,
+                                "bundle",
+                                "could not strip external migration files from candidate bundle"
+                                    .to_string(),
+                            ))));
+                        };
+                        (clean_bundle, clean_digest, Some(mig_loaded))
+                    } else {
+                        (self.bundle.clone(), sha256_bytes(&self.bundle), None)
+                    };
                 let image_key = image.file().program_checksum ^ (u64::from(service) << 32);
                 let program = StoredProgram {
-                    source: sha256_bytes(&self.bundle),
+                    source: stored_source,
                     build: self.build_digest,
                     schema: sha256_bytes(&meta.schema),
                     context_digest: ctx.digest,
                     image: image_key,
                     ordinal: self.ordinal,
-                    bundle: self.bundle.clone(),
+                    bundle: stored_bundle,
                     context: ctx_bytes,
                 };
                 CompilePoll::Finished(Box::new(Ok(UpgradeImage {
@@ -452,6 +495,7 @@ impl CompileJob {
                     service,
                     program,
                     schema_synthesized: false,
+                    migration_image,
                 })))
             }
             Err(e) => CompilePoll::Finished(Box::new(Err((
@@ -655,6 +699,17 @@ pub fn execute_emit_bundle_for(
         let _ = writeln!(errors, "mo: could not write compile context");
         return 1;
     }
+    if let Some(ref mig_wire) = res.migration_wire {
+        let mig_dest = {
+            let mut s = output_path.as_os_str().to_os_string();
+            s.push(".migration");
+            PathBuf::from(s)
+        };
+        if fs::write(&mig_dest, mig_wire).is_err() {
+            let _ = writeln!(errors, "mo: could not write migration bytecode");
+            return 1;
+        }
+    }
     0
 }
 
@@ -764,5 +819,6 @@ pub fn compile_image_sync_for(
         service: res.service_idx,
         program: res.program,
         schema_synthesized: res.schema_synthesized,
+        migration_image: res.migration_image,
     })
 }
