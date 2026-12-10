@@ -1422,7 +1422,7 @@ impl Scheduler<'_, '_, '_> {
         let upgraded = self
             .procs
             .get(&pid)
-            .is_some_and(|p| p.generation != cur_gen || p.code_swap_pending);
+            .is_some_and(|p| p.generation != cur_gen);
         self.finish_op_ok(pid, req.dest_reg, req.next_pc, Value::Bool(upgraded));
     }
 

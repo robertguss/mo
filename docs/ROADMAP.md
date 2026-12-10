@@ -15,8 +15,8 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 ## Current Position
 
 - **Active Phase:** Phase 7 — External Dogfood Hardening & Pre-1.0 Polish
-- **Active Milestone:** `7.1` Live-Upgrade & Capability Root Correctness `[GATE]`
-- **Next Required Action:** Review and approve the Milestone `7.1` Governance Gate design memo (`DF-014`, `DF-009`, `DF-002`) before writing code (`crates/mo-def/defs/version.def` remains `0.9.5`; any `1.0` evaluation is deferred until after Phase 7 and sustained real-world stability).
+- **Active Milestone:** `7.2` Prelude Hygiene, Type Ergonomics & Single-Step Migrations `[GATE]`
+- **Next Required Action:** Review and approve the Milestone `7.2` Governance Gate design memo (`DF-003`, `DF-005`, `DF-012`, `DF-013`) before writing code (`crates/mo-def/defs/version.def` remains `0.9.5`; any `1.0` evaluation is deferred until after Phase 7 and sustained real-world stability).
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
@@ -26,7 +26,7 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 2 / 2 | Done |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 4 / 4 | Done |
 | **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 4 / 4 | Done |
-| **Phase 7** | External Dogfood Hardening & Pre-1.0 Polish | 0 / 4 | In Progress |
+| **Phase 7** | External Dogfood Hardening & Pre-1.0 Polish | 1 / 4 | In Progress |
 
 ---
 
@@ -239,16 +239,19 @@ Resolve the real-world runtime, security, prelude, DX, and performance gaps expo
 dogfooding (`mo-links`, `DF-001`–`DF-014`) and Phase 6.4 audits before revisiting any `1.0`
 readiness evaluation. Each milestone gets its own deep-dive implementation plan before execution.
 
-- [ ] **7.1 Live-Upgrade & Capability Root Correctness `[GATE]`**
-  - **Fix (`DF-014`):** Make stdlib `Web.PubSub` (`pubsub_start`), `Web.JobPool` (`job_pool_start`),
-    and `Supervisor` (`lib/web.mo`, `lib/supervisor.mo`) handle `Process.CodeSwap` via
-    `receive_signal` + `Process.swap` so consecutive `mo push` calls never stall with
-    `E1415: old generation still pinned`.
+- [x] **7.1 Live-Upgrade & Capability Root Correctness `[GATE]`**
+  - **Fix (`DF-014`):** Make `Process.code_upgraded?` distinguish real cross-generation upgrades
+    from single-generation VOPR `--sim-code-swaps`, harden `Web.PubSub` (`pubsub_start`) swap-error
+    cleanup, and make `Web.JobPool` (`job_pool_start`), `Supervisor` (`lib/web.mo`,
+    `lib/supervisor.mo`), and `kits/worker-pool` gracefully drain and exit on `Process.CodeSwap`
+    so consecutive `mo push` calls never stall with `E1415: old generation still pinned`.
   - **Fix (`DF-009`):** Unify capability root directories under `mo serve --data DIR` so `Files`,
-    `ReadFiles`, `Command`, and `Sqlite` share a single consistent root (matching `mo serve --help`).
-  - **Fix (`DF-002`):** Provide atomic `0o600` creation for private SQLite databases (and assess
-    `Files` permissions surface) so apps never widen authority to `Command` (`chmod 600`) or suffer
-    a TOCTOU window.
+    `ReadFiles`, `Command`, and `Sqlite` share a single consistent root (matching `mo serve --help`)
+    while protecting reserved durable-actor stores (`service.sqlite*`, `actors.sqlite*`, `actors/`)
+    across single-core, multi-core workers, and `Command.allow_read_path`.
+  - **Fix (`DF-002`):** Create newly opened SQLite databases atomically with mode `0o600` (with
+    SQLite propagating `0o600` onto `-wal`/`-shm` sidecars while preserving existing DB file
+    permissions) so apps never widen authority to `Command` (`chmod 600`) or suffer a TOCTOU window.
   - **Exit Gate:** Two consecutive live `mo push` upgrades succeed with zero `--force-purge` over
     `HttpServer` + `Web.PubSub` + `Web.JobPool` + `Supervisor`; integration test proves `mo serve
     --data DIR` aligns `Sqlite`, `Files`, `ReadFiles`, and `Command` roots; `Sqlite.open` DB +

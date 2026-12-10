@@ -959,19 +959,6 @@ fn set_env_var(env: &mut Vec<(String, String)>, key: &str, value: String) {
     }
 }
 
-fn entry_root_dir(entry_file: Option<&[u8]>) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
-    if let Some(raw) = entry_file {
-        let p = Path::new(std::ffi::OsStr::from_bytes(raw));
-        if let Some(parent) = p.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            return parent.to_path_buf();
-        }
-    }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-}
-
 pub fn run_serve_hybrid(
     opts: &HybridServeOptions<'_>,
     output: &mut dyn Write,
@@ -1167,12 +1154,11 @@ pub fn run_serve_hybrid(
     let wrote_ready = Arc::new(AtomicBool::new(false));
     let ready_file_owned = opts.ready_file.map(Path::to_path_buf);
     let data_dir_owned = opts.data_dir.to_path_buf();
-    let root_dir = entry_root_dir(opts.entry_file);
 
     let mut exit_code = 0i32;
     let cur_locked = *locked_port.lock().unwrap_or_else(PoisonError::into_inner);
     let env = build_generation_env(opts.bind, opts.port, cur_locked, opts.allow_host);
-    match HostContext::stdio_with_roots(Vec::new(), env, Some(&root_dir), Some(opts.data_dir)) {
+    match HostContext::stdio_with_roots(Vec::new(), env, Some(opts.data_dir), Some(opts.data_dir)) {
         Err(msg) => {
             let _ = writeln!(errors, "error E1409: {msg}");
             exit_code = 1;

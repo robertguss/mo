@@ -2341,7 +2341,7 @@ impl WorkerRuntime<'_, '_, '_, '_> {
                 .unwrap_or_else(PoisonError::into_inner);
             st.procs
                 .get(&pid)
-                .is_some_and(|m| m.code_swap_pending || m.generation != st.current_gen.id)
+                .is_some_and(|m| m.generation != st.current_gen.id)
         } else {
             false
         };

@@ -894,7 +894,7 @@ def main() -> None:
             if res.returncode != 0:
                 raise SystemExit(f"mo kit add {kit} failed:\n{res.stdout}\n{res.stderr}")
 
-        cert_path, key_path = generate_self_signed_tls(app_dir)
+        cert_path, key_path = generate_self_signed_tls(data_dir)
         main_mo = app_dir / "main.mo"
         main_mo.write_text(build_arvo_main("v1"), encoding="utf-8")
 
