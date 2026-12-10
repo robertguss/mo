@@ -1015,6 +1015,52 @@ fn sqlite_real_confinement_authorizer_limits_and_fake_parity() {
 
     let jm = query(&mut ctx, &db, "PRAGMA journal_mode", empty_params.clone());
     assert!(value_print(&fx.types, fx.res_sql_rows, &jm).contains("String(\"wal\")"));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let db_mode = std::fs::metadata(root_dir.join("app.db"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(db_mode, 0o600);
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = root_dir.join(format!("app.db{suffix}"));
+            assert!(
+                sidecar.exists(),
+                "expected WAL sidecar {} to exist",
+                sidecar.display()
+            );
+            let sidecar_mode = std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777;
+            assert_eq!(sidecar_mode, 0o600);
+        }
+        let existing_path = root_dir.join("existing.db");
+        let existing_conn = rusqlite::Connection::open(&existing_path).unwrap();
+        existing_conn
+            .execute_batch("CREATE TABLE keep (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        drop(existing_conn);
+        std::fs::set_permissions(&existing_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let reopened = open(&mut ctx, &sql_cap, "existing.db").unwrap();
+        assert_eq!(reopened.as_tag(), 0);
+        let preserved_mode = std::fs::metadata(&existing_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(preserved_mode, 0o640);
+        drop(reopened);
+
+        let ro_dir = root_dir.join("rodir");
+        std::fs::create_dir(&ro_dir).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let ro_res = open(&mut ctx, &sql_cap, "rodir/cannot-create.db").unwrap();
+        assert!(
+            value_print(&fx.types, fx.res_db, &ro_res).starts_with("Error(SqlFailed("),
+            "read-only dir open should return SqlFailed"
+        );
+        assert!(!ro_dir.join("cannot-create.db").exists());
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let fk = query(&mut ctx, &db, "PRAGMA foreign_keys", empty_params.clone());
     assert!(value_print(&fx.types, fx.res_sql_rows, &fk).contains("Integer(1)"));
     let rows = query(

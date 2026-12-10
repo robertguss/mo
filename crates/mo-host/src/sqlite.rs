@@ -21,7 +21,7 @@ use rusqlite::limits::Limit;
 use rusqlite::types::{Value as SqlParam, ValueRef};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 #[cfg(unix)]
-use rustix::fs::{AtFlags, CWD, FileType, statat};
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, statat, unlinkat};
 #[cfg(unix)]
 use rustix::io::{Errno, fcntl_dupfd_cloexec};
 
@@ -468,6 +468,15 @@ fn init_real_wal_connection(conn: &Connection) -> Result<(), String> {
         }
     }
     Err("database is locked".to_string())
+}
+
+#[cfg(unix)]
+fn unlink_new_db_files(dir_fd: BorrowedFd<'_>, leaf: &str) {
+    const SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+    for suffix in SUFFIXES {
+        let candidate = format!("{leaf}{suffix}");
+        let _ = unlinkat(dir_fd, candidate.as_str(), AtFlags::empty());
+    }
 }
 
 #[cfg(unix)]
@@ -1171,9 +1180,35 @@ fn open_real(
     let guard = SQLITE_OPEN_MUTEX
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let created_new = match openat(
+        dir_fd.as_fd(),
+        leaf,
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::from_bits_truncate(0o600),
+    ) {
+        Ok(fd) => {
+            drop(fd);
+            true
+        }
+        Err(Errno::EXIST) => false,
+        Err(e) => {
+            drop(guard);
+            let after_outside = check_leaf_and_sidecars(dir_fd.as_fd(), leaf)
+                .err()
+                .is_some_and(|(o, _)| o);
+            return if after_outside || e == Errno::LOOP {
+                error_outside_folder(heap, types, result_ty, path_val)
+            } else {
+                error_failed(heap, types, result_ty, &e.to_string())
+            };
+        }
+    };
     let conn = match Connection::open_with_flags(&full_path, open_flags) {
         Ok(c) => c,
         Err(e) => {
+            if created_new {
+                unlink_new_db_files(dir_fd.as_fd(), leaf);
+            }
             drop(guard);
             let after_outside = check_leaf_and_sidecars(dir_fd.as_fd(), leaf)
                 .err()
@@ -1193,6 +1228,9 @@ fn open_real(
 
     if let Err((outside, reason)) = check_leaf_and_sidecars(dir_fd.as_fd(), leaf) {
         drop(conn);
+        if created_new {
+            unlink_new_db_files(dir_fd.as_fd(), leaf);
+        }
         drop(guard);
         return if outside {
             error_outside_folder(heap, types, result_ty, path_val)
@@ -1226,6 +1264,9 @@ fn open_real(
         Ok(ids) => ids,
         Err(outside) => {
             drop(conn);
+            if created_new {
+                unlink_new_db_files(dir_fd.as_fd(), leaf);
+            }
             drop(guard);
             return if outside {
                 error_outside_folder(heap, types, result_ty, path_val)
@@ -1234,14 +1275,17 @@ fn open_real(
             };
         }
     };
-    drop(dir_fd);
 
     let _ = conn.busy_timeout(Duration::from_millis(5000));
     if let Err(msg) = init_real_wal_connection(&conn) {
         drop(conn);
+        if created_new {
+            unlink_new_db_files(dir_fd.as_fd(), leaf);
+        }
         drop(guard);
         return error_failed(heap, types, result_ty, &msg);
     }
+    drop(dir_fd);
     drop(guard);
 
     let handle = if let Some(pool) = sqlite_pool {
