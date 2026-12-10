@@ -905,36 +905,9 @@ pub fn run_serve_service(
         return 1;
     }
 
-    if let Err(reason) = crate::store_path::refuse_legacy_actor_store(opts.data_dir) {
+    if let Err(reason) = crate::store_path::validate_data_dir(opts.data_dir) {
         emit_diag(errors, ErrorCode::ToolServiceStart, &reason);
         return 1;
-    }
-
-    match std::fs::metadata(opts.data_dir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => {
-            emit_diag(
-                errors,
-                ErrorCode::ToolServiceStart,
-                &format!(
-                    "mo serve can't use the data folder {}: Not a directory",
-                    opts.data_dir.display()
-                ),
-            );
-            return 1;
-        }
-        Err(e) => {
-            emit_diag(
-                errors,
-                ErrorCode::ToolServiceStart,
-                &format!(
-                    "mo serve can't use the data folder {}: {}",
-                    opts.data_dir.display(),
-                    io_err_short(&e)
-                ),
-            );
-            return 1;
-        }
     }
 
     let mut candidate_bundle: Option<(Vec<u8>, [u8; 32])> = None;
@@ -1237,14 +1210,5 @@ fn run_startup_check_child(
                 Err(e) => return Err(e),
             },
         }
-    }
-}
-
-fn io_err_short(e: &std::io::Error) -> &'static str {
-    match e.kind() {
-        std::io::ErrorKind::NotFound => "No such file or directory",
-        std::io::ErrorKind::PermissionDenied => "Permission denied",
-        std::io::ErrorKind::NotADirectory => "Not a directory",
-        _ => "I/O error",
     }
 }

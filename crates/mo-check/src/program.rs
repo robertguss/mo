@@ -1315,12 +1315,7 @@ fn check_program_inner(
         Vec::new()
     };
 
-    let raw_constants = crate::infer::bodies::collect_checked_constants(
-        &constants,
-        &(0..constants.items.len()).collect::<Vec<_>>(),
-    );
     if !check_services(
-        sources,
         &modules,
         &interfaces,
         &mut signatures,
@@ -1329,8 +1324,6 @@ fn check_program_inner(
         &mut services,
         &order,
         &functions,
-        &raw_constants,
-        &specs,
         diags,
         &mut arena_remaining,
     ) {
@@ -1365,6 +1358,11 @@ fn check_program_inner(
     ) {
         return None;
     }
+
+    let raw_constants = crate::infer::bodies::collect_checked_constants(
+        &constants,
+        &(0..constants.items.len()).collect::<Vec<_>>(),
+    );
 
     if !check_capture_arguments(
         &modules,

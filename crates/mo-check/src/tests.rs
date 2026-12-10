@@ -2278,30 +2278,37 @@ fn services_fixes_promises_queries_migrations_and_apis() {
     let mres = check_migration_entry(&mut prog, b"migrate", old_ty, &mut mdiags);
     assert!(matches!(mres, QueryEntryStatus::Accepted(_)) && !mdiags.has_any());
 
-    let bare_state = "module Main\n\
-                      durable actor Counter\n  state Int = 0\n  calls bump\nend\n\
-                      fn bump(state: Int, _now: Time) : Int\n  state + 1\nend\n";
-    let (prog, diags) = check_inline_program(bare_state, false);
-    assert!(prog.is_none());
-    assert_eq!(diags.items()[0].code, ErrorCode::ServiceStateResult);
-    assert_eq!(diags.items()[0].fixes.len(), 2);
-    for fix in &diags.items()[0].fixes {
-        let mut edits = fix.edits.clone();
-        edits.sort_by_key(|b| std::cmp::Reverse(b.span.start));
-        let mut patched = bare_state.to_string();
-        for edit in edits {
-            patched.replace_range(
-                (edit.span.start as usize)..(edit.span.end as usize),
-                &edit.replacement.as_str_lossy(),
-            );
-        }
-        let (prog2, diags2) = check_inline_program(&patched, false);
-        assert!(
-            prog2.is_some() && !diags2.has_any(),
-            "patched bare-state failed:\n{patched}\n{:?}",
-            diags2.items()
-        );
-    }
+    let readonly_state = "module Main\n\
+                          struct Snap\n  count: Int\nend\n\
+                          enum ReadErr\n  Locked\nend\n\
+                          durable actor Counter\n  state Snap = Snap(count: 0)\n  calls current, try_current, inc\nend\n\
+                          fn current(state: Snap, _now: Time) : Snap\n  state\nend\n\
+                          fn try_current(state: Snap, _now: Time) : Result(Snap, ReadErr)\n  Ok(state)\nend\n\
+                          fn inc(state: Snap, _now: Time) : (Snap, Int)\n  next = Snap(count: state.count + 1)\n  (next, next.count)\nend\n";
+    let (prog, diags) = check_inline_program(readonly_state, false);
+    assert!(
+        prog.is_some() && !diags.has_any(),
+        "read-only actor calls returning State or Result(State, E) must be accepted: {:?}",
+        diags.items()
+    );
+    let prog = prog.unwrap();
+    assert_eq!(prog.services[0].tools[0].reply, ServiceReply::ReadOnly);
+    assert_eq!(prog.services[0].tools[1].reply, ServiceReply::ReadOnly);
+    assert_eq!(prog.services[0].tools[2].reply, ServiceReply::Update);
+
+    let int_state = "module Main\n\
+                     durable actor IntCounter\n  state Int = 0\n  calls get\nend\n\
+                     fn get(state: Int, _now: Time) : Int\n  state\nend\n";
+    let (prog, diags) = check_inline_program(int_state, false);
+    assert!(
+        prog.is_some() && !diags.has_any(),
+        "read-only actor call returning Int state must be accepted: {:?}",
+        diags.items()
+    );
+    assert_eq!(
+        prog.unwrap().services[0].tools[0].reply,
+        ServiceReply::ReadOnly
+    );
 
     let actor_src = "module Main\n\
                      struct CounterState\n  total: Int\nend\n\

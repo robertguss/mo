@@ -232,6 +232,33 @@ pub(crate) fn refuse_legacy_actor_store(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn validate_data_dir(data_dir: &Path) -> Result<(), String> {
+    refuse_legacy_actor_store(data_dir)?;
+    match std::fs::metadata(data_dir) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(format!(
+            "mo serve can't use the data folder {}: Not a directory",
+            data_dir.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "mo serve can't use the data folder {}: No such file or directory (create it first with `mkdir -p {}`; mo serve does not auto-create --data)",
+            data_dir.display(),
+            data_dir.display()
+        )),
+        Err(e) => {
+            let short = match e.kind() {
+                std::io::ErrorKind::PermissionDenied => "Permission denied",
+                std::io::ErrorKind::NotADirectory => "Not a directory",
+                _ => "I/O error",
+            };
+            Err(format!(
+                "mo serve can't use the data folder {}: {short}",
+                data_dir.display()
+            ))
+        }
+    }
+}
+
 fn parse_store_identity_actor_name(
     store_path: &Path,
     owner: Option<String>,

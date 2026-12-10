@@ -15,7 +15,6 @@ pub mod packages;
 pub mod patterns;
 pub mod program;
 pub mod recursion;
-pub mod service_fixes;
 pub mod service_promises;
 pub mod services;
 pub mod signatures;

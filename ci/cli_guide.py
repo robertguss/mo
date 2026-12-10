@@ -224,20 +224,10 @@ def guide_claims(binary):
          "an application `Error` is still inside `Ok`.",
          "Helpers may receive the handle.",
          "A promise whose inputs include an actor capability is E1400.",
-         "Importing an actor module does not start it.",
-         "`mo fix` applies neither alternative.",
-         "A `Result(State, E)` callable receives no fixes.",
-         "Functions on the module's `expose` line receive no fixes because callers in other "
-         "modules cannot be updated.",
-         "Functions whose names end in `?` receive no fixes because a `?` name must still "
-         "return `Bool`.")
+         "Importing an actor module does not start it.")
     refuses(['run', 'tests/errors/e1408/main.mo'], '1408', 'mo run does not start durable actors; use mo serve',
             '`mo run` on a durable-actor entry module refuses with E1408, '
             '"mo run does not start durable actors; use mo serve".')
-    refuses(['check', 'tests/errors/e0101/main.mo'], '0101',
-            'a service tool returns only its state',
-            'An actor callable that returns exactly `State` or `Result(State, E)` gets E0101, '
-            '"a service tool returns only its state".')
     refuses(['check', 'tests/errors/e0100-generic/main.mo'], '0100',
             'a service handler is generic',
             'A selected generic handler gets E0100, "a service handler is generic".')

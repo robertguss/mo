@@ -972,28 +972,9 @@ pub fn run_serve_hybrid(
         );
         return 1;
     }
-    if let Err(reason) = refuse_legacy_actor_store(opts.data_dir) {
+    if let Err(reason) = crate::store_path::validate_data_dir(opts.data_dir) {
         let _ = writeln!(errors, "error E1409: {reason}");
         return 1;
-    }
-    match std::fs::metadata(opts.data_dir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => {
-            let _ = writeln!(
-                errors,
-                "error E1409: mo serve can't use the data folder {}: Not a directory",
-                opts.data_dir.display()
-            );
-            return 1;
-        }
-        Err(e) => {
-            let _ = writeln!(
-                errors,
-                "error E1409: mo serve can't use the data folder {}: {e}",
-                opts.data_dir.display()
-            );
-            return 1;
-        }
     }
 
     let InitialBundle {

@@ -982,3 +982,95 @@ end
     assert!(exit2.success(), "serve2 failed to stop cleanly: {exit2}");
     Ok(())
 }
+
+#[test]
+fn missing_data_dir_reports_mkdir_hint_and_readonly_actor_state_calls_work() -> TestResult<()> {
+    let dir = TempDir::new("df012-serve-state")?;
+    let src = dir.path().join("main.mo");
+    let missing_data = dir.path().join("missing-data");
+    let program = r#"module Main
+
+enum ReadErr
+  Empty
+end
+
+struct State
+  count: Int
+end
+
+durable actor Counter
+  state State = State(count: 0)
+  calls increment, snapshot, try_snapshot
+end
+
+fn increment(s: State, _t: Time) : (State, Int)
+  next = State(count: s.count + 1)
+  (next, next.count)
+end
+
+fn snapshot(s: State, _t: Time) : State
+  s
+end
+
+fn try_snapshot(s: State, _t: Time) : Result(State, ReadErr)
+  if s.count == 0
+    Error(Empty)
+  else
+    Ok(s)
+  end
+end
+
+fn main(c: Counter) : Unit
+  _ = c
+  Unit
+end
+
+test "read-only actor calls can return State and Result(State, E)"
+  t0 = Time.parse("2026-01-01T00:00:00Z") or stop "time"
+  sim = Actor.start_at(Counter, t0)
+  assert Actor.send(sim, Counter.try_snapshot) == Ok(Error(Empty))
+  assert Actor.send(sim, Counter.increment) == Ok(1)
+  assert Actor.send(sim, Counter.snapshot) == Ok(State(count: 1))
+  assert Actor.send(sim, Counter.try_snapshot) == Ok(Ok(State(count: 1)))
+  assert Actor.send(sim, Counter.snapshot) == Ok(State(count: 1))
+end
+"#;
+    fs::write(&src, program)?;
+
+    let test_out = Command::new(mo_bin())
+        .args(["test", src.to_str().ok_or("src")?])
+        .output()?;
+    assert!(
+        test_out.status.success(),
+        "mo test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&test_out.stdout),
+        String::from_utf8_lossy(&test_out.stderr),
+    );
+
+    let serve_out = Command::new(mo_bin())
+        .args([
+            "serve",
+            src.to_str().ok_or("src")?,
+            "--data",
+            missing_data.to_str().ok_or("missing")?,
+            "--port",
+            "0",
+            "--unconfined",
+        ])
+        .output()?;
+    assert!(!serve_out.status.success(), "expected E1409 refusal");
+    let stderr = String::from_utf8_lossy(&serve_out.stderr);
+    assert!(
+        stderr.contains("error E1409:"),
+        "expected E1409 in stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("mkdir -p {}", missing_data.display())),
+        "expected mkdir -p hint in stderr, got: {stderr}"
+    );
+    assert!(
+        !missing_data.exists(),
+        "mo serve must not auto-create missing --data folder"
+    );
+    Ok(())
+}

@@ -666,9 +666,9 @@ The ordinary type-table rules also refuse unnamed record fields. These checks
 apply independently to each service. Shapes describe representation only;
 they do not grant permission to expose a hidden type.
 
-The loader checks the D313 classification independently of the compiler.
-Bare `State` and `Result(State, E)` refuse. Only `(State, Reply)` and
-`Result((State, Reply), E)` have read-only = 0; all other results have
+The loader checks the result classification independently of the compiler.
+Only `(State, Reply)` and `Result((State, Reply), E)` have read-only = 0; all
+other results (including bare `State` and `Result(State, E)`) have
 read-only = 1. Built-in Result uses a nominal choice name beginning `Result(`,
 with unnamed one-field `Ok` and `Error` cases in that order. State, parameters
 and results must contain no capability, function or closure-environment type,

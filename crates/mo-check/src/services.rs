@@ -1,4 +1,4 @@
-use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
+use mo_base::{DiagBag, Diagnostic, Span};
 use mo_def::ErrorCode;
 use mo_def::limits::{
     MO_LIMIT_PROGRAM_CHECK_WORK, MO_LIMIT_SERVICE_PROMISES, MO_LIMIT_SOURCE_ABILITY_DEPTH,
@@ -9,15 +9,13 @@ use mo_syntax::{DURATION_UNITS, NodeId, SyntaxKind};
 use crate::abilities::{AbilityArena, AbilityContext};
 use crate::captures::check_service_purity;
 use crate::checked::{
-    CheckedBody, CheckedConstant, CheckedFunction, CheckedProgram, CheckedService,
-    CheckedServiceTimer, CheckedServiceTool, CheckedSpec, PurityRule, QueryEntryStatus, QueryInput,
-    ServiceReply,
+    CheckedBody, CheckedFunction, CheckedProgram, CheckedService, CheckedServiceTimer,
+    CheckedServiceTool, PurityRule, QueryEntryStatus, QueryInput, ServiceReply,
 };
 use crate::ids::{CheckedFuncId, FuncSigId, ModuleId, SymIdx, SymRef, TypeId};
 use crate::infer::{ConstantContext, ProgramServicesView, check_service_value};
 use crate::load::ModuleSet;
 use crate::modules::ModuleInterfaces;
-use crate::service_fixes::report_service_state_error;
 use crate::signatures::{Signatures, resolve_service_type};
 use crate::types::SourceTypeKind;
 
@@ -712,11 +710,10 @@ pub(crate) fn prepare_services(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "service checking mirrors C mo_check_services and threads shared checker state"
+    reason = "service checking threads shared checker state across initializer, timers, and wire checks"
 )]
 #[must_use]
 pub(crate) fn check_services(
-    sources: Option<&SourceMap>,
     modules: &ModuleSet,
     interfaces: &ModuleInterfaces,
     signatures: &mut Signatures,
@@ -725,8 +722,6 @@ pub(crate) fn check_services(
     services: &mut [CheckedService],
     function_sigs: &[FuncSigId],
     functions: &[CheckedFunction],
-    raw_constants: &[CheckedConstant],
-    specs: &[CheckedSpec],
     diags: &mut DiagBag,
     arena_remaining: &mut usize,
 ) -> bool {
@@ -772,74 +767,6 @@ pub(crate) fn check_services(
             return false;
         }
         services[i].initializer = init_body;
-
-        let tool_list: Vec<(NodeId, CheckedFuncId)> = services[i]
-            .tools
-            .iter()
-            .map(|t| (t.name, t.function))
-            .collect();
-        for (tool_name, tool_func) in tool_list {
-            let sig_id = functions[tool_func.index()].signature;
-            let Some(sig_ty) = signatures.functions[sig_id.index()].ty else {
-                return false;
-            };
-            let Some(&result_ty) = signatures.types.get(sig_ty).arguments.last() else {
-                return false;
-            };
-            let mut p = ServiceCheck {
-                modules,
-                interfaces,
-                signatures,
-                abilities_arena,
-                sig_to_func: &[],
-                diags,
-                arena_remaining,
-                span: tree.node(tool_name).span,
-                equal: Vec::new(),
-                visible: Vec::new(),
-                named: Vec::new(),
-                failed: false,
-            };
-            let bare = p.same(result_ty, state_ty, 0);
-            let wrapped = p.native(result_ty, "Result")
-                && p.signatures
-                    .types
-                    .get(result_ty)
-                    .arguments
-                    .first()
-                    .copied()
-                    .is_some_and(|ok_ty| p.same(ok_ty, state_ty, 0));
-            if p.failed {
-                return false;
-            }
-            if bare || wrapped {
-                let tool_span = tree.node(tool_name).span;
-                if let Some(src) = sources {
-                    report_service_state_error(
-                        src,
-                        modules,
-                        interfaces,
-                        signatures,
-                        functions,
-                        raw_constants,
-                        specs,
-                        services,
-                        tool_name,
-                        tool_span,
-                        tool_func,
-                        wrapped,
-                        diags,
-                    );
-                } else {
-                    let msg = "a service tool returns only its state";
-                    let _ = diags.push(
-                        Diagnostic::new(ErrorCode::ServiceStateResult, tool_span, msg)
-                            .with_primary_text(msg),
-                    );
-                }
-                return false;
-            }
-        }
 
         let timer_syntaxes: Vec<NodeId> = services[i].timers.iter().map(|t| t.syntax).collect();
         for (j, timer_syntax) in timer_syntaxes.into_iter().enumerate() {
