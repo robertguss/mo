@@ -116,20 +116,23 @@ impl<'a> InferState<'a> {
         }
         if self.terms[t.index()].variable {
             let num = self.terms[t.index()].numeric;
-            if num == 0 {
-                let _ = self.problem(
-                    ErrorCode::CannotInfer,
-                    self.span,
-                    "no use decides this expression's type",
-                    Some(
-                        "A function's signature gives its types; inside a body types are \
-                         inferred from all their uses (reference 5.1).",
-                    ),
-                    None,
-                );
-                return None;
-            }
-            let default_name = if (num & NUM_INT) != 0 {
+            let default_name = if num == 0 {
+                if self.terms[t.index()].diverging {
+                    "Unit"
+                } else {
+                    let _ = self.problem(
+                        ErrorCode::CannotInfer,
+                        self.span,
+                        "no use decides this expression's type",
+                        Some(
+                            "A function's signature gives its types; inside a body types are \
+                             inferred from all their uses (reference 5.1).",
+                        ),
+                        None,
+                    );
+                    return None;
+                }
+            } else if (num & NUM_INT) != 0 {
                 "Int"
             } else {
                 "Decimal"

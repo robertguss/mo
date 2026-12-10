@@ -3301,6 +3301,24 @@ fn stop_branches(flag: Bool) : Int
   0
 end
 
+fn take_text(s: Text) : Text
+  s
+end
+
+fn bound_diverge_polymorphic(flag: Bool, opt: Option(Int)) : Text
+  z = case opt
+    Some(_): return "some"
+    None: return "none"
+  end
+  _ = take_text(z)
+  w = if flag
+    return "yes"
+  else
+    return "no"
+  end
+  take_text(w)
+end
+
 fn nested_diverge(a: Bool, b: Bool) : Int
   if a
     if b

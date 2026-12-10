@@ -955,13 +955,7 @@ impl<'a> InferState<'a> {
         if never && expected.is_none() {
             let root = self.root(result_ty);
             if self.terms[root.index()].variable {
-                let Some(u) = self.native("Unit", 0) else {
-                    return InferValue::none();
-                };
-                if !self.unify(result_ty, u, 0) {
-                    return InferValue::none();
-                }
-                emitted.ty = Some(u);
+                self.terms[root.index()].diverging = true;
             }
         }
         if let Some(gid) = emitted.graph {
@@ -1098,13 +1092,7 @@ impl<'a> InferState<'a> {
             } else {
                 let root = self.root(result_ty);
                 if self.terms[root.index()].variable {
-                    let Some(u) = self.native("Unit", 0) else {
-                        return InferValue::none();
-                    };
-                    if !self.unify(result_ty, u, 0) {
-                        return InferValue::none();
-                    }
-                    result_ty = u;
+                    self.terms[root.index()].diverging = true;
                 }
             }
         }
