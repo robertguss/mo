@@ -326,6 +326,28 @@ impl<'a> InferState<'a> {
 
     pub(crate) fn finish_notes(&mut self, mut items: Option<&mut Vec<InferredExpression>>) -> bool {
         let note_ids: Vec<NoteId> = self.iter_notes().collect();
+        for &nid in &note_ids {
+            let note = &self.notes[nid.index()];
+            if note.never
+                && note.syntax.is_some_and(|node| {
+                    matches!(
+                        self.node(node).kind,
+                        SyntaxKind::If | SyntaxKind::LineIf | SyntaxKind::Case
+                    )
+                })
+            {
+                let root = self.root(note.ty);
+                let term = &self.terms[root.index()];
+                if term.variable && term.numeric == 0 {
+                    let Some(unit) = self.native("Unit", 0) else {
+                        return false;
+                    };
+                    if !self.unify(root, unit, 0) {
+                        return false;
+                    }
+                }
+            }
+        }
         for nid in note_ids {
             let span = self.note_span(nid);
             self.span = span;

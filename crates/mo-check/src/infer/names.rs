@@ -24,6 +24,17 @@ impl<'a> InferState<'a> {
             .find(|&tp| self.signatures.types.get(tp).name.as_bytes() == name)
     }
 
+    pub(crate) fn filesystem_case_hint(&self, name: NodeId) -> Option<String> {
+        let case = crate::types::BUILTIN_CASES.iter().find(|case| {
+            matches!(case.ty, "EntryKind" | "FileError")
+                && case.name.as_bytes() == self.node_text(name)
+        })?;
+        Some(format!(
+            "Use {}.{} for the filesystem case (reference 10.5).",
+            case.ty, case.name
+        ))
+    }
+
     pub(crate) fn length_habit(&self, name: NodeId) -> Option<&'static str> {
         let text = self.node_text(name);
         if text == b"len" || text == b"length" {
@@ -1374,6 +1385,7 @@ impl<'a> InferState<'a> {
                 SyntaxKind::CapName | SyntaxKind::Qualified
             ) {
                 let span = self.node(node).span;
+                let hint = self.filesystem_case_hint(node);
                 let replacement = match self.node_text(node) {
                     b"True" => Some("true"),
                     b"False" => Some("false"),
@@ -1383,7 +1395,10 @@ impl<'a> InferState<'a> {
                     ErrorCode::NameUnknown,
                     span,
                     "no value of this name is visible",
-                    Some("Use a visible name or a declared case (reference 10.3)."),
+                    Some(
+                        hint.as_deref()
+                            .unwrap_or("Use a visible name or a declared case (reference 10.3)."),
+                    ),
                     None,
                 );
                 if let Some(replacement) = replacement

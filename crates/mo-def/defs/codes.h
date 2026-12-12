@@ -109,7 +109,6 @@
     X(98, FAKE_OUTSIDE_SPEC, "12.4")                                                               \
     X(99, SERVICE_BLOCK, "11.5")                                                                   \
     X(100, SERVICE_HANDLER, "11.5")                                                                \
-    X(101, SERVICE_STATE_RESULT, "11.5")                                                           \
     X(102, SERVICE_TOKEN, "11.5")                                                                  \
     X(103, SERVICE_VALUE, "11.5")                                                                  \
     X(104, SERVICE_CAPABILITY, "11.5")                                                             \

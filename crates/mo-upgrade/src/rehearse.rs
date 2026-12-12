@@ -5,7 +5,7 @@ use std::path::Path;
 use mo_base::{DiagBag, SourceMap};
 use mo_def::ErrorCode;
 use mo_def::limits::{MO_LIMIT_BUNDLE_BYTES, MO_LIMIT_EXPORT_BYTES};
-use mo_service::binary::bundle::BUNDLE_MAGIC;
+use mo_service::binary::bundle::{BUNDLE_MAGIC, BundleFile, read_bundle, write_bundle};
 use mo_service::binary::compile_context::read_compile_context;
 use mo_service::binary::export::read_export;
 use mo_service::binary::hex_encode;
@@ -20,6 +20,7 @@ pub struct RehearseOptions<'a> {
     pub candidate: &'a Path,
     pub actor: Option<&'a str>,
     pub migration: Option<&'a str>,
+    pub migration_file: Option<&'a [u8]>,
     pub compile_context: Option<&'a Path>,
     pub library: Option<&'a Path>,
     pub json: bool,
@@ -70,24 +71,40 @@ pub(crate) fn read_bounded_regular_file(path: &Path, limit: u64) -> Option<Vec<u
 fn load_rehearse_bundle(
     path: &Path,
     library: Option<&Path>,
-    allow_upgrade_old: bool,
+    candidate: Option<&RehearseOptions<'_>>,
 ) -> Option<Vec<u8>> {
     let bytes = read_bounded_regular_file(path, MO_LIMIT_BUNDLE_BYTES)?;
+    let mut diags = DiagBag::new();
     if bytes.starts_with(BUNDLE_MAGIC) {
+        if let Some(opts) = candidate
+            && let Some(path) = opts.migration_file
+        {
+            let content =
+                mo_service::upgrade::bundle::migration_source(path, opts.migration, &mut diags)?;
+            let mut parsed = read_bundle(&bytes)?;
+            parsed.files.push(BundleFile {
+                path: mo_check::load::MIGRATION_FILE.to_owned(),
+                content,
+            });
+            return Some(write_bundle(&parsed.entry, &parsed.files)?.0);
+        }
         return Some(bytes);
     }
     if path.extension().is_some_and(|ext| ext == "mo") {
-        let mut diags = DiagBag::new();
         let mut sources = SourceMap::new();
         let raw = path.as_os_str().as_encoded_bytes();
-        let (bundle, _) = bundle_from_path_opts(
-            raw,
-            library,
-            allow_upgrade_old,
-            false,
-            &mut diags,
-            &mut sources,
-        )?;
+        let (bundle, _) = match candidate {
+            Some(opts) => mo_service::upgrade::bundle::bundle_candidate(
+                raw,
+                library,
+                false,
+                opts.migration_file,
+                opts.migration,
+                &mut diags,
+                &mut sources,
+            ),
+            None => bundle_from_path_opts(raw, library, false, false, &mut diags, &mut sources),
+        }?;
         return Some(bundle);
     }
     Some(bytes)
@@ -136,7 +153,7 @@ pub fn run_rehearse(
         return emit_rehearsal(opts.json, opts.migration, &report, output, errors);
     }
 
-    let Some(old_bundle) = load_rehearse_bundle(opts.old_bundle, opts.library, false) else {
+    let Some(old_bundle) = load_rehearse_bundle(opts.old_bundle, opts.library, None) else {
         report.refuse(
             ErrorCode::UpgradeBundleFormat as u16,
             "bundle",
@@ -144,7 +161,7 @@ pub fn run_rehearse(
         );
         return emit_rehearsal(opts.json, opts.migration, &report, output, errors);
     };
-    let Some(candidate) = load_rehearse_bundle(opts.candidate, opts.library, true) else {
+    let Some(candidate) = load_rehearse_bundle(opts.candidate, opts.library, Some(opts)) else {
         report.refuse(
             ErrorCode::UpgradeBundleFormat as u16,
             "bundle",

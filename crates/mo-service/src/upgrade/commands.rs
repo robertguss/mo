@@ -18,7 +18,7 @@ use crate::listener::signals::install_signal_handlers;
 use crate::protocol::{Pf, ProtocolFunctions, build_protocol_image};
 use crate::store::history::{FolderStatus, read_program_from_file};
 
-use super::bundle::{bundle_from_path, bundle_from_path_opts};
+use super::bundle::{bundle_candidate, bundle_from_path_opts};
 use super::{UpgradeReport, compare_programs, program_metadata};
 
 pub struct UpgradeCheckOptions<'a> {
@@ -26,6 +26,7 @@ pub struct UpgradeCheckOptions<'a> {
     pub old_path: &'a Path,
     pub actor: Option<&'a str>,
     pub migration: Option<&'a str>,
+    pub migration_file: Option<&'a [u8]>,
     pub library: Option<&'a Path>,
     pub json: bool,
     pub build_digest: [u8; 32],
@@ -83,11 +84,12 @@ pub fn run_upgrade_check(
 
     let mut cand_sources = SourceMap::new();
     let mut cand_diags = DiagBag::new();
-    let Some((cand_bundle, cand_digest)) = bundle_from_path_opts(
+    let Some((cand_bundle, cand_digest)) = bundle_candidate(
         opts.candidate_path,
         opts.library,
-        true,
         false,
+        opts.migration_file,
+        opts.migration,
         &mut cand_diags,
         &mut cand_sources,
     ) else {
@@ -187,6 +189,7 @@ pub struct PushOptions<'a> {
     pub actor: Option<&'a str>,
     pub base_hex: Option<&'a str>,
     pub migration: Option<&'a str>,
+    pub migration_file: Option<&'a [u8]>,
     pub force_purge: bool,
     pub library: Option<&'a Path>,
     pub json: bool,
@@ -308,10 +311,12 @@ pub fn run_push(opts: &PushOptions<'_>, output: &mut dyn Write, errors: &mut dyn
 
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
-    let Some((bundle, cand_digest)) = bundle_from_path(
+    let Some((bundle, cand_digest)) = bundle_candidate(
         opts.candidate_path,
         opts.library,
         true,
+        opts.migration_file,
+        opts.migration,
         &mut diags,
         &mut sources,
     ) else {

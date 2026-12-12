@@ -71,21 +71,28 @@ pub(super) fn rehearse_migration(
             "could not bundle OLD program for migration rehearsal".to_string(),
         );
     };
-    let Some((new_bundle, _)) = bundle_from_loaded_program(
-        &inp.new_p.modules,
-        &inp.new_s.sources,
-        true,
-        false,
-        &mut bdiags,
-    ) else {
-        return fail_rehearsal(
-            alarms,
-            mig_name,
+    let source_bundle;
+    let new_bundle = if let Some(bundle) = inp.migration_bundle {
+        bundle
+    } else {
+        let Some((bundle, _)) = bundle_from_loaded_program(
+            &inp.new_p.modules,
+            &inp.new_s.sources,
             true,
-            "none",
-            Some(mig_name),
-            "could not bundle NEW program for migration rehearsal".to_string(),
-        );
+            false,
+            &mut bdiags,
+        ) else {
+            return fail_rehearsal(
+                alarms,
+                mig_name,
+                true,
+                "none",
+                Some(mig_name),
+                "could not bundle NEW program for migration rehearsal".to_string(),
+            );
+        };
+        source_bundle = bundle;
+        &source_bundle
     };
 
     let mut report = UpgradeReport::default();
@@ -182,7 +189,7 @@ pub(super) fn rehearse_migration(
     };
 
     let Some(next_img) = compile_image_sync_for(
-        &new_bundle,
+        new_bundle,
         Some(&old_bundle),
         Some(mig_name),
         actor_selector_bytes,

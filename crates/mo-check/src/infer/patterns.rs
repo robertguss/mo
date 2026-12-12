@@ -436,14 +436,18 @@ impl<'a> InferState<'a> {
             let data_id = def.and_then(|(s, _)| self.data_type(s));
             let Some((symbol, data_id)) = def.map(|(s, _)| s).zip(data_id) else {
                 let span = self.node(name).span;
+                let hint = prefix
+                    .is_none()
+                    .then(|| self.filesystem_case_hint(name))
+                    .flatten();
                 return self.problem(
                     ErrorCode::PatternConstructor,
                     span,
                     "a pattern doesn't name a record or case",
-                    Some(
+                    Some(hint.as_deref().unwrap_or(
                         "A pattern names a case or record, a literal, a tuple or a list \
                          (reference 7.3).",
-                    ),
+                    )),
                     None,
                 );
             };
@@ -991,7 +995,7 @@ impl<'a> InferState<'a> {
             self.native("Unit", 0)
         };
         let condition = self.native("Bool", 0);
-        let (Some(mut result_ty), Some(cond_ty)) = (result, condition) else {
+        let (Some(result_ty), Some(cond_ty)) = (result, condition) else {
             return InferValue::none();
         };
 
@@ -1080,18 +1084,6 @@ impl<'a> InferState<'a> {
             }
             never = never && br.never;
         }
-        if never {
-            result_ty = match expected {
-                Some(e) => e,
-                None => {
-                    let Some(u) = self.native("Unit", 0) else {
-                        return InferValue::none();
-                    };
-                    u
-                }
-            };
-        }
-        emitted.ty = Some(result_ty);
         emitted.never = never;
         emitted
     }

@@ -1154,50 +1154,6 @@ end
         .expect("mo check --recipe missing");
     assert_ne!(recipe_missing.status.code(), Some(0));
 
-    let svc_fix_file = dir.join("svc-fix.mo");
-    std::fs::write(
-        &svc_fix_file,
-        r#"module SvcFix
-
-struct State
-  count: Int
-end
-
-durable actor Counter
-  state State = State(count: 0)
-  calls bump
-end
-
-fn bump(s: State, _now: Time) : State
-  State(count: s.count + 1)
-end
-
-init = 1
-
-fn helper(s: State, now: Time) : State
-  bump(s, now)
-end
-
-test "calls bump"
-  _ = init
-  t = Time.from_unix_seconds(0) or stop "t"
-  assert bump(State(count: 0), t).count == 1
-end
-"#,
-    )
-    .expect("write svc-fix.mo");
-    let svc_check = Command::new(mo_bin())
-        .args(["check", "--json", &svc_fix_file.display().to_string()])
-        .output()
-        .expect("check service fix diagnostic");
-    assert_eq!(svc_check.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&svc_check.stdout)
-            .contains("return (state, Unit) to save the new state"),
-        "{}",
-        String::from_utf8_lossy(&svc_check.stdout)
-    );
-
     let trace_dir = dir.join("test-traces");
     let failing_test = dir.join("fail-trace.mo");
     std::fs::write(

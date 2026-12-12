@@ -184,3 +184,37 @@ end
         )],
     )
 }
+
+#[test]
+fn diverging_branches_preserve_expected_types_and_ambiguous_values_still_fail()
+-> Result<(), SourceError> {
+    check_mutations(
+        r#"
+module Main
+fn pick(flag: Bool) : Int
+  if flag
+    return 1
+  else
+    return 2
+  end
+end
+
+fn label(flag: Bool) : Text
+  case flag
+    true: return "yes"
+    false: return "no"
+  end
+end
+
+fn choose(flag: Bool)
+  _items = if flag: [1] else: []
+end
+"#,
+        &[(
+            "[1]",
+            "[]",
+            ErrorCode::CannotInfer,
+            "no use decides this expression's type",
+        )],
+    )
+}

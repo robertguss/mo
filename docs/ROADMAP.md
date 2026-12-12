@@ -15,8 +15,8 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 ## Current Position
 
 - **Active Phase:** Phase 7 — External Dogfood Hardening & Pre-1.0 Polish
-- **Active Milestone:** `7.2` Prelude Hygiene, Type Ergonomics & Single-Step Migrations `[GATE]`
-- **Next Required Action:** Review and approve the Milestone `7.2` Governance Gate design memo (`DF-003`, `DF-005`, `DF-012`, `DF-013`) before writing code (`crates/mo-def/defs/version.def` remains `0.9.5`; any `1.0` evaluation is deferred until after Phase 7 and sustained real-world stability).
+- **Active Milestone:** `7.3` External Project DX, CLI, Docs & Testing Polish
+- **Next Required Action:** Plan Milestone `7.3`, starting with project entry discovery and CLI checks. The version remains `0.9.5`. Defer any `1.0` evaluation until after Phase 7 and sustained real-world stability.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
@@ -26,7 +26,7 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 2 / 2 | Done |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 4 / 4 | Done |
 | **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 4 / 4 | Done |
-| **Phase 7** | External Dogfood Hardening & Pre-1.0 Polish | 1 / 4 | In Progress |
+| **Phase 7** | External Dogfood Hardening & Pre-1.0 Polish | 2 / 4 | In Progress |
 
 ---
 
@@ -258,7 +258,7 @@ readiness evaluation. Each milestone gets its own deep-dive implementation plan 
     WAL/SHM sidecars are born `0600` atomically; `sh ci/library_map.sh` and `bash ci/check.sh rust
     drivers static` pass.
 
-- [ ] **7.2 Prelude Hygiene, Type Ergonomics & Single-Step Migrations `[GATE]`**
+- [x] **7.2 Prelude Hygiene, Type Ergonomics & Single-Step Migrations `[GATE]`**
   - **Fix (`DF-003`):** Remove unqualified `EntryKind` (`Link`, `File`, `Folder`, `Other`) and
     `FileError` (`NotFound`, `Failed`, ...) variants from the global prelude, qualifying them
     behind their type/module prefixes (matching `Network.*` and `Sqlite.*`) and migrating in-repo
@@ -267,10 +267,10 @@ readiness evaluation. Each milestone gets its own deep-dive implementation plan 
     `return`) to `Unit` instead of raising spurious `E0054`.
   - **Fix (`DF-012`):** Allow read-only actor `calls` handlers whose return type equals `state`
     (distinguish timers by `every` rather than `E0101` return-type heuristics), and improve
-    `mo serve --data DIR` missing-directory ergonomics.
-  - **Fix (`DF-013`):** Support single-step durable schema migrations without breaking standalone
-    `mo check` / `mo test` on `use UpgradeOld` (e.g., `--migrate-file` or upgrade-only migration
-    blocks).
+    `mo serve --data DIR` missing-directory diagnostics with a quoted creation command.
+  - **Fix (`DF-013`):** Load `--migrate-file FILE --migrate Module.fn` for upgrade checks, diff,
+    rehearsal, live push and stopped upgrade. Record the migration and its imports with the
+    candidate so ordinary application checks and tests need no `UpgradeOld` declarations.
   - **Exit Gate:** Negative and positive tests prove `struct Link` and `NotFound` compile cleanly in
     user modules, diverging `if`/`else` returns type-check cleanly, read-only actor calls returning
     state work, and a single-step `mo push --migrate` keeps the repo `mo check`/`mo test`-clean;

@@ -11,6 +11,9 @@ exports and imports in `expose` and `use` lines before other declarations.
 - Use `mo statechart FILE [--view Module.fn] [--to-test PATH]` to explore real `actor` / `durable actor` state graphs, render Mermaid `stateDiagram-v2`, and find shortest `promise` violations. Use `mo bench FILE [FILE_B] [--compare fn_a:fn_b]` for release-only anti-lying benchmarks with alternating `A/B` trials and deterministic VM/heap/RC-reuse counters.
 - Use `mo kit list`, `mo kit show NAME`, and `mo kit add NAME [--dir DIR]` to copy audited pure-Mo starter kits (`arvo-auth`, `arvo-web`, `worker-pool`, `mcp-service`) directly into your repo as owned source files. Use `mo check --recipe DIR FILE` to verify a local implementation against a Spec Recipe's capability ceiling (default `allow = []`), required exports, promises, and tests.
 - In `mo.toml`, omitting `allow` on a dependency defaults strictly to `allow = []` (pure only); `mo diff [OLD] NEW [--migrate Module.fn]` alarms with exit code `3` (`spec_deleted`, `spec_relaxed`, `wire_schema_breaking`, `capability_widened`, `public_api_breaking`, `migration_unverified`).
+- Qualify filesystem cases such as `EntryKind.Link` and `FileError.NotFound(path: _)` in expressions and patterns. Bare names are available to your own types.
+- Create the data directory before `mo serve`. A call returning the actor state as its reply is read-only. Return `(state, reply)` to save a change.
+- Keep `use UpgradeOld` in a separate migration module. Pass `--migrate-file migrations/v2.mo --migrate V2.migrate` to `mo check FILE --upgrade-from OLD` and `mo push` so ordinary checks and tests can run independently.
 - Use `mo format FILE` before review. `mo fix FILE` applies fixes offered by compiler diagnostics.
 - Start `mo lsp` for an editor or `mo mcp` for an agent. Both support type and definition lookup on incomplete code.
 - Use `mo doc Text.split` or `mo doc Cli` to look up library signatures. `mo doc --list` lists searchable names.

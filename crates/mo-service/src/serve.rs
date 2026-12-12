@@ -63,7 +63,7 @@ use crate::service_loop::{ServiceEvent, ServiceLoop, service_status_text};
 use crate::store::programs::{ActivationStatus, StoreActivation, StoredProgram};
 use crate::store::{ServiceStore, StoreRecord, StoreRecordKind, StoreStatus};
 use crate::store_path::{RETIRED_STORE_MESSAGE, resolve_actor_identity, uses_retired_service};
-use crate::upgrade::bundle::bundle_from_path;
+use crate::upgrade::bundle::bundle_candidate;
 use crate::upgrade::compile::{CompileJob, CompilePoll, compile_image_sync_for};
 use crate::upgrade::{
     UpgradeChildren, UpgradeImage, UpgradeReport, compare_programs, program_metadata,
@@ -84,6 +84,7 @@ pub struct ServeOptions<'a> {
     pub upgrade: bool,
     pub adopt: bool,
     pub migration: Option<&'a str>,
+    pub migration_file: Option<&'a [u8]>,
     pub unconfined: bool,
     pub limits: Limits,
     pub executable: PathBuf,
@@ -910,38 +911,24 @@ pub fn run_serve_service(
         return 1;
     }
 
-    match std::fs::metadata(opts.data_dir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => {
-            emit_diag(
-                errors,
-                ErrorCode::ToolServiceStart,
-                &format!(
-                    "mo serve can't use the data folder {}: Not a directory",
-                    opts.data_dir.display()
-                ),
-            );
-            return 1;
-        }
-        Err(e) => {
-            emit_diag(
-                errors,
-                ErrorCode::ToolServiceStart,
-                &format!(
-                    "mo serve can't use the data folder {}: {}",
-                    opts.data_dir.display(),
-                    io_err_short(&e)
-                ),
-            );
-            return 1;
-        }
+    if let Err(reason) = check_data_directory(opts.data_dir) {
+        emit_diag(errors, ErrorCode::ToolServiceStart, &reason);
+        return 1;
     }
 
     let mut candidate_bundle: Option<(Vec<u8>, [u8; 32])> = None;
     if let Some(entry_raw) = opts.entry_file {
         let mut sources = SourceMap::new();
         let mut diags = DiagBag::new();
-        match bundle_from_path(entry_raw, opts.library, true, &mut diags, &mut sources) {
+        match bundle_candidate(
+            entry_raw,
+            opts.library,
+            true,
+            opts.migration_file,
+            opts.migration,
+            &mut diags,
+            &mut sources,
+        ) {
             Some(pair) => candidate_bundle = Some(pair),
             None => {
                 if diags.has_any() {
@@ -1238,6 +1225,25 @@ fn run_startup_check_child(
             },
         }
     }
+}
+
+pub(crate) fn check_data_directory(dir: &std::path::Path) -> Result<(), String> {
+    let reason = match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => "Not a directory".to_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let path = dir.to_string_lossy().replace('\'', "'\\''");
+            format!(
+                "{}. Check --data. For a new service, create the folder with mkdir -p -- '{path}'",
+                io_err_short(&e)
+            )
+        }
+        Err(e) => io_err_short(&e).to_owned(),
+    };
+    Err(format!(
+        "mo serve can't use the data folder {}: {reason}",
+        dir.display()
+    ))
 }
 
 fn io_err_short(e: &std::io::Error) -> &'static str {

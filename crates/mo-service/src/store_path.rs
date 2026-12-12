@@ -62,7 +62,7 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn module_name_from_syntax(p: &mo_syntax::ModuleSyntax) -> String {
+pub(crate) fn module_name_from_syntax(p: &mo_syntax::ModuleSyntax) -> String {
     let Some(hdr) = p.header.as_ref() else {
         return String::new();
     };

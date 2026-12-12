@@ -3518,7 +3518,16 @@ pub fn load_program_bytes_with_black_box(
     options: &LoadOptions,
     diags: &mut DiagBag,
 ) -> Option<ModuleSet> {
-    load_program_inner(sources, entry, options, &[], diags, None, None, true)
+    load_program_inner(
+        sources,
+        entry,
+        options,
+        &[],
+        diags,
+        None,
+        None,
+        ExtraModules::BlackBox,
+    )
 }
 
 #[must_use]
@@ -3542,7 +3551,14 @@ pub fn load_program_with_manifest_observer<'a>(
     observer: Option<&'a mut ManifestObserver<'a>>,
 ) -> Option<ModuleSet> {
     load_program_inner(
-        sources, entry, options, overlay, diags, observer, None, false,
+        sources,
+        entry,
+        options,
+        overlay,
+        diags,
+        observer,
+        None,
+        ExtraModules::None,
     )
 }
 
@@ -3563,13 +3579,39 @@ pub fn load_program_for_ide(
         diags,
         None,
         Some(cache),
-        false,
+        ExtraModules::None,
+    )
+}
+
+enum ExtraModules {
+    None,
+    BlackBox,
+    Migration(Vec<u8>),
+}
+
+#[must_use]
+pub fn load_program_with_migration(
+    sources: &mut SourceMap,
+    entry: &[u8],
+    options: &LoadOptions,
+    migration: Vec<u8>,
+    diags: &mut DiagBag,
+) -> Option<ModuleSet> {
+    load_program_inner(
+        sources,
+        entry,
+        options,
+        &[],
+        diags,
+        None,
+        None,
+        ExtraModules::Migration(migration),
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal program loader accepts sources, entry, options, overlay, diagnostics, manifest observer, cache, and black-box discovery flag"
+    reason = "internal program loader accepts sources, entry, options, overlay, diagnostics, manifest observer, cache, and additional modules"
 )]
 fn load_program_inner<'a>(
     sources: &'a mut SourceMap,
@@ -3579,7 +3621,7 @@ fn load_program_inner<'a>(
     diags: &mut DiagBag,
     observer: Option<&'a mut ManifestObserver<'a>>,
     cache: Option<&'a mut SyntaxCache>,
-    discover_black_box: bool,
+    extra: ExtraModules,
 ) -> Option<ModuleSet> {
     let embedded = match &options.library {
         LibraryMode::Embedded { library, .. } => Some(*library),
@@ -3601,7 +3643,22 @@ fn load_program_inner<'a>(
         .collect();
     loader.observe_manifest = observer;
     loader.syntax_cache = cache;
-    let result = load_entry(&mut loader, entry, options, discover_black_box);
+    let result = load_entry(
+        &mut loader,
+        entry,
+        options,
+        matches!(extra, ExtraModules::BlackBox),
+    );
+    if result && let ExtraModules::Migration(source) = extra {
+        let file = match loader.sources.add_bytes(MIGRATION_FILE.as_bytes(), source) {
+            Ok(file) => file,
+            Err(err) => {
+                loader.source_error(err, MIGRATION_FILE.as_bytes(), Span::NONE);
+                return None;
+            }
+        };
+        loader.index_module(file, None, Span::NONE, false)?;
+    }
     let set = match result {
         true => loader.parse_modules(),
         false => None,
@@ -3897,6 +3954,8 @@ pub(crate) fn load_bundle_with_library_entry_limit(
     set
 }
 
+pub const MIGRATION_FILE: &str = ".mo/migration.mo";
+
 #[must_use]
 pub fn load_bundle_with_library(
     sources: &mut SourceMap,
@@ -4023,11 +4082,12 @@ pub fn load_bundle_with_template(
             }
             if ok {
                 for i in 1..count {
-                    let is_upgrade_old = loader.sources.get(i).is_some_and(|s| {
-                        s.path_bytes() == b"UpgradeOld"
+                    let extra_root = loader.sources.get(i).is_some_and(|s| {
+                        s.path_bytes() == MIGRATION_FILE.as_bytes()
+                            || s.path_bytes() == b"UpgradeOld"
                             || s.path_bytes().starts_with(b"UpgradeOld.")
                     });
-                    if is_upgrade_old
+                    if extra_root
                         && loader
                             .index_module_pkg(i, None, Span::NONE, false, Some(0))
                             .is_none()
@@ -4414,7 +4474,7 @@ pub(crate) fn open_regular_nonblocking(path: &Path) -> Result<fs::File, Manifest
 }
 
 #[cfg(unix)]
-fn read_regular_file_into_sources(
+pub fn read_regular_file_into_sources(
     sources: &mut SourceMap,
     path_bytes: &[u8],
 ) -> Result<u32, SourceError> {
@@ -4449,7 +4509,7 @@ fn read_regular_file_into_sources(
 }
 
 #[cfg(not(unix))]
-fn read_regular_file_into_sources(
+pub fn read_regular_file_into_sources(
     sources: &mut SourceMap,
     path_bytes: &[u8],
 ) -> Result<u32, SourceError> {

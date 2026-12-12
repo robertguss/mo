@@ -196,7 +196,7 @@ def diagnostic_goldens_and_arguments(binary):
             'flag may be given only once (except --only): "--allow-host"')
     mistake(["bad\n\t\xff"], 'unknown command (expected check, run, test, format, fix, guide, doc, emit, build, serve, fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps, kit, statechart or bench): "bad\\x0a\\x09\\xc3\\xbf"')
     mistake([], 'expected a command: check, run, test, format, fix, guide, doc, emit, build, serve, fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps, kit, statechart or bench')
-    mistake(["push", "main.mo"], 'usage: mo push FILE --admin-socket PATH [--base DIGEST] [--migrate Module.function] [--json]: "push"')
+    mistake(["push", "main.mo"], 'usage: mo push FILE --admin-socket PATH [--base DIGEST] [--migrate Module.function [--migrate-file FILE]] [--json]: "push"')
     mistake(["diff"], 'command needs a file: "diff"')
     mistake(["diff", good, good, good], f'diff takes one or two files: "{good}"')
     for args, message in (

@@ -8,7 +8,7 @@ fn main(console: Console, files: ReadFiles)
   end
   case files.read_text(path)
     Ok(text): console.print("unexpected #{text}")
-    Error(problem): console.print("#{problem} | #{problem == NotText(path: path)}")
+    Error(problem): console.print("#{problem} | #{problem == FileError.NotText(path: path)}")
   end
   console.print("#{"caf\u{E9}".bytes.decode_utf8}")
 end

@@ -25,6 +25,86 @@ use crate::store::programs::StoredProgram;
 
 use super::types::{MetadataError, build_compile_metadata_for, generate_upgrade_old_sources_for};
 
+pub fn migration_source(
+    path: &[u8],
+    migration: Option<&str>,
+    diags: &mut DiagBag,
+) -> Option<Vec<u8>> {
+    let mut sources = SourceMap::new();
+    let mut refuse = |reason: &str| {
+        let _ = diags.push(Diagnostic::new(
+            ErrorCode::UpgradeBundleFormat,
+            Span::NONE,
+            format!("--migrate-file {}: {reason}", String::from_utf8_lossy(path)),
+        ));
+        None
+    };
+    let Ok(file) = mo_check::load::read_regular_file_into_sources(&mut sources, path) else {
+        return refuse("expected a readable Mo source file within the file size limit");
+    };
+    let mut local = DiagBag::new();
+    let parsed = mo_syntax::parse_module(&sources, file, &mut local);
+    if let Some(d) = local.items().first() {
+        return refuse(&d.message.as_str_lossy());
+    }
+    let Some(module) = parsed else {
+        return refuse("expected a migration module");
+    };
+    let name = crate::store_path::module_name_from_syntax(&module);
+    if name.is_empty()
+        || name == "UpgradeOld"
+        || name.starts_with("UpgradeOld.")
+        || migration.and_then(|m| m.rsplit_once('.')).map(|m| m.0) != Some(name.as_str())
+    {
+        return refuse(
+            "declare the module named by --migrate outside the reserved UpgradeOld namespace",
+        );
+    }
+    let tree = &module.tree;
+    if let Some(items) = tree.node(module.root).children.get(1).copied().flatten() {
+        for item in tree.node(items).children.iter().flatten() {
+            let node = tree.node(*item);
+            if node.kind == mo_syntax::SyntaxKind::Actor
+                || (node.kind == mo_syntax::SyntaxKind::Fn
+                    && node
+                        .children
+                        .first()
+                        .copied()
+                        .flatten()
+                        .and_then(|id| tree.node_text(id))
+                        == Some(b"main"))
+            {
+                return refuse("the migration module cannot declare actors or main");
+            }
+        }
+    }
+    Some(sources.get(file)?.bytes().to_vec())
+}
+
+pub fn bundle_candidate(
+    entry_path: &[u8],
+    library: Option<&Path>,
+    require_service: bool,
+    path: Option<&[u8]>,
+    migration: Option<&str>,
+    diags: &mut DiagBag,
+    sources: &mut SourceMap,
+) -> Option<(Vec<u8>, [u8; 32])> {
+    let source = match path {
+        Some(path) => Some(migration_source(path, migration, diags)?),
+        None => None,
+    };
+    bundle_sources(
+        entry_path,
+        library,
+        true,
+        require_service,
+        source,
+        diags,
+        sources,
+    )
+}
+
 pub fn bundle_from_path(
     entry_path: &[u8],
     library: Option<&Path>,
@@ -43,6 +123,26 @@ pub fn bundle_from_path_opts(
     diags: &mut DiagBag,
     sources: &mut SourceMap,
 ) -> Option<(Vec<u8>, [u8; 32])> {
+    bundle_sources(
+        entry_path,
+        library,
+        allow_upgrade_old,
+        require_service,
+        None,
+        diags,
+        sources,
+    )
+}
+
+fn bundle_sources(
+    entry_path: &[u8],
+    library: Option<&Path>,
+    allow_upgrade_old: bool,
+    require_service: bool,
+    migration: Option<Vec<u8>>,
+    diags: &mut DiagBag,
+    sources: &mut SourceMap,
+) -> Option<(Vec<u8>, [u8; 32])> {
     let lib_mode = match library {
         Some(dir) => LibraryMode::Directory(dir.to_path_buf()),
         None => LibraryMode::Embedded {
@@ -55,7 +155,12 @@ pub fn bundle_from_path_opts(
         upgrade: allow_upgrade_old,
         syntax_arena_limit: MO_CLI_CHECK_SIZE as usize,
     };
-    let set = load_program_bytes(sources, entry_path, &opts, diags)?;
+    let set = match migration {
+        Some(source) => {
+            mo_check::load::load_program_with_migration(sources, entry_path, &opts, source, diags)
+        }
+        None => load_program_bytes(sources, entry_path, &opts, diags),
+    }?;
     if diags.has_any() {
         return None;
     }
@@ -132,6 +237,13 @@ pub fn bundle_from_loaded_program(
                 continue;
             }
             let sf = sources.get(m.file)?;
+            if sf.path_bytes() == mo_check::load::MIGRATION_FILE.as_bytes() {
+                files.push(BundleFile {
+                    path: mo_check::load::MIGRATION_FILE.to_owned(),
+                    content: sf.bytes().to_vec(),
+                });
+                continue;
+            }
             let sf_path = sf.path_lossy();
             let rel = relative_bundle_path(&entry_dir, Path::new(sf_path.as_ref()))?;
             if !valid_bundle_path(&rel) {
@@ -173,6 +285,13 @@ pub fn bundle_from_loaded_program(
                 continue;
             }
             let sf = sources.get(m.file)?;
+            if sf.path_bytes() == mo_check::load::MIGRATION_FILE.as_bytes() {
+                files.push(BundleFile {
+                    path: mo_check::load::MIGRATION_FILE.to_owned(),
+                    content: sf.bytes().to_vec(),
+                });
+                continue;
+            }
             let sf_path = PathBuf::from(sf.path_lossy().as_ref());
             let p = m.package.unwrap_or(0);
             used_packages[p] = true;

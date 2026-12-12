@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 
 from cli_common import (
-    SERVE_COUNTER, SERVE_OPERATOR_NAMES, SERVE_UPGRADE_NAMES, root, run, test_helper,
+    SERVE_COUNTER, SERVE_OPERATOR_NAMES, SERVE_UPGRADE_NAMES, records, root, run, test_helper,
 )
 
 flags = {
@@ -225,19 +225,10 @@ def guide_claims(binary):
          "Helpers may receive the handle.",
          "A promise whose inputs include an actor capability is E1400.",
          "Importing an actor module does not start it.",
-         "`mo fix` applies neither alternative.",
-         "A `Result(State, E)` callable receives no fixes.",
-         "Functions on the module's `expose` line receive no fixes because callers in other "
-         "modules cannot be updated.",
-         "Functions whose names end in `?` receive no fixes because a `?` name must still "
-         "return `Bool`.")
+         "A call returning `State` or `Result(State, E)` is read-only.")
     refuses(['run', 'tests/errors/e1408/main.mo'], '1408', 'mo run does not start durable actors; use mo serve',
             '`mo run` on a durable-actor entry module refuses with E1408, '
             '"mo run does not start durable actors; use mo serve".')
-    refuses(['check', 'tests/errors/e0101/main.mo'], '0101',
-            'a service tool returns only its state',
-            'An actor callable that returns exactly `State` or `Result(State, E)` gets E0101, '
-            '"a service tool returns only its state".')
     refuses(['check', 'tests/errors/e0100-generic/main.mo'], '0100',
             'a service handler is generic',
             'A selected generic handler gets E0100, "a service handler is generic".')
@@ -378,14 +369,27 @@ def guide_claims(binary):
         for path, call in zip(qualified, ('Text.compare("a", "b")', "List.to_text([1])")):
             path.write_text(f"module {path.stem.title()}\n\nfn main(console: Console)\n"
                             f'  console.print("#{{{call}}}")\nend\n', encoding="utf-8")
+        bare = folder / "bare.mo"
+        kinds = ("File", "Folder", "Link", "Other")
+        errors = ("NotFound", "NotAllowed", "NotText", "Failed")
+        cases = [f"fn kind{i}() : EntryKind\n  {case}\nend\n" for i, case in enumerate(kinds)]
+        for i, case in enumerate(errors):
+            fields = "path: _, reason: _" if case == "Failed" else "path: _"
+            cases.append(f"fn err{i}(e: FileError) : Bool\n  e is {case}({fields})\nend\n")
+        bare.write_text("module Bare\n" + "".join(cases))
+        diagnostics = records(run(binary, ["check", "--json", str(bare)], 1), "check")[1:-1]
+        expected = [("E0050", f"EntryKind.{name}") for name in kinds]
+        expected += [("E0071", f"FileError.{name}") for name in errors]
+        for diag, (code, spelling) in zip(diagnostics, expected, strict=True):
+            assert diag["code"] == code and spelling in diag["reason"], diag
         receivers = folder / "receivers.mo"
         receivers.write_text("module Receivers\n\nfn main(console: Console)\n"
-                             '  console.print("#{Less.compare(Greater)} #{Folder.to_text}")\nend\n',
+                             '  console.print("#{Less.compare(Greater)} #{EntryKind.Folder.to_text}")\nend\n',
                              encoding="utf-8")
         says("`T.to_text(x)` and `T.compare(a, b)` work as well as `x.to_text` and "
              "`a.compare(b)` for every type with `Text` or `Order`",
              "A case without fields can be the receiver directly, as in `Less.compare(Greater)` "
-             "or `Folder.to_text`.")
+             "or `EntryKind.Folder.to_text`.")
         assert run(binary, ["run", str(receivers)], 0).stdout == b"Less Folder\n"
         for path, printed in zip(qualified, (b"Less\n", b"[1]\n")):
             assert run(binary, ["run", str(path)], 0).stdout == printed, path
@@ -736,7 +740,7 @@ def guide_claims(binary):
             "  assert hdr.i64_be_at(6) == Some(-42)\n"
             "  assert Bytes.from_list(Bytes.empty.to_list) == Bytes.zeroed(0)\n"
             "  assert files.write_bytes(\"raw.bin\", Bytes.from_list([0, 255])) == Ok(Unit)\n"
-            "  assert files.read_text(\"raw.bin\") == Error(NotText(path: \"raw.bin\"))\n"
+            "  assert files.read_text(\"raw.bin\") == Error(FileError.NotText(path: \"raw.bin\"))\n"
             "  assert files.rename(\"raw.bin\", \"data.bin\") == Ok(Unit)\n"
             "  assert files.open(\"data.bin\") is Ok(fh)\n"
             "  assert fh.write_at(4, hdr) == Ok(Unit)\n"
@@ -749,8 +753,8 @@ def guide_claims(binary):
             "  assert fh.unlock == Ok(Unit)\n"
             "  assert files.read_only.open(\"data.bin\") is Ok(ro)\n"
             "  assert ro.lock_shared == Ok(Unit)\n"
-            "  assert ro.lock_exclusive == Error(NotAllowed(path: \"data.bin\"))\n"
-            "  assert ro.write_at(0, Bytes.empty) == Error(NotAllowed(path: \"data.bin\"))\n"
+            "  assert ro.lock_exclusive == Error(FileError.NotAllowed(path: \"data.bin\"))\n"
+            "  assert ro.write_at(0, Bytes.empty) == Error(FileError.NotAllowed(path: \"data.bin\"))\n"
             "  assert ro.unlock == Ok(Unit)\n"
             "  assert files.read_bytes(\"data.bin\") == Ok(Bytes.from_list([0, 255, 0, 0]))\n"
             "end\n")

@@ -13,6 +13,7 @@ import pathlib
 import select
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -576,12 +577,140 @@ def back_to_back(binary, root):
     assert history.returncode == 0 and text.count("upgrade ") >= 2, text
 
 
+def separate_migration(binary, root):
+    from check_upgrades import OLD, NEW, run
+
+    folder = pathlib.Path(root) / "separate"
+    data = folder / "data"
+    data.mkdir(parents=True)
+    old, new, last = [folder / version / "main.mo" for version in ("old", "new", "last")]
+    for path in (old, new, last):
+        path.parent.mkdir()
+    old.write_text(OLD.replace("calls read", "calls read, add, preview") + """
+fn add(state: State, _now: Time) : (State, Int)
+  (State(old_field: state.old_field + 1), state.old_field + 1)
+end
+fn preview(state: State, _now: Time) : State
+  State(old_field: state.old_field + 5)
+end
+""")
+    app = NEW.split("fn migrate")[0].replace("use UpgradeOld", "expose State(..)")
+    new.write_text(app.replace("calls read", "calls read, fail_now") + """
+fn fail_now(_state: State, _now: Time) : Int
+  stop "second version"
+end
+""")
+    (new.parent / "mo.toml").write_text('[package]\nname = "counter"\nversion = "0.1.0"\n')
+    last.write_text(app.replace("new_field", "last_field"))
+    migration = folder / "v2.mo"
+    helper = new.parent / "helper.mo"
+    helper.write_text("module Helper\nexpose bump\nfn bump(n: Int) : Int\n  n + 10\nend\n")
+    source = """module V2
+use Main
+use Helper
+use UpgradeOld
+
+fn migrate(old: UpgradeOld.State) : Main.State
+  Main.State(new_field: Helper.bump(old.old_field))
+end
+"""
+    flags = ("--migrate-file", str(migration), "--migrate", "V2.migrate")
+    missing = run(binary, "diff", old, old, *flags)
+    assert missing.returncode == 1 and b"--migrate-file" in missing.stderr, missing
+    migration.write_text(source)
+    for command in ("check", "test"):
+        result = run(binary, command, new)
+        assert result.returncode == 0, result
+    for bad in (flags[:2], (*flags[:3], "migrate")):
+        result = run(binary, "check", new, "--upgrade-from", old, *bad)
+        assert result.returncode == 2 and b"--migrate-file" in result.stderr, result
+    check = ("check", new, "--upgrade-from", old, "--json", *flags)
+    result = run(binary, *check)
+    assert result.returncode == 0, result
+    digest = json.loads(result.stdout)["candidate_source"]
+    migration.write_text(source.replace("Helper.bump(old.old_field)", "Helper.bump(old.old_field) + 1"))
+    changed = run(binary, *check)
+    assert changed.returncode == 0 and json.loads(changed.stdout)["candidate_source"] != digest, changed
+    migration.write_text(source)
+    result = run(binary, "diff", old, new, *flags, "--json")
+    assert json.loads(result.stdout.splitlines()[1])["migration_rehearsal"]["verified"], result
+    service = Service(binary, data, old)
+    try:
+        assert service.value("add") == "8"
+        assert service.value("preview") == {"old_field": "13"}
+        assert service.value("read") == "8"
+        artifact = folder / "state"
+        result = run(binary, "fetch", "--admin-socket", service.admin_socket, "--export", "state",
+                     "--out", artifact)
+        assert result.returncode == 0, result
+        result = run(binary, "rehearse", "--artifact", artifact, "--old-bundle", old,
+                     "--candidate", new, *flags)
+        assert result.returncode == 0, result
+        archive = folder / "candidate.mosb"
+        archive.write_bytes(bundle_bytes(new))
+        migration.write_text(source.replace("use Helper\n", "").replace("Helper.bump(old.old_field)",
+                                                                         "old.old_field + 10"))
+        result = run(binary, "rehearse", "--artifact", artifact, "--old-bundle", old,
+                     "--candidate", archive, *flags)
+        assert result.returncode == 0, result
+        trap = source.replace("Helper.bump(old.old_field)",
+                              'if old.old_field == 8: stop "refuse" else: Helper.bump(old.old_field)')
+        for code, invalid in (
+            ("E1418", source.replace("module V2", "module Other")),
+            ("E1419", source.replace("old.old_field", "old.absent")),
+            ("E1422", source.replace("old: UpgradeOld.State", "old: UpgradeOld.State, _extra: Int")),
+            ("E1423", trap),
+        ):
+            migration.write_text(invalid)
+            refused = push(binary, service, new, None, *flags, "--json")
+            assert refused.returncode == 1 and json.loads(refused.stdout)["code"] == code, refused
+            assert service.value("read") == "8"
+        migration.write_text(source)
+        result = push(binary, service, new, None, *flags, "--json")
+        assert result.returncode == 0 and json.loads(result.stdout)["candidate_source"] == digest, result
+        repeated = push(binary, service, new, None, *flags)
+        assert repeated.returncode == 0 and b"already active" in repeated.stdout, repeated
+        assert service.value("read") == "18"
+    finally:
+        service.stop()
+    migration.unlink()
+    helper.unlink()
+    with sqlite3.connect(data / "service.sqlite") as db:
+        assert db.execute("SELECT ordinal, head FROM upgrades").fetchall() == [(1, 1)]
+    service = Service(binary, data)
+    try:
+        assert service.value("read") == "18"
+        assert service.call("fail_now")["isError"]
+        record = service.call("mo-failures")["structuredContent"]["value"]["records"][0]["id"]
+    finally:
+        service.stop()
+    source = source.replace("use Helper\n", "").replace("Helper.bump(old.old_field)", "old.new_field + 10")
+    migration.write_text(source.replace("new_field:", "last_field:"))
+    result = run(binary, "check", last, "--upgrade-from", data, *flags)
+    assert result.returncode == 0, result
+    service = Service(binary, data, last, ("--upgrade", *flags))
+    try:
+        assert service.value("read") == "28"
+    finally:
+        service.stop()
+    migration.unlink()
+    service = Service(binary, data)
+    try:
+        assert service.value("read") == "28"
+    finally:
+        service.stop()
+    replay = run(binary, "replay", "--failure", record, "--data", data)
+    assert replay.returncode == 0 and b"fail_now" in replay.stdout, replay
+    assert replay.stdout.endswith(b"outcome: reproduced\n"), replay
+
+
 def main(binary):
     binary = str(pathlib.Path(binary).resolve())
     tmp_base = "/tmp" if pathlib.Path("/tmp").is_dir() else None
     with tempfile.TemporaryDirectory(dir=tmp_base) as root:
         client_refusals(binary, root)
         start_refusals(binary, root)
+        separate_migration(binary, root)
         main_flow(binary, root)
         staged_kill(binary, root)
         budget_then_restart(binary, root)

@@ -775,6 +775,7 @@ pub fn execute_cli(
             old_path: old_path.as_ref(),
             actor,
             migration,
+            migration_file: cli.migration_file.as_deref(),
             library: lib_dir.as_deref(),
             json: cli.json,
             build_digest,
@@ -859,6 +860,7 @@ pub fn execute_cli(
                         upgrade: cli.upgrade,
                         adopt: cli.adopt,
                         migration,
+                        migration_file: cli.migration_file.as_deref(),
                         unconfined: cli.unconfined,
                         limits: cli.limits,
                         schedulers: cli.schedulers.map(|n| n as usize),
@@ -891,6 +893,7 @@ pub fn execute_cli(
                     upgrade: cli.upgrade,
                     adopt: cli.adopt,
                     migration,
+                    migration_file: cli.migration_file.as_deref(),
                     unconfined: cli.unconfined,
                     limits: cli.limits,
                     engine: cli.engine,
@@ -947,7 +950,7 @@ pub fn execute_cli(
                 let Some(sock_raw) = cli.admin_socket.as_deref() else {
                     let _ = writeln!(
                         errors,
-                        "usage: mo push FILE --admin-socket PATH [--base DIGEST] [--migrate Module.function] [--json]"
+                        "usage: mo push FILE --admin-socket PATH [--base DIGEST] [--migrate Module.function [--migrate-file FILE]] [--json]"
                     );
                     return 2;
                 };
@@ -971,6 +974,7 @@ pub fn execute_cli(
                     actor,
                     base_hex,
                     migration,
+                    migration_file: cli.migration_file.as_deref(),
                     force_purge: cli.force_purge,
                     library: lib_dir.as_deref(),
                     json: cli.json,
@@ -1088,7 +1092,7 @@ pub fn execute_cli(
             ) else {
                 let _ = writeln!(
                     errors,
-                    "usage: mo rehearse --artifact FILE --old-bundle FILE --candidate FILE [--migrate M] [--context FILE] [--json]"
+                    "usage: mo rehearse --artifact FILE --old-bundle FILE --candidate FILE [--migrate M [--migrate-file FILE]] [--context FILE] [--json]"
                 );
                 return 2;
             };
@@ -1119,6 +1123,7 @@ pub fn execute_cli(
                 candidate: candidate.as_ref(),
                 actor,
                 migration,
+                migration_file: cli.migration_file.as_deref(),
                 compile_context: compile_context.as_deref(),
                 library: lib_dir.as_deref(),
                 json: cli.json,
@@ -1174,6 +1179,7 @@ pub fn execute_cli(
                 new_file,
                 data_dir: data_dir.as_deref(),
                 migration,
+                migration_file: cli.migration_file.as_deref(),
                 allow_alarms: cli.allow_alarms,
                 json: cli.json,
                 library: lib_dir.as_deref(),

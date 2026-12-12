@@ -2214,7 +2214,7 @@ fn captures_polymorphic_recursion_and_constant_dag_ordering() {
 }
 
 #[test]
-fn services_fixes_promises_queries_migrations_and_apis() {
+fn services_promises_queries_migrations_and_apis() {
     let svc_src = "module Main\n\
                    struct State\n  value: Int\nend\n\
                    struct OldState\n  value: Int\nend\n\
@@ -2277,31 +2277,6 @@ fn services_fixes_promises_queries_migrations_and_apis() {
     let mut mdiags = DiagBag::new();
     let mres = check_migration_entry(&mut prog, b"migrate", old_ty, &mut mdiags);
     assert!(matches!(mres, QueryEntryStatus::Accepted(_)) && !mdiags.has_any());
-
-    let bare_state = "module Main\n\
-                      durable actor Counter\n  state Int = 0\n  calls bump\nend\n\
-                      fn bump(state: Int, _now: Time) : Int\n  state + 1\nend\n";
-    let (prog, diags) = check_inline_program(bare_state, false);
-    assert!(prog.is_none());
-    assert_eq!(diags.items()[0].code, ErrorCode::ServiceStateResult);
-    assert_eq!(diags.items()[0].fixes.len(), 2);
-    for fix in &diags.items()[0].fixes {
-        let mut edits = fix.edits.clone();
-        edits.sort_by_key(|b| std::cmp::Reverse(b.span.start));
-        let mut patched = bare_state.to_string();
-        for edit in edits {
-            patched.replace_range(
-                (edit.span.start as usize)..(edit.span.end as usize),
-                &edit.replacement.as_str_lossy(),
-            );
-        }
-        let (prog2, diags2) = check_inline_program(&patched, false);
-        assert!(
-            prog2.is_some() && !diags2.has_any(),
-            "patched bare-state failed:\n{patched}\n{:?}",
-            diags2.items()
-        );
-    }
 
     let actor_src = "module Main\n\
                      struct CounterState\n  total: Int\nend\n\
