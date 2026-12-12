@@ -40,7 +40,7 @@ fn doc_lists_exports_and_reports_their_signatures_and_reference() {
         (
             &["mo", "doc", "--json", "Text.split"],
             concat!(
-                r#"{"query":"Text.split","entries":["Text.split","fn(Text, Text) : List(Text)","`split(separator: Text) : List(Text)`: the separator isn't empty, and empty pieces are kept, so `\"\".split(\",\")` is `[\"\"]`."]}"#,
+                r#"{"query":"Text.split","entries":["Text.split","fn(text: Text, separator: Text) : List(Text)","`split(separator: Text) : List(Text)`: the separator isn't empty, and empty pieces are kept, so `\"\".split(\",\")` is `[\"\"]`."]}"#,
                 "\n",
             ),
         ),

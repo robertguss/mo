@@ -494,10 +494,23 @@ fn run_show(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
 }
 
 fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
-    let kit = match resolve_target_kit(cli) {
+    let first = match resolve_target_kit(cli) {
         Ok(k) => k,
         Err((status, msg)) => return fail_kit_status(cli, status, &msg, output, errors),
     };
+    let mut kits = vec![first];
+    for raw in cli.files.iter().skip(2) {
+        let Ok(name) = std::str::from_utf8(raw) else {
+            return fail_kit_usage(cli, "kit name must be valid UTF-8", output, errors);
+        };
+        if kits.iter().any(|kit| kit.name == name) {
+            return fail_kit_usage(cli, "kit name given more than once", output, errors);
+        }
+        match find_embedded_kit(name) {
+            Ok(kit) => kits.push(kit),
+            Err(msg) => return fail_kit(cli, &msg, output, errors),
+        }
+    }
     let dest_dir = cli
         .kit_dir
         .as_deref()
@@ -539,7 +552,16 @@ fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
 
     let mut conflicts = Vec::new();
     let mut unsafe_targets = Vec::new();
-    for f in &kit.files {
+    let mut targets = HashSet::new();
+    for f in kits.iter().flat_map(|kit| &kit.files) {
+        if !targets.insert(&f.name) {
+            return fail_kit(
+                cli,
+                &format!("multiple kits provide '{}'", f.name),
+                output,
+                errors,
+            );
+        }
         let target = dest_dir.join(&f.name);
         if let Ok(meta) = fs::symlink_metadata(&target) {
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -572,7 +594,6 @@ fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
         );
     }
 
-    let mut written_paths = Vec::with_capacity(kit.files.len());
     if !cli.dry_run {
         if let Err(e) = fs::create_dir_all(&dest_dir) {
             return fail_kit(
@@ -583,7 +604,7 @@ fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
             );
         }
         let dir_bytes = dest_dir.as_os_str().as_encoded_bytes();
-        for f in &kit.files {
+        for f in kits.iter().flat_map(|kit| &kit.files) {
             let target = dest_dir.join(&f.name);
             let write_res = if cli.force {
                 write_atomic_file(
@@ -609,16 +630,39 @@ fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
                     errors,
                 );
             }
-            written_paths.push(target.display().to_string());
-        }
-    } else {
-        for f in &kit.files {
-            written_paths.push(dest_dir.join(&f.name).display().to_string());
         }
     }
+    if cli.json && !write_version(output, Command::Kit) {
+        return 1;
+    }
+    for kit in &kits {
+        if !report_add(cli, kit, &kits, &dest_dir, output) {
+            return 1;
+        }
+    }
+    if cli.json
+        && output
+            .write_all(b"{\"record\":\"totals\",\"errors\":0,\"dropped\":0,\"status\":0}\n")
+            .is_err()
+    {
+        return 1;
+    }
+    0
+}
 
+fn report_add(
+    cli: &Cli,
+    kit: &LoadedKit,
+    kits: &[LoadedKit],
+    dest_dir: &Path,
+    output: &mut dyn Write,
+) -> bool {
+    let written_paths: Vec<_> = kit
+        .files
+        .iter()
+        .map(|f| dest_dir.join(&f.name).display().to_string())
+        .collect();
     if cli.json {
-        let _ = write_version(output, Command::Kit);
         let mut line = String::from("{\"record\":\"kit-add\",\"kit\":");
         push_json_string(&mut line, &kit.name);
         line.push_str(",\"dir\":");
@@ -629,9 +673,9 @@ fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
         push_json_str_list(&mut line, &kit.requires);
         line.push_str(",\"files\":");
         push_json_str_list(&mut line, &written_paths);
-        line.push_str("}\n{\"record\":\"totals\",\"errors\":0,\"dropped\":0,\"status\":0}\n");
+        line.push_str("}\n");
         if output.write_all(line.as_bytes()).is_err() {
-            return 1;
+            return false;
         }
     } else {
         let verb = if cli.dry_run { "would copy" } else { "added" };
@@ -645,14 +689,29 @@ fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
         for p in &written_paths {
             let _ = writeln!(output, "  {p}");
         }
-        if !kit.requires.is_empty() {
+        let missing: Vec<_> = kit
+            .requires
+            .iter()
+            .map(String::as_str)
+            .filter(|&name| {
+                !kits.iter().any(|other| other.name == name)
+                    && !EMBEDDED_KITS.iter().any(|other| {
+                        other.name == name
+                            && other.files.iter().all(|file| {
+                                fs::symlink_metadata(dest_dir.join(file.name))
+                                    .is_ok_and(|meta| meta.is_file())
+                            })
+                    })
+            })
+            .collect();
+        if !missing.is_empty() {
             let _ = writeln!(
                 output,
                 "note: kit '{}' uses modules from: {}",
                 kit.name,
-                kit.requires.join(", ")
+                missing.join(", ")
             );
         }
     }
-    0
+    true
 }

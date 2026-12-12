@@ -170,6 +170,18 @@ def check_inventory(shipped, documented, surface, section):
     )
 
 
+def reserved_modules(root):
+    loader = (root / "crates/mo-check/src/load.rs").read_text()
+    table = re.search(r"pub const ON_USE_LIBRARY_MODULES:[^=]+= \[(.*?)\];", loader, re.S)
+    assert table, "missing compiler library module table"
+    names = set(re.findall(r'"(\w+)"', table[1]))
+    for path in (root / "lib").rglob("*.mo"):
+        header = re.search(r"^module (\S+)", path.read_text(), re.M)
+        assert header, path
+        names.add(header[1])
+    return ", ".join(f"`{name}`" for name in sorted(names))
+
+
 def check_bidirectional_surfaces(root, rules):
     """Compare the implementation and Reference inventories in both directions."""
     cli_rs = root / "crates/mo-cli/src/cli.rs"
@@ -198,6 +210,10 @@ def check_bidirectional_surfaces(root, rules):
         documented = set(re.findall(r'"([a-z]+)"', b2))
         check_inventory(keywords, documented, "grammar keywords", "Reference Appendix B")
 
+    if (root / "crates/mo-check/src/load.rs").is_file():
+        expected = f"The reserved module names are {reserved_modules(root)}."
+        assert expected in rules["10.3/1"], "refresh §10.3 with ci/check_conformance.py --reserved-modules"
+
     lib_dir = root / "lib"
     if lib_dir.is_dir():
         module_name = r"[A-Z][A-Za-z0-9]*(?:\.[A-Z][A-Za-z0-9]*)*"
@@ -215,7 +231,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inventory", action="store_true", help="print reference rule text")
     parser.add_argument("--section", help="show a section and its subsections, e.g. 5 or 5.6")
+    parser.add_argument("--reserved-modules", action="store_true", help="print the §10.3 module list")
     args = parser.parse_args()
+    if args.reserved_modules:
+        print(reserved_modules(ROOT))
+        return
     rules = inventory((ROOT / "docs/reference/README.md").read_text())
     if args.inventory:
         for rule, source in rules.items():

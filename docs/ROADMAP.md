@@ -15,8 +15,8 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 ## Current Position
 
 - **Active Phase:** Phase 7 — External Dogfood Hardening & Pre-1.0 Polish
-- **Active Milestone:** `7.3` External Project DX, CLI, Docs & Testing Polish
-- **Next Required Action:** Plan Milestone `7.3`, starting with project entry discovery and CLI checks. The version remains `0.9.5`. Defer any `1.0` evaluation until after Phase 7 and sustained real-world stability.
+- **Active Milestone:** `7.4` Cold-Start JIT, Pure-Mo `Url` Perf & Runtime Paydown
+- **Next Required Action:** Plan Milestone `7.4`, starting with a reproducible cold-start JIT baseline on a 20+ module application. The version remains `0.9.5`. Defer any `1.0` evaluation until after Phase 7 and sustained real-world stability.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
@@ -26,7 +26,7 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 2 / 2 | Done |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 4 / 4 | Done |
 | **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 4 / 4 | Done |
-| **Phase 7** | External Dogfood Hardening & Pre-1.0 Polish | 2 / 4 | In Progress |
+| **Phase 7** | External Dogfood Hardening & Pre-1.0 Polish | 3 / 4 | In Progress |
 
 ---
 
@@ -276,18 +276,19 @@ readiness evaluation. Each milestone gets its own deep-dive implementation plan 
     state work, and a single-step `mo push --migrate` keeps the repo `mo check`/`mo test`-clean;
     `make -C grammar grammar` and `bash ci/check.sh rust drivers static lean` pass.
 
-- [ ] **7.3 External Project DX, CLI, Docs & Testing Polish**
-  - **Fix (`DF-001`, `DF-006`):** Optional `mo = ">=..."` version constraint and `[package] entry`
-    in `mo.toml` for zero-arg `mo check`/`mo test`; `mo format --check`; multi-kit `mo kit add`
-    suppressing already-installed dependency notes.
-  - **Fix (`DF-007`, `DF-011`):** Fix `mo doc --help` (`--list` text), stop silently truncating
-    `mo doc <Module>` at 12 symbols, attach parameter names to built-in primitives
-    (`HttpServer.open_fake`, `SseStream.write_event`, etc.), generate Reference §10.3's reserved
-    module list from the compiler table, align `Web.pubsub_stop` vs `Web.job_pool_stop`, and rename
-    `Simulation.restart` runtime bug text to `Actor.restart`.
-  - **Fix (`DF-004`, `DF-008`):** Include `E1404` promise timeouts in `mo test` summary totals,
-    add substring/suggestion matching in `mo test --only`, evaluate `test fn` fake-fixture helpers
-    (preserving `E0098` production isolation), and delete orphaned C-era `ci/check_host.py`.
+- [x] **7.3 External Project DX, CLI, Docs & Testing Polish**
+  - [x] **Projects (`DF-001`, `DF-006`)** — Support `[package]` minimum `mo` and `entry` for
+    zero-argument checks and tests, read-only `mo format --check`, and multi-kit installs
+    with dependency notes only for missing kits.
+  - [x] **Documentation (`DF-007`, `DF-011`)** — List all module members, name built-in
+    parameters, correct `mo doc --help` and `Actor.restart`, and generate the reserved module
+    list in Reference §10.3 with `python3 ci/check_conformance.py --reserved-modules`.
+  - [x] **Web (`DF-011`)** — `Web.job_pool_stop` attempts all three steps and returns `true`
+    only when both shutdown sends succeed and the queue acknowledges shutdown.
+  - [x] **Testing (`DF-004`, `DF-008`)** — Count expired promise trials as stopped, match
+    `--only` substrings and suggest check names, and retire the C-era host driver. Keep
+    fakes inside tests and pass them to fixture functions. This preserves `E0098` without
+    introducing `test fn` syntax.
   - **Exit Gate:** CLI golden/integration tests cover every updated subcommand and diagnostic;
     `bash ci/check.sh rust drivers static` passes.
 

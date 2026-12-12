@@ -2255,7 +2255,7 @@ test "HttpServer, Supervisor, and Web.JobPool ignore single-generation simulated
 
   assert HttpServer.shutdown(procs, srv, 2.seconds)
   assert procs.stop_process(sup.id, 2.seconds) is Ok(_)
-  Web.job_pool_stop(procs, pool)
+  assert Web.job_pool_stop(procs, pool)
   done_mb.close
 end
 "##,

@@ -150,8 +150,8 @@ def recovery_checks(binary):
         items = records(run(binary, ["test", "--json", "--calls", "7", str(path)], 0), "test")
         assert items[1]["sequences"] == 7 and items[1]["restarts"] >= 7, items
         for selectors, message in (
-                (["--only", "Main.service.recover"],
-                 "--only does not name an example, promise, test or recovery check"),
+                (["--only", "Main.service.recoverz"],
+                 "--only matched no checks, did you mean Main.service.recovery?"),
                 (["--in", "Other"],
                  "test selection matches no examples, promises, tests or recovery checks")):
             result = run(binary, ["test", *selectors, str(path)], 2)

@@ -997,7 +997,7 @@ opt-in and happens after parsing a complete response.
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
-| `new`, `route`, `get`, `post`, `put`, `patch`, `delete`, `get_json`, `post_json`, `post_json_status`, `put_json`, `patch_json`, `delete_json`, `ws`, `sse`, `scope`, `wrap`, `cors`, `static_dir`, `static_response`, `openapi_spec`, `openapi_docs_html`, `with_openapi`, `handle`, `serve`, `start`, `domain_error`, `json_result`, `map_errors`, `pubsub_start`, `job_pool_start` | Mo | `lib/web.mo` | Pure-Mo HTTP router, middleware, OpenAPI 3.1 generator, static files, pub/sub, and bounded job pool |
+| `new`, `route`, `get`, `post`, `put`, `patch`, `delete`, `get_json`, `post_json`, `post_json_status`, `put_json`, `patch_json`, `delete_json`, `ws`, `sse`, `scope`, `wrap`, `cors`, `static_dir`, `static_response`, `openapi_spec`, `openapi_docs_html`, `with_openapi`, `handle`, `serve`, `start`, `domain_error`, `json_result`, `map_errors`, `pubsub_start`, `pubsub_stop`, `job_pool_start`, `job_pool_enqueue`, `job_pool_drain`, `job_pool_stop` | Mo | `lib/web.mo` | Pure-Mo HTTP router, middleware, OpenAPI 3.1 generator, static files, pub/sub, and bounded job pool |
 
 ## Mcp
 

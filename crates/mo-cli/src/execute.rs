@@ -59,7 +59,7 @@ fn load_options_for(cli: &Cli) -> LoadOptions {
 }
 
 struct PipelineOutcome {
-    mistake: Option<&'static str>,
+    mistake: Option<String>,
     version: bool,
     totals: TestTotals,
     status: i32,
@@ -155,6 +155,7 @@ fn execute_pipeline(
     if cli.command == Command::Test {
         if let Some(strength_bytes) = &cli.strength {
             let strength_dir = String::from_utf8_lossy(strength_bytes);
+            let mut mistake = None;
             run_strength(
                 cli,
                 &strength_dir,
@@ -165,8 +166,9 @@ fn execute_pipeline(
                 diags,
                 &mut out.totals,
                 &mut out.version,
-                &mut out.mistake,
+                &mut mistake,
             );
+            out.mistake = mistake.map(str::to_owned);
             return out;
         }
         let Some(selection) = select_tests(&program, cli, diags) else {
@@ -626,6 +628,41 @@ pub fn execute_cli(
         }
         return 0;
     }
+    let mut resolved;
+    let cli = if cli.files.is_empty() && matches!(cli.command, Command::Check | Command::Test) {
+        let Ok(dir) = std::env::current_dir() else {
+            let _ = writeln!(errors, "mo: cannot determine the current directory");
+            return 1;
+        };
+        let mut diags = DiagBag::new();
+        let Some(entry) = mo_check::load::project_entry(&dir, &mut diags) else {
+            if !diags.has_any() {
+                let _ = writeln!(
+                    errors,
+                    "mo {} needs a file or [package] entry in mo.toml",
+                    cli.command.as_str()
+                );
+                return 2;
+            }
+            if cli.json && !write_version(output, cli.command) {
+                return 1;
+            }
+            return write_diagnostics(
+                output,
+                errors,
+                cli.json,
+                cli.command,
+                &SourceMap::new(),
+                &mut diags,
+                Some(&TestTotals::default()),
+            );
+        };
+        resolved = cli.clone();
+        resolved.files.push(entry);
+        &resolved
+    } else {
+        cli
+    };
     if cli.source_bundle {
         if cli.command == Command::Test {
             if cli.rlimit_child || cli.confine_child {

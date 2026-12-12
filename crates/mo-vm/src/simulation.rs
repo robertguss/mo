@@ -3289,9 +3289,7 @@ pub(crate) fn exec_sim(
                 }
                 SimOpId::Restart => {
                     if sim.is_running() {
-                        return Err(
-                            "Simulation.restart needs a crashed or stopped service".to_string()
-                        );
+                        return Err("Actor.restart needs a crashed or stopped service".to_string());
                     }
                     sim.open_and_drain(prog, SimOpId::Restart)?;
                     Ok(Value::Unit)
@@ -3745,7 +3743,7 @@ mod tests {
             )
             .err()
             .as_deref(),
-            Some("Simulation.restart needs a crashed or stopped service")
+            Some("Actor.restart needs a crashed or stopped service")
         );
 
         exec_sim(

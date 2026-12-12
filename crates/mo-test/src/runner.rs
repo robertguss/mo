@@ -101,7 +101,7 @@ impl Default for TestConfig {
 #[derive(Debug, Clone)]
 pub struct TestSelection {
     pub items: Vec<Observation>,
-    pub mistake: Option<&'static str>,
+    pub mistake: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,42 +207,75 @@ fn format_service_name(
     Some(name)
 }
 
-fn is_selected(
+fn selected_module(program: &CheckedProgram, config: &TestConfig, module: ModuleId) -> bool {
+    let m = program.modules.module(module);
+    (!config.black_box || m.is_black_box_test)
+        && config
+            .module
+            .as_deref()
+            .is_none_or(|name| name == m.name.as_bytes())
+}
+
+fn observation_label<'a>(program: &'a CheckedProgram, item: &Observation) -> Option<&'a str> {
+    let spec = if let Some(index) = item.spec_index {
+        &program.specs[index]
+    } else {
+        &program.services[item.service_index?].promises[item.service_promise_index?].spec
+    };
+    std::str::from_utf8(spec.wording.as_deref()?).ok()
+}
+
+fn filter_names(
     program: &CheckedProgram,
-    config: &TestConfig,
-    module: ModuleId,
-    full: &str,
-    found: &mut [bool],
-    work: &mut usize,
-) -> Option<bool> {
-    let mut chosen = config.only.is_empty();
-    let full_bytes = full.as_bytes();
-    for (j, pattern) in config.only.iter().enumerate() {
-        let cost = if full_bytes.len() == pattern.len() {
-            full_bytes.len() + 1
-        } else {
-            1
-        };
-        if cost > *work {
-            return None;
+    patterns: &[Vec<u8>],
+    items: &mut Vec<Observation>,
+    mut work: usize,
+) -> Option<Option<String>> {
+    if patterns.is_empty() {
+        return Some(None);
+    }
+    let mut selected = vec![false; items.len()];
+    let mut matches = Vec::new();
+    for raw in patterns {
+        let pattern = std::str::from_utf8(raw).unwrap_or_default();
+        matches.clear();
+        let mut closest = (0, "");
+        for (index, item) in items.iter().enumerate() {
+            let label = observation_label(program, item).unwrap_or_default();
+            work = work.checked_sub(item.name.len() + label.len() + pattern.len() + 1)?;
+            if item.name == pattern {
+                matches.clear();
+                matches.push(index);
+                break;
+            }
+            if !pattern.is_empty() && (item.name.contains(pattern) || label.contains(pattern)) {
+                matches.push(index);
+            }
+            let common = item
+                .name
+                .bytes()
+                .zip(pattern.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if common > closest.0 {
+                closest = (common, &item.name);
+            }
         }
-        *work -= cost;
-        if full_bytes == pattern.as_slice() {
-            chosen = true;
-            found[j] = true;
+        if matches.is_empty() {
+            let hint = if closest.0 > 0 {
+                format!("did you mean {}?", closest.1)
+            } else {
+                "use mo test --list to see available checks".to_owned()
+            };
+            return Some(Some(format!("--only matched no checks, {hint}")));
+        }
+        for &index in &matches {
+            selected[index] = true;
         }
     }
-    if !chosen {
-        return Some(false);
-    }
-    if config.black_box && !program.modules.module(module).is_black_box_test {
-        return Some(false);
-    }
-    if let Some(filter_mod) = &config.module {
-        let mod_name = program.modules.module(module).name.as_bytes();
-        return Some(filter_mod.as_slice() == mod_name);
-    }
-    Some(true)
+    let mut keep = selected.into_iter();
+    items.retain(|_| keep.next().unwrap_or(false));
+    Some(None)
 }
 
 #[must_use]
@@ -266,7 +299,6 @@ pub fn select_tests(
     }
 
     let mut items = Vec::new();
-    let mut found = vec![false; config.only.len()];
     let mut work = MO_CLI_TEST_WORK as usize;
 
     for (spec_idx, spec) in program.specs.iter().enumerate() {
@@ -289,17 +321,7 @@ pub fn select_tests(
             );
             return None;
         };
-        let Some(keep) = is_selected(program, config, spec.module, &full, &mut found, &mut work)
-        else {
-            test_report_error(
-                diags,
-                "test inventory exceeds tool resources",
-                Span::NONE,
-                None,
-            );
-            return None;
-        };
-        if keep {
+        if selected_module(program, config, spec.module) {
             let span = m.syntax.tree.node(spec.syntax).span;
             items.push(Observation {
                 name: full,
@@ -338,17 +360,7 @@ pub fn select_tests(
                 );
                 return None;
             };
-            let Some(keep) = is_selected(program, config, svc.module, &full, &mut found, &mut work)
-            else {
-                test_report_error(
-                    diags,
-                    "test inventory exceeds tool resources",
-                    Span::NONE,
-                    None,
-                );
-                return None;
-            };
-            if keep {
+            if selected_module(program, config, svc.module) {
                 items.push(Observation {
                     name: full,
                     kind,
@@ -363,11 +375,19 @@ pub fn select_tests(
         }
     }
 
-    let mut mistake = None;
-    if found.iter().any(|&f| !f) {
-        mistake = Some("--only does not name an example, promise, test or recovery check");
-    } else if items.is_empty() {
-        mistake = Some("test selection matches no examples, promises, tests or recovery checks");
+    let Some(mut mistake) = filter_names(program, &config.only, &mut items, work) else {
+        test_report_error(
+            diags,
+            "test inventory exceeds tool resources",
+            Span::NONE,
+            None,
+        );
+        return None;
+    };
+    if items.is_empty() && mistake.is_none() {
+        mistake = Some(
+            "test selection matches no examples, promises, tests or recovery checks".to_owned(),
+        );
     }
     Some(TestSelection { items, mistake })
 }

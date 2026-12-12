@@ -1,3 +1,5 @@
+mod parameters;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -111,7 +113,13 @@ fn library_catalog() -> Catalog {
     for primitive in PRIMS {
         entries
             .entry(format!("{}.{}", primitive.module, primitive.name))
-            .or_insert_with(|| BTreeSet::from([primitive.signature.to_string()]));
+            .or_insert_with(|| {
+                BTreeSet::from([parameters::signature(
+                    primitive.module,
+                    primitive.name,
+                    primitive.signature,
+                )])
+            });
     }
     for operation in HOSTOPS {
         let name = if operation.module == "Processes" && operation.name == "stop" {
@@ -121,7 +129,13 @@ fn library_catalog() -> Catalog {
         };
         entries
             .entry(format!("{}.{name}", operation.module))
-            .or_insert_with(|| BTreeSet::from([operation.signature.to_string()]));
+            .or_insert_with(|| {
+                BTreeSet::from([parameters::signature(
+                    operation.module,
+                    operation.name,
+                    operation.signature,
+                )])
+            });
     }
     entries
 }
@@ -174,6 +188,16 @@ pub(crate) fn lookup(query: Option<&str>, list: bool, json: bool) -> Option<Stri
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
     let catalog = CATALOG.get_or_init(library_catalog);
     let query = query.unwrap_or("");
+    let canonical = if query.contains('.') && !catalog.contains_key(query) {
+        let suffix = format!(".{query}");
+        let mut matches = catalog.keys().filter(|key| key.ends_with(&suffix));
+        match (matches.next(), matches.next()) {
+            (Some(name), None) => name.as_str(),
+            _ => query,
+        }
+    } else {
+        query
+    };
     let mut lines = Vec::new();
     if query == "operations" && !list {
         lines.push("Run mo guide operations for the embedded operations guide.".to_string());
@@ -189,10 +213,10 @@ pub(crate) fn lookup(query: Option<&str>, list: bool, json: bool) -> Option<Stri
             "Commands: {}. Run mo <command> --help for flags.",
             names.join(", ")
         ));
-    } else if !list && let Some(signatures) = catalog.get(query) {
-        lines.push(query.to_string());
+    } else if !list && let Some(signatures) = catalog.get(canonical) {
+        lines.push(canonical.to_string());
         lines.extend(signatures.iter().take(2).cloned());
-        if let Some(prose) = reference_excerpt(query)
+        if let Some(prose) = reference_excerpt(canonical)
             .filter(|p| p.len() + lines.iter().map(String::len).sum::<usize>() <= 560)
         {
             lines.push(prose);
@@ -214,7 +238,7 @@ pub(crate) fn lookup(query: Option<&str>, list: bool, json: bool) -> Option<Stri
             catalog
                 .keys()
                 .filter(|key| {
-                    key.as_str() == query
+                    key.as_str() == canonical
                         || key
                             .strip_prefix(query)
                             .is_some_and(|tail| tail.starts_with('.'))
@@ -225,16 +249,7 @@ pub(crate) fn lookup(query: Option<&str>, list: bool, json: bool) -> Option<Stri
         if names.is_empty() {
             return None;
         }
-        lines.extend(
-            names
-                .into_iter()
-                .take(if list || query.is_empty() {
-                    usize::MAX
-                } else {
-                    12
-                })
-                .map(str::to_string),
-        );
+        lines.extend(names.into_iter().map(str::to_string));
     }
     if json {
         let mut out = String::from(r#"{"query":"#);

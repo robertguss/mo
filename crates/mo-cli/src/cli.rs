@@ -184,6 +184,7 @@ pub struct Cli {
     pub install_name: Option<Vec<u8>>,
     pub bin_dir: Option<Vec<u8>>,
     pub stdin_mode: bool,
+    pub format_check: bool,
     pub update: bool,
     pub emit_tests: bool,
     pub sandbox: bool,
@@ -290,6 +291,7 @@ impl Default for Cli {
             install_name: None,
             bin_dir: None,
             stdin_mode: false,
+            format_check: false,
             update: false,
             emit_tests: false,
             sandbox: false,
@@ -634,6 +636,7 @@ enum FlagId {
     Name,
     BinDir,
     Stdin,
+    FormatCheck,
     Update,
     Bind,
     Watch,
@@ -1378,6 +1381,15 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         commands: cmd_mask(&[Command::Format]),
     },
     FlagSpec {
+        id: FlagId::FormatCheck,
+        name: b"--check",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Format]),
+    },
+    FlagSpec {
         id: FlagId::Update,
         name: b"--update",
         prefix: false,
@@ -1664,6 +1676,7 @@ fn set_flag(
         }
         FlagId::BinDir => out.bin_dir = op_bytes(),
         FlagId::Stdin => out.stdin_mode = true,
+        FlagId::FormatCheck => out.format_check = true,
         FlagId::Update => out.update = true,
         FlagId::Bind => {
             if !is_valid_ipv4(op_slice) {
@@ -2117,7 +2130,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         if out.files.len() == 2 && out.command == Command::Bench {
             return Err(refuse("bench takes one or two files", Some(arg), None));
         }
-        if out.files.len() == 2 && out.command == Command::Kit {
+        if out.files.len() == 2 && out.command == Command::Kit && out.files[0] != b"add" {
             return Err(refuse(
                 "kit takes a subcommand and at most one kit name",
                 Some(arg),
@@ -2167,6 +2180,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             | Command::Deps
             | Command::Kit
     ) && out.files.is_empty()
+        && !(matches!(out.command, Command::Check | Command::Test) && !out.source_bundle)
         && !(out.command == Command::Format && out.stdin_mode)
         && !(out.command == Command::Replay && out.data.is_some())
     {
@@ -2593,13 +2607,14 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     Ok(out)
 }
 
-fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
+fn flag_help_meta(id: FlagId, command: Command) -> (&'static str, &'static str) {
     match id {
         FlagId::Json => ("", "emit newline-delimited JSON output"),
         FlagId::Reuse => ("", "report constructor reuse and parameter ownership"),
         FlagId::Coverage => ("", "report line, branch, and promise coverage"),
         FlagId::Lcov => ("FILE", "write coverage in LCOV format"),
         FlagId::DryRun => ("", "preview changes without writing files"),
+        FlagId::List if command == Command::Doc => ("", "list documentation names matching QUERY"),
         FlagId::List => (
             "",
             "list selected tests, promises, and examples without running them",
@@ -2608,7 +2623,10 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "",
             "print the Mo Language Reference instead of the agent guide",
         ),
-        FlagId::Only => ("NAME", "run only checks matching NAME (repeatable)"),
+        FlagId::Only => (
+            "NAME",
+            "match an exact check name or a substring of a name or label (repeatable)",
+        ),
         FlagId::In => ("MODULE", "run only checks declared in MODULE"),
         FlagId::MaxStack => ("BYTES", "VM stack limit (e.g. 8MiB)"),
         FlagId::MaxDepth => ("N", "VM call depth limit"),
@@ -2708,6 +2726,7 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::StateDir => ("DIR", "separate folder for Sqlite databases"),
         FlagId::Name => ("NAME", "installed launcher executable name"),
         FlagId::BinDir => ("DIR", "destination directory for installed launcher"),
+        FlagId::FormatCheck => ("", "report files that need formatting without writing them"),
         FlagId::Stdin => (
             "",
             "read Mo source from stdin and write formatted source to stdout",
@@ -2797,19 +2816,19 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
 fn command_help_summary(command: Command) -> (&'static str, &'static str) {
     match command {
         Command::Check => (
-            "usage: mo check [FLAGS] FILE",
-            "Check a Mo program for syntax, type, and rule errors.",
+            "usage: mo check [FLAGS] [FILE]",
+            "Check a Mo program. Without FILE, use [package] entry in mo.toml.",
         ),
         Command::Run => (
             "usage: mo run [FLAGS] FILE [ARGS...]",
             "Compile and run a Mo program or emitted bytecode file.",
         ),
         Command::Test => (
-            "usage: mo test [FLAGS] FILE",
-            "Run examples, promises, tests, and service/actor recovery checks.",
+            "usage: mo test [FLAGS] [FILE]",
+            "Run examples, promises, tests and recovery checks. Without FILE, use [package] entry in mo.toml.",
         ),
         Command::Format => (
-            "usage: mo format [--stdin | FILE...]",
+            "usage: mo format [--check] [--stdin | FILE...]",
             "Format Mo source files in place (or stdin to stdout).",
         ),
         Command::Fix => (
@@ -2885,7 +2904,7 @@ fn command_help_summary(command: Command) -> (&'static str, &'static str) {
             "Fetch the git dependencies in mo.toml into .mo/deps and record them in mo.lock.",
         ),
         Command::Kit => (
-            "usage: mo kit <list | show <name> | add <name>> [FLAGS]",
+            "usage: mo kit <list | show <name> | add <name>...> [FLAGS]",
             "Inspect or copy audited pure-Mo kits into your codebase as owned source files.",
         ),
         Command::Statechart => (
@@ -2969,7 +2988,7 @@ pub fn format_help(command: Option<Command>) -> String {
                     continue;
                 }
                 let name = std::str::from_utf8(spec.name).unwrap_or("");
-                let (placeholder, flag_desc) = flag_help_meta(spec.id);
+                let (placeholder, flag_desc) = flag_help_meta(spec.id, cmd);
                 let label = if spec.prefix {
                     format!("{name}{placeholder}")
                 } else if placeholder.is_empty() {

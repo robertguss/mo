@@ -9,6 +9,7 @@ from cli_common import (
 )
 
 flags = {
+    "--check": ([], {"format"}),
     "--json": ([], {"check", "run", "test", "fix", "doc", "replay", "query", "history", "push", "diff", "kit", "statechart", "bench"}),
     "--list": ([], {"test", "doc"}),
     "--dry-run": ([], {"fix", "kit"}),
@@ -76,7 +77,123 @@ flags = {
 }
 
 
+
+def external_projects(binary):
+    with tempfile.TemporaryDirectory(prefix="mo-project-") as temp:
+        project = pathlib.Path(temp)
+        src = project / "src"
+        nested = src / "nested"
+        nested.mkdir(parents=True)
+        manifest = project / "mo.toml"
+        package = '[package]\nname = "sample"\n'
+        entry = 'entry = "src/main.mo"\n'
+        minimum = 'mo = ">=0.9.5"\n'
+        main = src / "main.mo"
+        main.write_text('module Main\nfn fixture(files: Files) : Bool\n'
+                        '  files.read_text("seed") == Ok("ok")\nend\n\n'
+                        'test "uses fixture"\n  assert fixture(Files.in_memory({"seed": "ok"}))\nend\n')
+        other = src / "other.mo"
+        other.write_text('module Other\ntest "override"\n  assert true\nend\n')
+
+        def invoke(*args, status=0, stdin=None, cwd=nested):
+            result = subprocess.run([binary, *args], cwd=cwd, input=stdin,
+                                    capture_output=True, timeout=30)
+            assert result.returncode == status, (args, result)
+            return result
+
+        manifest.write_text(package + entry + minimum)
+        assert records(invoke("check", "--json"), "check")[-1]["errors"] == 0
+        assert records(invoke("test", "--json"), "test")[-1]["passed"] == 1
+        assert invoke("test", "--list", "--only", "fixture").stdout == b"Main.test.1\n"
+        assert invoke("test", "--list", str(other)).stdout == b"Other.test.1\n"
+        local = nested / "mo.toml"
+        local.write_text(package)
+        assert b"[package] entry" in invoke("check", status=2).stderr
+        local.unlink()
+        alias = project / "linked.mo"
+        alias.symlink_to(root / "tests/cli/good/main.mo")
+        manifest.write_text(package + 'entry = "linked.mo"\n')
+        assert b"outside the package" in invoke("check", status=1).stderr
+        manifest.write_text(package + entry + '[dependencies]\ndep = { path = "dep" }\n')
+        dependency = project / "dep"
+        dependency.mkdir()
+        dep_manifest = dependency / "mo.toml"
+        dep_manifest.write_text('[package]\nname = "dep"\nmo = ">=99.0.0"\n')
+        assert b"requires Mo >= 99.0.0" in invoke("check", status=1).stderr
+        dep_manifest.write_text('[package]\nname = "dep"\n')
+        (dependency / "util.mo").write_text("module Util\nexpose answer\nfn answer() : Int\n  42\nend\n")
+        original = main.read_text()
+        main.write_text('module Main\nuse Dep.Util\ntest "dependency"\n  assert Util.answer() == 42\nend\n')
+        assert b"1 passed" in invoke("test", cwd=project).stdout
+        inner = src / "mo.toml"
+        inner.write_text('[package]\nname = "inner"\nentry = "other.mo"\n')
+        diag = records(invoke("test", "--json", cwd=project, status=1), "test")[1]
+        assert diag["code"] == "E1110" and "nested package" in diag["headline"]
+        assert invoke("test", "--list").stdout == b"Other.test.1\n"
+        inner.unlink()
+        main.write_text(original)
+        other.write_text('module Other\ntest "say \\"yes\\" now"\n  assert true\nend\n')
+        assert invoke("test", "--list", "--only", 'say "yes"', str(other)).stdout == b"Other.test.1\n"
+        invoke("test", "--list", "--only", r'say \"yes\"', str(other), status=2)
+        for fields in (entry * 2, minimum * 2, 'entry = "../bad.mo"\n', 'entry = "/main.mo"\n',
+                       'entry = "data"\n', 'mo = "0.9.5"\n', 'mo = ">=1.0"\n'):
+            manifest.write_text(package + fields)
+            assert records(invoke("check", "--json", status=1), "check")[1]["code"] == "E1110"
+        manifest.write_text(package + entry + 'mo = ">=99.0.0"\n')
+        for args in (("check",), ("test", str(other))):
+            diag = records(invoke(*args, "--json", status=1), args[0])[1]
+            assert diag["code"] == "E1110" and "requires Mo >= 99.0.0" in diag["headline"]
+        manifest.write_text(package + entry)
+        other.write_text('module Other\nfn fake() : Files\n  Files.in_memory({})\nend\n')
+        assert b"E0098" in invoke("check", str(other), status=1).stderr
+
+        many = 'module Other\n' + ''.join(f'test "case {i}"\n  assert true\nend\n' for i in range(1, 12))
+        other.write_text(many.replace("  assert true", "assert   true"))
+        assert invoke("test", "--list", "--only", "Other.test.1", "--only", "case 11",
+                      str(other)).stdout == b"Other.test.1\nOther.test.11\n"
+        assert invoke("test", "--list", "--only", ".test.", str(other)).stdout.count(b"\n") == 11
+        dirty = other.read_bytes()
+        result = invoke("format", "--check", str(main), str(other), status=1)
+        assert not result.stderr and result.stdout == f"{other}\n".encode()
+        assert other.read_bytes() == dirty
+        assert not invoke("format", "--stdin", "--check", stdin=dirty, status=1).stdout
+        invoke("format", str(other))
+        assert not invoke("format", "--check", str(other)).stdout
+        assert not invoke("format", "--stdin", "--check", stdin=other.read_bytes()).stdout
+
+        dest = project / "kits"
+        def add(*names, status=0):
+            return invoke("kit", "add", *names, "--dir", str(dest), status=status)
+
+        add("arvo-auth", "absent", status=1)
+        add("arvo-auth", "arvo-auth", status=2)
+        assert not dest.exists()
+        assert b"arvo-auth" in add("worker-pool", "--dry-run").stdout
+        assert b"note:" not in add("worker-pool", "arvo-auth", "--dry-run").stdout
+        assert not dest.exists()
+        dest.mkdir()
+        (dest / "auth.mo").write_text("existing")
+        add("worker-pool", "arvo-auth", status=1)
+        assert not (dest / "jobs.mo").exists() and (dest / "auth.mo").read_text() == "existing"
+        assert b"note:" in add("worker-pool", "--dry-run").stdout
+        items = records(add("worker-pool", "arvo-auth", "--force", "--json"), "kit")
+        assert [r["kit"] for r in items[1:-1]] == ["worker-pool", "arvo-auth"]
+        assert (dest / "jobs.mo").exists() and (dest / "auth.mo").read_text() != "existing"
+        assert b"note:" not in add("arvo-web").stdout
+
+
 def doc_commands(binary):
+    assert b"list documentation names" in run(binary, ["doc", "--help"], 0).stdout
+    names = run(binary, ["doc", "Text"], 0).stdout
+    assert len(names.splitlines()) > 12 and names == run(binary, ["doc", "--list", "Text"], 0).stdout
+    signature = run(binary, ["doc", "HttpServer.open_fake"], 0).stdout
+    assert b"port: Int, method: Text, path: Text, query: List((Text, Text)), headers: List((Text, Text))" in signature
+    stream = json.loads(run(binary, ["doc", "--json", "SseStream.write_event"], 0).stdout)
+    assert stream["entries"][0] == "HttpServer.SseStream.write_event"
+    assert "event: Option(Text), id: Option(Text), data: Text" in stream["entries"][1]
+    shutdown = run(binary, ["doc", "Web.job_pool_stop"], 0).stdout
+    assert b"fn job_pool_stop[Job](processes: Processes, pool: JobPool(Job)) : Bool" in shutdown
+    assert b"queue acknowledges shutdown" in shutdown
     for name in ("Http.post", "Task.map_bounded", "Text.split", "cli"):
         card = run(binary, ["doc", name], 0).stdout
         assert 0 < len(card) <= 560, (name, card)
@@ -760,7 +877,7 @@ def guide_claims(binary):
             "end\n")
         result = run(binary, ["test", str(source)], 0)
         assert b"1 passed, 0 failed, 0 stopped" in result.stdout, (result.stdout, result.stderr)
-    says("First-party owned kits (`mo kit list`, `mo kit show NAME`, `mo kit add NAME [--dir DIR] [--from DIR] [--dry-run] [--force] [--json]`) copy audited, editable pure-Mo source directly into your project",
+    says("First-party owned kits (`mo kit list`, `mo kit show NAME`, `mo kit add (NAME... | --from DIR) [--dir DIR] [--dry-run] [--force] [--json]`) copy audited, editable pure-Mo source directly into your project",
          "`arvo-auth` (`Cookie`, `Session`, `Csrf`, `Auth`, `Audit`)",
          "`arvo-web` (`Changeset`, `Flash`, `Form`, `Inertia`, `Migrations`, `WebTest`)",
          "`worker-pool` (`Jobs` durable SQLite queue and supervised `Worker` pool)",

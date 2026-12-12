@@ -16,7 +16,7 @@ from cli_gates import (
     outbound_stream_confinement, outbound_websocket, structured_tasks,
 )
 from cli_bundle import build_and_coverage
-from cli_guide import doc_commands, emit_command, flags, guide_claims, install_command
+from cli_guide import doc_commands, emit_command, external_projects, flags, guide_claims, install_command
 from cli_intent import (
     diff_command, diff_public_surface, fix_bridges, fix_command, promise_selection, recovery_checks, service_promise_checks,
     strength_checks,
@@ -34,6 +34,7 @@ from cli_serve import serve_command, service_commands, service_refusals
 CHECKS = {fn.__name__: fn for fn in (
     guide_claims,
     doc_commands,
+    external_projects,
     fix_bridges,
     file_tree_confinement,
     binary_console_and_env_trace,

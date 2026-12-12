@@ -112,8 +112,7 @@ def promise_deadlines(binary):
             path.write_text(source + tail)
             return records(run(clock, [mode, 'test', '--json', '--seconds', seconds, str(path)], 1), 'test')
 
-        # Neither a nonreturning subject nor a nonreturning condition invents
-        # a promise outcome. Only the following independent test is counted.
+        # Expiry counts as stopped without manufacturing a result or a counterexample.
         subject = ('module Main\nfn probe(value: Int) : Int\n'
                    'promise "returns input"\nresult == value\n'
                    'allows value: 13, result: 13\nforbids value: 13, result: 14\nend\n'
@@ -131,13 +130,18 @@ def promise_deadlines(binary):
                 assert len(diagnostic) == 1 and diagnostic[0]['code'] == 'E1404'
                 assert ('clock could not be read' in diagnostic[0]['headline']) == (mode != 'expiry')
                 assert items[-1] == {'record': 'totals', 'errors': 1, 'dropped': 0,
-                                     'passed': 1, 'failed': 0, 'stopped': 0, 'status': 1}
+                                     'passed': 1, 'failed': 0, 'stopped': int(mode == 'expiry'), 'status': 1}
+        summary = run(clock, ['expiry', 'test', '--seconds', '1', str(path)], 1)
+        assert summary.stdout.endswith(b'1 passed, 0 failed, 1 stopped\n') and b'E1404' in summary.stderr
+        receipt = records(run(clock, ['expiry', 'test', '--receipt', '--json', '--seconds', '1', str(path)], 1), 'test')
+        assert next(r for r in receipt if r['record'] == 'receipt')['promises'] == {'passed': 0, 'total': 1}
+
         # Actual CLOCK_MONOTONIC cancellation, with run()'s 30-second safety
         # watchdog. No fragile wall-duration threshold or instruction budget.
         path.write_text(subject + tail)
         items = records(run(binary, ['test', '--json', '--seconds', '1', str(path)], 1), 'test')
         assert [r['code'] for r in items if r['record'] == 'diagnostic'] == ['E1404']
-        assert items[-1]['passed'] == 1 and items[-1]['failed'] == items[-1]['stopped'] == 0
+        assert items[-1]['passed'] == 1 and items[-1]['failed'] == 0 and items[-1]['stopped'] == 1
 
         # Finite calls each fit individually. Their cumulative work must not
         # get a fresh deadline per call, condition or completed trial.
@@ -149,7 +153,7 @@ def promise_deadlines(binary):
                   'value\nend\n')
         items = observe(finite, 'expiry')
         assert [r['code'] for r in items if r['record'] == 'diagnostic'] == ['E1404']
-        assert items[-1]['passed'] == 1 and items[-1]['failed'] == items[-1]['stopped'] == 0
+        assert items[-1]['passed'] == 1 and items[-1]['failed'] == 0 and items[-1]['stopped'] == 1
 
         # The old confirmed result is -31; the next candidate would return
         # -47. Cancellation during its subject OR condition must keep all three
@@ -275,6 +279,7 @@ def promise_shrinking(binary):
 
 def generic_promises(binary):
     fixture = root / 'tests/lower-source/generic-subject/main.mo'
+    assert run(binary, ['test', '--list', '--only', 'trade places', str(fixture)], 0).stdout == b'Main.swap.promise.1\n'
     items = records(run(binary, ['test', '--json', str(fixture)], 0), 'test')
     promises = [r for r in items[1:-1] if r['kind'] == 'promise']
     assert {r['instance'] for r in promises} == {
@@ -965,7 +970,7 @@ def composite_deadlines(binary):
         items = records(run(clock, ['expiry', 'test', '--json', '--seconds', '1', str(path)], 1), 'test')
         assert [r['name'] for r in items if r['record'] == 'result'] == ['Main.test.1']
         assert items[-1] == {'record': 'totals', 'errors': 1, 'dropped': 0, 'passed': 1,
-                             'failed': 0, 'stopped': 0, 'status': 1}
+                             'failed': 0, 'stopped': 1, 'status': 1}
         assert items[-2]['code'] == 'E1404'
 
 

@@ -1924,17 +1924,16 @@ fn job_pool_drain[Job](processes: Processes, pool: JobPool(Job), timeout: Durati
   end
 end
 
-fn job_pool_stop[Job](processes: Processes, pool: JobPool(Job)) : Unit
-  ignore_http_res(pool.supervisor.send(Supervisor.Shutdown))
-  ignore_http_res(pool.admission.send(StopAdmission))
-  ignore_http_res(
-    Process.ask[JobQueueInternal(Job), Unit](
-      processes,
-      pool.queue,
-      5.seconds,
-      fn(reply) StopQueueInternal(reply: reply) end
-    )
+fn job_pool_stop[Job](processes: Processes, pool: JobPool(Job)) : Bool
+  supervisor = pool.supervisor.send(Supervisor.Shutdown)
+  admission = pool.admission.send(StopAdmission)
+  queue = Process.ask[JobQueueInternal(Job), Unit](
+    processes,
+    pool.queue,
+    5.seconds,
+    fn(reply) StopQueueInternal(reply: reply) end
   )
+  supervisor.ok? and admission.ok? and queue.ok?
 end
 
 struct DemoUser
@@ -2151,10 +2150,54 @@ test "Web.PubSub prunes dead subscribers and Web.JobPool recovers crashed worker
   end
   assert results.sort == [10, 30, 40]
   done_mb.close
-  job_pool_stop(procs, pool)
+  assert job_pool_stop(procs, pool)
 
   big_pool = job_pool_start[Int, Unit](procs, Unit, 24, fn(_u, _n) Unit end) or stop "big_pool"
-  job_pool_stop(procs, big_pool)
+  assert job_pool_stop(procs, big_pool)
+  assert not job_pool_stop(procs, big_pool)
+end
+
+test "job_pool_stop attempts every step and requires both sends and a queue reply"
+  procs = Processes.simulated(17)
+  for missing in ["supervisor", "admission", "reply"]
+    (supervisor, sup_box) = Processes.open_mailbox[Supervisor.Msg](procs, 1) or stop "supervisor"
+    (admission, admit_box) = Processes.open_mailbox[JobAdmissionMsg(Int)](procs, 1) or
+      stop "admission"
+    (seen, seen_box) = Processes.open_mailbox[Unit](procs, 1) or stop "seen"
+    queue = Process.spawn[JobQueueInternal(Int)](
+      procs,
+      fn(inbox)
+        case inbox.receive(5.seconds)
+          Ok(StopQueueInternal(reply: reply)):
+            seen.send(Unit) or stop "record queue shutdown"
+            if missing != "reply"
+              reply.send(Unit) or stop "acknowledge queue shutdown"
+            end
+          else: stop "expected a queue shutdown request"
+        end
+        inbox.close
+      end
+    ) or
+      stop "queue"
+    if missing == "supervisor"
+      sup_box.close
+    end
+    if missing == "admission"
+      admit_box.close
+    end
+    pool = JobPool(queue: queue, admission: admission, supervisor: supervisor)
+    assert not job_pool_stop(procs, pool)
+    if missing != "supervisor"
+      assert sup_box.receive(0.seconds) is Ok(Supervisor.Shutdown)
+      sup_box.close
+    end
+    if missing != "admission"
+      assert admit_box.receive(0.seconds) is Ok(StopAdmission)
+      admit_box.close
+    end
+    assert seen_box.receive(0.seconds) == Ok(Unit)
+    seen_box.close
+  end
 end
 
 test "Web.Router serves SSE and WebSocket via HttpServer.fake under sim"
@@ -2308,7 +2351,7 @@ test "job_pool_enqueue returns Full instead of dropping accepted jobs"
     end
   end
   assert tail_done == accepted - 4095
-  job_pool_stop(procs, pool)
+  assert job_pool_stop(procs, pool)
   gate_box.close
   started_box.close
   done_box.close

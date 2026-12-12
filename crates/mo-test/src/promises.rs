@@ -1572,6 +1572,15 @@ pub fn run_promise_test(
             totals,
         )
     } else {
+        if deadline.borrow().state == DeadlineState::Expired {
+            totals.stopped += 1;
+            totals.receipt.record_outcome(
+                crate::render::ObservationKind::Promise,
+                TestOutcome::Stopped,
+                VacuityKind::None,
+                false,
+            );
+        }
         true
     }
 }

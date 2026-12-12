@@ -1053,15 +1053,17 @@ declare a type with its own name, as the module `Account` declares `Account`:
 `Account.open(...)` calls the module's function, and `Account` in a type is the
 type. There are no wildcards. A clash between names or aliases is an error that suggests the
 qualified form, and so is a cycle of modules that use each other. The
-library's `Command`, `Crypto`, `Date`, `Http`, `HttpServer`, `Json`, `Mcp`, `Process`, `Supervisor`, `Task`, `Unicode16` and `Web` modules are used the same way. Every
-library module reserves its name, so a program can't declare a module named
-`Command`, `Crypto`, `Date`, `FileError`, `Files`, `Http`, `HttpServer`, `Json`, `List`, `Map`, `Mcp`, `Option`, `Process`, `ReadFiles`,
-`Result`, `Set`, `Supervisor`, `Task`, `Text`, `Time`, `Unicode16` or `Web`. The built-in `Actor` and `Sqlite` modules also reserve their names. When a `mo.toml` manifest sits in
+library's `Command`, `Crypto`, `Date`, `Http`, `HttpServer`, `Json`, `Mcp`, `Process`, `Supervisor`, `Task`, `Unicode16` and `Web` modules are used the same way.
+The reserved module names are `BTreeMap`, `Base64`, `BigInt`, `Bytes`, `BytesBuilder`, `Cli`, `Command`, `Compress`, `Crypto`, `Csv`, `Date`, `FileError`, `Files`, `Float`, `Http`, `HttpServer`, `Inspect`, `Json`, `List`, `Map`, `Mcp`, `Ndjson`, `Network`, `Option`, `Path`, `PriorityQueue`, `Process`, `ReadFiles`, `Regex`, `Result`, `Set`, `Sqlite`, `Supervisor`, `Task`, `Text`, `Time`, `Toml`, `Tz`, `Unicode16`, `Url`, `Uuid`, `Web`, `Websocket`. When a `mo.toml` manifest sits in
 the entry module's folder or an ancestor folder (with `[package]` `name = "..."`
 and optional `[dependencies]` entries `pkg = { path = "../dir" }` with optional
 `src = "..."`), module names are scoped per package (`(PackageId, LocalName)`):
 `use` resolves first in the built-in library, then inside the importing package's
-own roots, and finally across that package's declared `[dependencies]`. In a
+own roots, and finally across that package's declared `[dependencies]`. In `[package]`, optional `mo = ">=0.9.5"` requires at least the
+given three-part Mo version. Optional `entry = "src/main.mo"` gives a package-relative
+source path for `mo check` and `mo test`. The entry must stay inside that package and
+may not cross into a nested package. With no file, these commands use the nearest
+`mo.toml` in the current directory or its ancestors. An explicit file takes precedence. In a
 qualified import, the capitalized dependency key selects the package: `use PkgA.Utils`
 looks for `Utils` inside `pkg-a`. Distinct packages can expose modules with the
 same local name; bind them as distinct aliases, for example
@@ -1888,8 +1890,8 @@ Other holders keep the old value.
 
 ### 13.4 The `mo` command
 
-Each command is given the file of the program's main module; `mo check` and `mo
-test` also accept a library module. `mo check [--emit=core|bytecode|symbols] [--recipe PATH] FILE`
+Source commands take the main module's file. `mo check` and `mo test` also accept
+a library module or use the project entry when the file is omitted (section 10.3). `mo check [--emit=core|bytecode|symbols] [--recipe PATH] FILE`
 reports the program's errors or emits lowered Mo Core, disassembled bytecode, or
 a compiler-exact symbol/call/test JSON index after those checks pass; with `--recipe PATH`,
 it stages `FILE` as a dependency jailed to the Spec Recipe's `recipe.toml` capability ceiling
@@ -1897,13 +1899,13 @@ it stages `FILE` as a dependency jailed to the Spec Recipe's `recipe.toml` capab
 and tests against it. With
 `--emit=symbols --json`, success still writes one index object; a check failure
 writes the usual diagnostic record stream. `--emit=symbols` cannot be combined
-with `--upgrade-from`. `mo check --reuse [--json] FILE` reports the compiled
+with `--upgrade-from`. `mo check --reuse [--json] [FILE]` reports the compiled
 functions' parameter ownership, constructor allocations, and reuse instructions.
 JSON reports include the instruction positions and their source byte spans when available.
 Use `mo fix --dry-run` to inspect proposed fixes without changing a file. `--json`
 writes the same diagnostics and edits as structured records.
 Use `mo doc` with a library or topic name to look up its embedded signature
-and reference prose. `--list` lists names and `--json` returns structured entries.
+and reference prose. A module query lists all its members. Built-in signatures include parameter names. `--list` lists names and `--json` returns structured entries.
 `mo run`, `mo serve`, `mo build` and `mo bench` accept `--engine vm|jit`.
 On x86-64 and AArch64, JIT-enabled builds default to `jit`, compiling verified
 bytecode to native code at load time; other targets and VM-only builds default
@@ -1917,7 +1919,7 @@ and `Sqlite`, unless `--state-dir` names another folder for `Sqlite`.
 `mo run --sandbox [--root DIR] [--read-only] [--allow-hosts HOSTS]
 [--timeout SECONDS] [--max-work N] [--json] FILE.mo [ARGS...]` runs source under
 fail-closed capability and OS limits. It does not take `--record` or `--state-dir`.
-`mo test [--sim [--sim-runs N] [--sim-duplicates] [--sim-crashes] [--sim-code-swaps]] [--chaos [--chaos-runs N]] [--seed N] [--black-box] [--receipt] FILE` checks its examples,
+`mo test [--sim [--sim-runs N] [--sim-duplicates] [--sim-crashes] [--sim-code-swaps]] [--chaos [--chaos-runs N]] [--seed N] [--black-box] [--receipt] [FILE]` checks its examples,
 promises and tests (`--sim` explores deterministic VOPR process schedules and fault shrinking across `N` seeds, `16` by default or `1` with `--seed`; `--chaos` injects host I/O faults, and `--sim --chaos` activates full VOPR jitter, reorder, duplicate delivery, crash, and timer-storm chaos; `--black-box` runs only `*_test.mo` boundary modules; `--receipt` prints a deterministic Trust Receipt summarizing verified counts, vacuity warnings, VOPR fault counters, and mutation results). `mo test --record DIR FILE` writes a private `.motrace`
 for each failing test and shrunk promise counterexample. `mo diff [OLD] NEW [--migrate Module.fn] [--data DIR] [--allow-alarms] [--json]`
 compares `NEW` against `OLD`, or against Git `HEAD` when `OLD` is omitted. It reports authority changes (capability
@@ -1954,7 +1956,7 @@ bundle a separate migration module. Only that module needs to import
 `UpgradeOld`. Its source is retained for folder-only restarts.
 `mo fetch --admin-socket PATH [--actor NAME] --export state|failure ID --out FILE`,
 run on the same host, saves an export of the state or of one retained failure
-over the admin socket to a new private file. `mo format` and `mo fix` rewrite the files they are given, and `mo format --stdin` formats standard input to standard output. `mo deps [--update]` fetches and locks git dependencies (including SemVer MVS `version` requirements and `subdir` monorepo subpackages) into `.mo/deps` and `mo.lock` (section 10.3), `mo kit list|show|add [NAME] [--dir PATH] [--from DIR] [--dry-run] [--force] [--json]` lists, inspects, and copies offline embedded or local `--from` owned kit source files directly into a project directory without modifying `mo.toml`, `mo mcp` runs the stdio MCP tool server for coding agents, and `mo lsp` runs the stdio Language Server Protocol server for editors.
+over the admin socket to a new private file. `mo format` and `mo fix` rewrite the files they are given, and `mo format --stdin` formats standard input to standard output. Adding `--check` leaves input unchanged, lists file paths needing formatting and exits 1 for differences. `mo deps [--update]` fetches and locks git dependencies (including SemVer MVS `version` requirements and `subdir` monorepo subpackages) into `.mo/deps` and `mo.lock` (section 10.3), `mo kit list|show|add [NAME...] [--dir PATH] [--from DIR] [--dry-run] [--force] [--json]` lists, inspects, and copies offline embedded or local `--from` owned kit source files directly into a project directory without modifying `mo.toml`. `mo kit add` checks conflicts across all requested kits before copying files. `mo mcp` runs the stdio MCP tool server for coding agents, and `mo lsp` runs the stdio Language Server Protocol server for editors.
 `mo guide` needs no file. It prints a short guide for agents writing Mo,
 matched to the installed version: how to work with the `mo` command, a small
 complete program with its tests, and when a task is done. `mo guide operations`
@@ -1974,8 +1976,9 @@ its kind and a number counted from 1 in source order, such as
 `Account.transfer.promise.1`, or `Wc.test.2` for the second test in `Wc`. A
 recovery check's full name is its actor module's, then `service.recovery`,
 and an actor promise's its actor module's, then `service.promise` and its
-number (section 12.5). `--only NAME` runs the one with that full name, and can be given more
-than once; `--in MODULE` runs one module's, still checking the whole program;
+number (section 12.5). `--only NAME` selects an exact full name first. Otherwise it selects
+every check whose name or test or promise label contains that substring. Repeated
+selectors run the union once in inventory order. `--in MODULE` runs one module's, still checking the whole program;
 and `--list` prints the full names without running anything. `--strength DIR`
 measures how many of the wrong versions in `DIR` the program's promises and
 examples kill, and how many any of its checks kills; it takes no `--only`, `--in`, `--list` or `--calls`. `--jobs N` (`1` to `256`, by default the host's available cores; `--jobs 1` runs serially) parallelizes `--mutants` and `--strength` across worker threads while preserving deterministic output order. A selection that
@@ -1985,7 +1988,9 @@ with an executed promise in the user's modules. It uses the selected observation
 `--lcov` writes the line and branch results to PATH.
 
 Each promise runs up to `--calls` generated inputs, 200 by default, and stops
-after `--seconds`, 2 by default, passing on the inputs it reached; each actor
+after `--seconds`, 2 by default, passing on the inputs it reached. If a deadline interrupts
+a trial before a result is known, E1404 counts once as stopped. An already confirmed
+failure remains a failure if shrinking times out. Each actor
 recovery check runs all of its `--calls` sequences (section 12.5). `mo test FILE
 --mutants` runs every check with no time limit, then tries every mutant
 (section 12.6) if all checks pass, and before the totals counts the mutants
@@ -2941,6 +2946,10 @@ and finish or are stopped before their caller returns. Tests pass
 **[HttpServer](../../lib/http-server.mo)**: capability-confined HTTP/1.1, TLS, streaming, SSE, and RFC 6455 WebSocket server transport. `HttpServer` is shareable across processes and narrows monotonically with `allow_bind(host, port)`. `HttpServer.listen(http, cfg)` binds a single-owner `HttpServer.Listener`; `listener.accept_spawn(processes, timeout, handler)` accepts one connection and spawns an isolated process owning `HttpServer.Exchange` (enforcing spawn-capture confinement on `handler`). `HttpServer.serve` and `HttpServer.start` / `HttpServer.shutdown` provide pure-Mo accept loops and graceful shutdown. `exchange` supports `request`, `respond`, `body_reader` (`HttpServer.BodyReader`), `start_stream` (`HttpServer.BodyWriter`), `start_sse` (`HttpServer.SseStream`), and `upgrade_ws` (`HttpServer.WebSocket`). Errors use `HttpServer.ServerError` (`BindDenied`, `AddressInUse`, `InvalidTls`, `TooManyConnections`, `BodyTooLarge`, `TimedOut`, `ProtocolError`, `AlreadyResponded`, `ConnectionClosed`, `IoError`) and WebSocket frames use `HttpServer.WsMessage` (`WsText`, `WsBytes`, `WsClosed`). In tests and promises, `HttpServer.fake()` runs the full HTTP/streaming/SSE/WebSocket lifecycle in memory via `open_fake` and `open_fake_ws` with zero sockets under both `mo test` and `mo test --sim`.
 
 **[Web](../../lib/web.mo)**, after `use Web`, provides a pure-Mo context-parameterized web layer on `HttpServer` and `Supervisor` with zero host operations: composable `Web.Router(C)` (`get`, `post`, `put`, `patch`, `delete`, `scope`, `:param` and `*tail` path params, typed path/query parsers, automatic `404` and `405` + `Allow`, `ws` and `sse` routes, `wrap` middleware, `Web.cors`, `ReadFiles`-confined `static_dir` with ETag/`304`/immutable caching, exhaustive error helpers, FastAPI-style `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json` capturing `Json.schema` with OpenAPI 3.1.0 `/openapi.json` + `/docs`, pure zero-socket `Web.handle`, and live `Web.start`/`Web.serve`), supervised `Web.PubSub(Msg)` with automatic dead-subscriber pruning via `Process.monitor`, and supervised ephemeral worker pools (`Web.job_pool_start`).
+`job_pool_stop(processes, pool)` attempts all three shutdown steps and returns `true`
+only if both the supervisor and admission sends succeed and the queue acknowledges
+shutdown within five seconds. Call `job_pool_drain` first to wait for accepted jobs to finish.
+`pubsub_stop(processes, broker)` returns `true` when the broker acknowledges shutdown.
 
 **[Mcp](../../lib/mcp.mo)**, after `use Mcp`, provides pure-Mo JSON-RPC 2.0 MCP-over-HTTP (`Mcp.server`, `.tool[C, In, Out, Err]`, `.tool_no_args`, `Mcp.handle`, `Mcp.http_handler`) serving `initialize`, `ping`, `tools/list` with `Json.schema` `inputSchema`/`outputSchema`, and `tools/call` with strict `Json.from_json_strict` decoding and `structuredContent`/`isError` results over pure functions, `Sqlite`, or `durable actor` handles with zero sockets in tests.
 

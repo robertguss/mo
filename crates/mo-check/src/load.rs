@@ -269,6 +269,7 @@ struct ParsedDep {
 
 #[derive(Debug, Clone)]
 struct ParsedManifest {
+    entry: Option<String>,
     pkg_name: Option<String>,
     pkg_version: Option<String>,
     bundle_prefix: Option<String>,
@@ -1219,6 +1220,8 @@ impl<'s, 'd> Loader<'s, 'd> {
         let mut seen_pkg = false;
         let mut pkg_name: Option<String> = None;
         let mut pkg_version: Option<String> = None;
+        let mut entry = None;
+        let mut seen_mo = false;
         let mut bundle_prefix = None;
         let mut bundle_allow = None;
         let mut seen_deps = false;
@@ -1349,7 +1352,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                             manifest_path,
                             "build scripts, hooks, and macros are forbidden in mo.toml",
                             Some(
-                                "Mo permits zero build-time code execution (Layer 0); supported [package] keys are name and version.",
+                                "Mo permits zero build-time code execution (Layer 0); supported [package] keys are name, version, entry and mo.",
                             ),
                         );
                         return None;
@@ -1407,6 +1410,60 @@ impl<'s, 'd> Loader<'s, 'd> {
                             return None;
                         }
                         pkg_version = Some(val);
+                    } else if key == "entry" {
+                        if entry.is_some() {
+                            self.manifest_error(
+                                manifest_path,
+                                "duplicate package entry in mo.toml",
+                                None,
+                            );
+                            return None;
+                        }
+                        if !val.ends_with(".mo")
+                            || val.contains(['\\', ':'])
+                            || val.split('/').any(|part| matches!(part, "" | ".." | "."))
+                            || val.len() as u64 > MO_LIMIT_PATH_SIZE
+                        {
+                            self.manifest_error(
+                                manifest_path,
+                                "invalid package entry in mo.toml",
+                                Some("Use a package-relative source path such as src/main.mo."),
+                            );
+                            return None;
+                        }
+                        entry = Some(val);
+                    } else if key == "mo" {
+                        if seen_mo {
+                            self.manifest_error(
+                                manifest_path,
+                                "duplicate Mo version constraint in mo.toml",
+                                None,
+                            );
+                            return None;
+                        }
+                        seen_mo = true;
+                        let Some(minimum) =
+                            val.strip_prefix(">=").and_then(|v| SemVer::parse(v.trim()))
+                        else {
+                            self.manifest_error(
+                                manifest_path,
+                                "invalid Mo version constraint in mo.toml",
+                                Some("Use mo = \">=0.9.5\" with a three-part minimum version."),
+                            );
+                            return None;
+                        };
+                        if SemVer::parse(mo_def::MO_VERSION).is_none_or(|current| current < minimum)
+                        {
+                            self.manifest_error(
+                                manifest_path,
+                                &format!(
+                                    "this package requires Mo >= {minimum}, running Mo {}",
+                                    mo_def::MO_VERSION
+                                ),
+                                Some("Use a Mo toolchain that meets the package minimum."),
+                            );
+                            return None;
+                        }
                     } else if self.virtual_bundle && key == "bundle-prefix" {
                         if bundle_prefix.is_some()
                             || !val.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
@@ -1440,7 +1497,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                         self.manifest_error(
                             manifest_path,
                             "unknown key under [package] in mo.toml",
-                            Some("Supported [package] keys are name and version."),
+                            Some("Supported [package] keys are name, version, entry and mo."),
                         );
                         return None;
                     }
@@ -1719,6 +1776,7 @@ impl<'s, 'd> Loader<'s, 'd> {
         Some(ParsedManifest {
             pkg_name,
             pkg_version,
+            entry,
             bundle_prefix,
             bundle_allow,
             deps,
@@ -3665,6 +3723,40 @@ fn load_program_inner<'a>(
     };
     diags.sort();
     set
+}
+
+fn nearest_package(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|root| {
+        !matches!(fs::symlink_metadata(root.join("mo.toml")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+#[must_use]
+pub fn project_entry(dir: &Path, diags: &mut DiagBag) -> Option<Vec<u8>> {
+    let root = nearest_package(dir)?;
+    let path = path_to_bytes(&root.join("mo.toml"));
+    let mut sources = SourceMap::new();
+    let mut loader = Loader::new(&mut sources, diags, None, false, false, 0);
+    let raw = loader.read_manifest_bytes(&path)?;
+    let entry = loader.parse_manifest_bytes(&path, &raw)?.entry?;
+    let target = root.join(entry);
+    let resolved = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+    if !resolved.starts_with(root) {
+        loader.manifest_error(&path, "package entry resolves outside the package", None);
+        return None;
+    }
+    if nearest_package(target.parent()?) != Some(root)
+        || (target != resolved && nearest_package(resolved.parent()?) != Some(root))
+    {
+        loader.manifest_error(
+            &path,
+            "package entry crosses into a nested package",
+            Some("Choose an entry owned by this mo.toml or run inside the nested package."),
+        );
+        return None;
+    }
+    Some(path_to_bytes(&target))
 }
 
 #[must_use]
