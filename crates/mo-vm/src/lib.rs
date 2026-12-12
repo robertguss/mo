@@ -242,6 +242,26 @@ pub struct Image {
     trace: Option<RefCell<VmTrace>>,
 }
 
+pub struct SharedProgram {
+    engine: Engine,
+    file: Arc<BytecodeFile>,
+    decoded: Arc<DecodedCache>,
+    #[cfg(feature = "jit")]
+    native: jit_runtime::NativeCode,
+}
+
+impl SharedProgram {
+    pub fn instantiate(self, limits: Limits, max_steps: u64) -> Result<Image, Box<Defect>> {
+        let mut image = Image::init_shared(self.file, self.decoded, limits, Some(max_steps))?;
+        image.engine = self.engine;
+        #[cfg(feature = "jit")]
+        {
+            image.native = self.native;
+        }
+        Ok(image)
+    }
+}
+
 struct MaterializedConstants {
     image_heap: Heap,
     captureless_closures: HashMap<u32, Value>,
@@ -447,6 +467,15 @@ impl Image {
         decoded: Arc<DecodedCache>,
         limits: Limits,
     ) -> Result<Self, Box<Defect>> {
+        Self::init_shared(file, decoded, limits, None)
+    }
+
+    fn init_shared(
+        file: Arc<BytecodeFile>,
+        decoded: Arc<DecodedCache>,
+        limits: Limits,
+        mut budget: Option<u64>,
+    ) -> Result<Self, Box<Defect>> {
         let MaterializedConstants {
             image_heap,
             captureless_closures,
@@ -467,7 +496,6 @@ impl Image {
             trace: None,
         };
         let init_fns: Vec<u32> = image.file.init.clone();
-        let mut budget = None;
         for fn_idx in init_fns {
             match run_init_function(&mut image, limits, fn_idx, &mut budget) {
                 Outcome::Returned(_) => {}
@@ -475,6 +503,43 @@ impl Image {
             }
         }
         Ok(image)
+    }
+
+    pub fn shared_program(&self) -> SharedProgram {
+        SharedProgram {
+            engine: self.engine,
+            file: self.shared_file(),
+            decoded: self.shared_decoded(),
+            #[cfg(feature = "jit")]
+            native: Arc::clone(&self.native),
+        }
+    }
+
+    pub fn start_service_engine<'scope>(
+        &mut self,
+        engine: Engine,
+        _scope: &'scope std::thread::Scope<'scope, '_>,
+    ) -> Result<(), EngineError> {
+        #[cfg(feature = "jit")]
+        if engine == Engine::Jit && engine.is_available() {
+            let file = self.shared_file();
+            let native = Arc::clone(&self.native);
+            let worker = std::thread::Builder::new()
+                .name("mo-service-jit".into())
+                .stack_size(mo_def::limits::MO_SOURCE_STACK_SIZE as usize)
+                .spawn_scoped(_scope, move || {
+                    if let Err(error) = native.get_or_init(|| jit_runtime::compile(&file)) {
+                        eprintln!(
+                            "mo serve: JIT compilation failed, continuing in the VM: {error}"
+                        );
+                    }
+                });
+            if worker.is_ok() {
+                self.engine = engine;
+                return Ok(());
+            }
+        }
+        self.set_engine(engine)
     }
 
     pub(crate) fn shared_file(&self) -> Arc<BytecodeFile> {
@@ -3494,8 +3559,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tail_recursion_runs_in_constant_stack_depth() {
+    pub(super) fn countdown_file() -> BytecodeFile {
         let mut code = Vec::new();
         code.extend(insn(Opcode::Const, 0, &[2, 0]));
         code.extend(insn(Opcode::EqInt, 0, &[3, 0, 2]));
@@ -3537,7 +3601,12 @@ mod tests {
             },
         ];
 
-        let file = synthetic_file(vec![func], constants);
+        synthetic_file(vec![func], constants)
+    }
+
+    #[test]
+    fn tail_recursion_runs_in_constant_stack_depth() {
+        let file = countdown_file();
         let limits = Limits {
             call_depth: 4,
             ..Limits::default()

@@ -419,8 +419,21 @@ mod tests {
         if !crate::Engine::Jit.is_available() {
             return;
         }
-        let mut image = dummy_image();
-        image.set_engine(crate::Engine::Jit).unwrap();
+        let limits = Limits::default();
+        let mut image = Image::init(crate::tests::countdown_file(), limits).unwrap();
+        let actor = std::thread::scope(|scope| {
+            image
+                .start_service_engine(crate::Engine::Jit, scope)
+                .unwrap();
+            image.shared_program().instantiate(limits, 100).unwrap()
+        });
+        let native = actor.native_for(actor.engine()).unwrap();
+        assert!(native.can_enter(0));
+        assert!(native.code_bytes() > 0);
+        assert!(std::ptr::eq(
+            native,
+            image.native_for(image.engine()).unwrap()
+        ));
         let cache = Arc::downgrade(&image.native);
         let mut single = CodeServer::new_upgradable(image, 0, HashMap::new(), HashMap::new());
         let mut multicore = std::mem::take(&mut single);
@@ -436,6 +449,8 @@ mod tests {
         assert!(multicore.reclaim_old());
         assert!(cache.upgrade().is_some());
         drop(worker);
+        assert!(cache.upgrade().is_some());
+        drop(actor);
         assert!(cache.upgrade().is_none());
     }
 

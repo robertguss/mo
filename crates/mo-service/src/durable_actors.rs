@@ -11,9 +11,7 @@ use mo_vm::{ActorBackend, ActorCallReply, ActorInspectInfo, inspect_actor_state}
 
 use crate::listener::{Listener, ListenerInjectHandle};
 use crate::protocol::server::{AdminConfig, ProtocolServer, UpgradeSync};
-use crate::serve::{
-    MO_EXIT_SERVICE_STOPPED, OwnedDurableBundleSpec, open_or_upgrade_durable_service,
-};
+use crate::serve::{MO_EXIT_SERVICE_STOPPED, OwnedDurableBundleSpec, open_with_startup};
 use crate::service_loop::{ServiceEvent, ServiceStatus, service_status_text};
 
 enum DurableActorMsg {
@@ -183,6 +181,7 @@ fn drain_actor_messages(
 }
 
 pub struct DurableActorStartConfig {
+    pub(crate) startup: Option<crate::serve::StartupArtifact>,
     pub bundle_spec: OwnedDurableBundleSpec,
     pub actor_name: String,
     pub module_name: String,
@@ -266,8 +265,9 @@ impl DurableActorHost {
             .spawn(move || {
                 let mut out_buf = Vec::new();
                 let mut err_buf = Vec::new();
-                let opened = match open_or_upgrade_durable_service(
+                let opened = match open_with_startup(
                     &cfg.bundle_spec.as_input(),
+                    cfg.startup,
                     &mut |image, _, errors| {
                         let actual = actor_call_abi(image.image.file(), image.service);
                         if actual.as_ref() != Some(&cfg.actor_call_abi) {

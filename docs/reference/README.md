@@ -1907,9 +1907,12 @@ writes the same diagnostics and edits as structured records.
 Use `mo doc` with a library or topic name to look up its embedded signature
 and reference prose. A module query lists all its members. Built-in signatures include parameter names. `--list` lists names and `--json` returns structured entries.
 `mo run`, `mo serve`, `mo build` and `mo bench` accept `--engine vm|jit`.
-On x86-64 and AArch64, JIT-enabled builds default to `jit`, compiling verified
-bytecode to native code at load time; other targets and VM-only builds default
-to `vm`. `mo build` stores the selected engine in its executable bundle.
+On x86-64 and AArch64, JIT-enabled builds default to `jit`. Other targets and
+VM-only builds default to `vm`. A server with both `main` and durable actors can
+start in the VM while the JIT compiles verified bytecode. It switches to native
+code at execution boundaries. If background compilation fails, the server
+reports the failure and continues in the VM. `mo build` stores the selected
+engine in its executable bundle.
 Recording, replay, rewind, statecharts, `mo test --sim` and coverage always use
 the bytecode VM.
 `mo run [--record PATH] [--root DIR] [--state-dir DIR] FILE [ARGS...]` runs a

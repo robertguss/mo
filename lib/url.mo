@@ -48,7 +48,7 @@ end
 
 subdelims = "!$&'()*+,;="
 
-fn round_trip_http_url(port: Int, segment: List(Char), qval: List(Char)) : Option(Url)
+fn round_trip_http_url(port: Int, segment: Text, qval: Text) : Option(Url)
   promise "any constructed HTTP URL parses and formats back to an identical URL"
     case result
       None: false
@@ -58,8 +58,8 @@ fn round_trip_http_url(port: Int, segment: List(Char), qval: List(Char)) : Optio
 
   rem = port % 65535
   p = (if rem < 0: -rem else: rem) + 1
-  seg = percent_encode(Text.from_chars(segment))
-  q = encode_query([("k", Text.from_chars(qval))])
+  seg = percent_encode(segment)
+  q = encode_query([("k", qval)])
   parse("https://example.org:#{p}/#{seg}?#{q}")
 end
 
@@ -324,25 +324,31 @@ fn ipvfuture?(text: Text) : Bool
   end
 end
 
+unreserved = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+hex_chars = "0123456789ABCDEFabcdef"
+
 fn unreserved?(c: Char) : Bool
-  c.ascii_letter? or c.ascii_digit? or ['-', '.', '_', '~'].contains?(c)
+  unreserved.contains?(c.to_text)
 end
 
 fn hex?(c: Char) : Bool
-  c.ascii_digit? or (c.ascii_lowercase >= 'a' and c.ascii_lowercase <= 'f')
+  hex_chars.contains?(c.to_text)
 end
 
 fn component?(text: Text, extra: Text) : Bool
-  chars = text.chars
+  data = text.bytes
+  allowed = "#{unreserved}#{extra}".bytes
+  digits = hex_chars.bytes
   var i = 0
-  while i < chars.size
-    c = chars.get(i) or stop "URI character index"
-    if c == '%'
-      return false if not (chars.get(i + 1).map(hex?) or false)
-      return false if not (chars.get(i + 2).map(hex?) or false)
+  while i < data.size
+    b = data.get(i) or stop "URI component byte index"
+    if b == b'%'
+      return false if i + 2 >= data.size
+      return false if not digits.contains?(data.slice(i + 1, i + 2))
+      return false if not digits.contains?(data.slice(i + 2, i + 3))
       i += 3
     else
-      return false if not unreserved?(c) and not extra.contains?(c.to_text)
+      return false if not allowed.contains?(data.slice(i, i + 1))
       i += 1
     end
   end
@@ -354,14 +360,15 @@ fn percent_encode(text: Text) : Text
     percent_decode(result) == Some(text)
   end
 
-  var out = BytesBuilder.new()
   data = text.bytes
+  allowed = unreserved.bytes
+  var out = BytesBuilder.new()
   for i in 0..data.size
-    b = data.get(i) or stop "URI encoding byte index"
-    if (b.to_int.to_char.map(unreserved?) or false)
-      out = out.push_byte(b)
+    raw = data.slice(i, i + 1)
+    if allowed.contains?(raw)
+      out = out.push_bytes(raw)
     else
-      out = out.push_byte(b'%').push_text(Bytes.from_list([b]).to_hex.ascii_uppercase)
+      out = out.push_byte(b'%').push_text(raw.to_hex.ascii_uppercase)
     end
   end
   out.build.decode_utf8 or stop "URI encoder emits ASCII"
@@ -369,21 +376,20 @@ end
 
 fn percent_decode(text: Text) : Option(Text)
   data = text.bytes
+  marker = "%".bytes
   var out = BytesBuilder.new()
-  var i = 0
-  while i < data.size
-    b = try data.get(i)
-    if b == b'%'
-      pair = try data.slice(i + 1, i + 3).decode_utf8
-      return None if pair.byte_count != 2
-      out = out.push_bytes(try Bytes.from_hex(pair))
-      i += 3
-    else
-      out = out.push_byte(b)
-      i += 1
+  var start = 0
+  while data.find(marker, start) is Some(i)
+    if start < i
+      out = out.push_bytes(data.slice(start, i))
     end
+    return None if i + 2 >= data.size
+    pair = try data.slice(i + 1, i + 3).decode_utf8
+    out = out.push_bytes(try Bytes.from_hex(pair))
+    start = i + 3
   end
-  out.build.decode_utf8
+  return Some(text) if start == 0
+  out.push_bytes(data.slice(start, data.size)).build.decode_utf8
 end
 
 fn encode_query(pairs: List((Text, Text))) : Text
@@ -446,4 +452,16 @@ test "percent encoding preserves UTF-8 and query order"
   assert decode_query(encode_query(pairs)) == Some(pairs)
   assert percent_decode("%C3") == None
   assert percent_decode("%2") == None
+end
+
+test "URI escapes accept mixed hex case and reject malformed bytes"
+  assert percent_encode("azAZ09-._~ /%") == "azAZ09-._~%20%2F%25"
+  assert percent_decode("é%2f%c3%A9+%00z") == Some("é/é+\u{0}z")
+  for bad in ["%", "%Z0", "%0g", "%f", "%2é", "%C0%80", "%ff", "%80"]
+    assert percent_decode(bad) == None
+  end
+  for bad in ["%", "%Z0", "%0g", "%f", "%2é", "é"]
+    assert parse("https://example.org/a#{bad}") == None
+  end
+  assert parse("https://example.org/a%2fb?q=%aB").some?
 end

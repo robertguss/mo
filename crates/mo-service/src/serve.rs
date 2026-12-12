@@ -162,6 +162,41 @@ pub fn open_or_upgrade_durable_service(
     output: &mut dyn Write,
     errors: &mut dyn Write,
 ) -> Result<OpenedDurableService, i32> {
+    open_with_startup(spec, None, pre_activate, output, errors)
+}
+
+pub(crate) struct StartupArtifact {
+    pub code: mo_vm::SharedProgram,
+    pub service: u32,
+    pub program: StoredProgram,
+}
+
+impl StartupArtifact {
+    fn instantiate(self) -> Option<UpgradeImage> {
+        use mo_def::limits::{MO_LIMIT_UPGRADE_RESTART_HEAP, MO_LIMIT_UPGRADE_RESTART_WORK};
+        let limits = Limits {
+            heap_size: MO_LIMIT_UPGRADE_RESTART_HEAP as usize,
+            ..Limits::default()
+        };
+        Some(UpgradeImage {
+            image: self
+                .code
+                .instantiate(limits, MO_LIMIT_UPGRADE_RESTART_WORK)
+                .ok()?,
+            service: self.service,
+            program: self.program,
+            schema_synthesized: false,
+        })
+    }
+}
+
+pub(crate) fn open_with_startup(
+    spec: &DurableBundleInput<'_>,
+    startup: Option<StartupArtifact>,
+    pre_activate: PreActivateHook<'_>,
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> Result<OpenedDurableService, i32> {
     let mut store = match ServiceStore::open_wait(spec.db_path) {
         Ok(s) => s,
         Err(StoreStatus::Busy) => {
@@ -390,17 +425,30 @@ pub fn open_or_upgrade_durable_service(
         None
     };
 
-    let mut cand_img = compile_image_sync_for(
-        &bundle_bytes,
-        cand_old_input,
-        requested_migration,
-        cand_ctx_input,
-        spec.library,
-        spec.actor,
-        spec.build_digest,
-        next_ordinal,
-        &mut report,
-    );
+    let mut cand_img = startup
+        .filter(|artifact| {
+            recorded.is_none()
+                && head_info.is_none()
+                && spec.initial_context.is_none()
+                && spec.migration.is_none()
+                && artifact.program.source == cand_digest
+                && artifact.program.build == spec.build_digest
+                && artifact.program.bundle == bundle_bytes
+        })
+        .and_then(StartupArtifact::instantiate)
+        .or_else(|| {
+            compile_image_sync_for(
+                &bundle_bytes,
+                cand_old_input,
+                requested_migration,
+                cand_ctx_input,
+                spec.library,
+                spec.actor,
+                spec.build_digest,
+                next_ordinal,
+                &mut report,
+            )
+        });
     let mut schema_synthesized = cand_img.as_ref().is_some_and(|c| c.schema_synthesized);
 
     if cand_img.is_none()
@@ -870,7 +918,9 @@ pub fn open_or_upgrade_durable_service(
         svc
     };
 
-    if let Err(error) = service_loop.image.set_engine(spec.engine) {
+    if service_loop.image.engine() != spec.engine
+        && let Err(error) = service_loop.image.set_engine(spec.engine)
+    {
         emit_diag(errors, ErrorCode::ToolServiceStart, &error.to_string());
         return Err(1);
     }

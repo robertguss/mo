@@ -11,13 +11,11 @@ use mo_base::{
     DiagBag, DisplayMetrics, RenderFormat, SourceMap, TerminalEncoding, render_diagnostic_default,
 };
 use mo_bytecode::{BytecodeFile, FunctionKind, load as load_bytecode};
-use mo_def::limits::{
-    MO_LIMIT_UPGRADE_DRAIN_MS, MO_LIMIT_UPGRADE_RESTART_HEAP, MO_LIMIT_UPGRADE_RESTART_WORK,
-};
+use mo_def::limits::MO_LIMIT_UPGRADE_DRAIN_MS;
 use mo_host::HostContext;
 use mo_host::http_server::{BindRule, HttpListenerPool};
 use mo_vm::{
-    ActorBackend, CodeUpgradeHandle, ControlledOutcome, Image, Limits, PendingActivateHandle,
+    ActorBackend, CodeUpgradeHandle, ControlledOutcome, Limits, PendingActivateHandle,
     PendingDrainHandle, Process, UpgradableMainConfig, code_upgrade_channel,
     is_durable_actor_service, render_defect,
 };
@@ -247,6 +245,7 @@ impl HybridCoordinator {
                 .unwrap_or_else(|| context.to_vec())
         });
         let cfg = DurableActorStartConfig {
+            startup: None,
             bundle_spec: OwnedDurableBundleSpec {
                 engine: self.runtime.engine,
                 candidate: Some((bundle.to_vec(), cand_digest)),
@@ -581,21 +580,6 @@ fn extract_generation(
         actors_by_name,
         actor_records,
     })
-}
-
-fn load_generation_image(wire: &[u8], engine: mo_vm::Engine) -> Result<Image, String> {
-    let bc = load_bytecode(wire).map_err(|e| format!("bytecode failed verification: {e}"))?;
-    let init_limits = Limits {
-        heap_size: MO_LIMIT_UPGRADE_RESTART_HEAP as usize,
-        ..Limits::default()
-    };
-    let mut image =
-        Image::init_bounded(bc, init_limits, MO_LIMIT_UPGRADE_RESTART_WORK).map_err(|b| {
-            let raw = mo_vm::render_defect_raw(&b.0, &b.1);
-            format!("bug: {raw}")
-        })?;
-    image.set_engine(engine).map_err(|e| e.to_string())?;
-    Ok(image)
 }
 
 fn format_diags_to_string(sources: &SourceMap, diags: &mut DiagBag) -> String {
@@ -971,6 +955,15 @@ pub fn run_serve_hybrid(
     output: &mut dyn Write,
     errors: &mut dyn Write,
 ) -> i32 {
+    thread::scope(|scope| serve_scoped(opts, output, errors, scope))
+}
+
+fn serve_scoped<'scope>(
+    opts: &HybridServeOptions<'_>,
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+    scope: &'scope thread::Scope<'scope, '_>,
+) -> i32 {
     reset_signal();
     if let Err(e) = install_signal_handlers() {
         let _ = writeln!(
@@ -1002,7 +995,10 @@ pub fn run_serve_hybrid(
         inspect_bundle_actors(&initial_bundle).and_then(|(_, names)| names.into_iter().next());
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
-    let Some(compiled) = compile_bundle_for(
+    let _warmup = thread::Builder::new()
+        .name("mo-protocol-warmup".into())
+        .spawn_scoped(scope, crate::protocol::protocol_bytecode);
+    let Some(mut compiled) = compile_bundle_for(
         &initial_bundle,
         old_bundle.as_deref(),
         opts.migration,
@@ -1019,6 +1015,7 @@ pub fn run_serve_hybrid(
         return 1;
     };
 
+    drop(sources);
     let durable_actors = extract_durable_actors(&initial_bundle, compiled.image.file());
     if durable_actors.is_empty() {
         let _ = writeln!(
@@ -1050,8 +1047,10 @@ pub fn run_serve_hybrid(
                 return 1;
             }
         };
+    let main_fn = initial_gen.main_fn;
+    let actors_by_name = initial_gen.actors_by_name.clone();
     let coord = HybridCoordinator::new(
-        initial_gen.clone(),
+        initial_gen,
         HybridRuntimeEnv {
             engine: opts.engine,
             data_dir: opts.data_dir.to_path_buf(),
@@ -1065,6 +1064,20 @@ pub fn run_serve_hybrid(
         Arc::clone(&listener_pool),
     );
 
+    if let Err(error) = compiled.image.start_service_engine(opts.engine, scope) {
+        let _ = writeln!(errors, "error E1409: {error}");
+        return 1;
+    }
+    let mut startup = (opts.entry_file.is_some()
+        && old_bundle.is_none()
+        && initial_context.is_none()
+        && opts.migration.is_none()
+        && !compiled.schema_synthesized)
+        .then(|| crate::serve::StartupArtifact {
+            code: compiled.image.shared_program(),
+            service: compiled.service_idx,
+            program: compiled.program,
+        });
     let mut initial_hosts = Vec::with_capacity(resolved_stores.len());
     for ((svc_idx, name, db_path), (_, _, module_name)) in
         resolved_stores.into_iter().zip(durable_actors)
@@ -1089,6 +1102,9 @@ pub fn run_serve_hybrid(
                     .is_some_and(|(mod_part, _)| mod_part == module_name || mod_part == name)
         });
         let cfg = DurableActorStartConfig {
+            startup: startup.take_if(|artifact| {
+                artifact.service == svc_idx && first_actor_name.as_deref() == Some(name.as_str())
+            }),
             bundle_spec: OwnedDurableBundleSpec {
                 engine: opts.engine,
                 candidate: candidate_bundle.clone(),
@@ -1125,6 +1141,9 @@ pub fn run_serve_hybrid(
             }
         }
     }
+    drop(startup);
+    drop(candidate_bundle);
+    drop(initial_bundle);
     coord.set_actor_hosts(initial_hosts);
 
     let _multi_admin_mux = if let Some(sock_path) = opts.admin_socket {
@@ -1215,48 +1234,39 @@ pub fn run_serve_hybrid(
                 }
             }));
 
-            match load_generation_image(&initial_gen.wire, opts.engine) {
-                Err(msg) => {
-                    let _ = writeln!(errors, "error E1409: {msg}");
-                    exit_code = 70;
+            let mut external_actors: HashMap<u32, Arc<dyn ActorBackend>> = HashMap::new();
+            for actor in coord.actor_hosts() {
+                if let Some(&svc_idx) = actors_by_name.get(actor.actor_name()) {
+                    external_actors.insert(svc_idx, actor as Arc<dyn ActorBackend>);
                 }
-                Ok(image) => {
-                    let mut external_actors: HashMap<u32, Arc<dyn ActorBackend>> = HashMap::new();
-                    for actor in coord.actor_hosts() {
-                        if let Some(&svc_idx) = initial_gen.actors_by_name.get(actor.actor_name()) {
-                            external_actors.insert(svc_idx, actor as Arc<dyn ActorBackend>);
-                        }
-                    }
-                    let stopped_ref = Arc::clone(&coord.actor_stopped);
-                    let outcome = Process::run_main_upgradable(
-                        UpgradableMainConfig {
-                            image,
-                            main_fn: initial_gen.main_fn,
-                            actors_by_name: initial_gen.actors_by_name,
-                            external_actors,
-                            limits: opts.limits,
-                            scheduler_workers: opts
-                                .schedulers
-                                .unwrap_or_else(mo_vm::default_scheduler_workers),
-                        },
-                        &mut host,
-                        upgrade_rx,
-                        Some(&mut || !stopped_ref.load(Ordering::Acquire) && !is_signalled()),
-                    );
-                    if !is_signalled() && !coord.actor_stopped.load(Ordering::Acquire) {
-                        match outcome {
-                            ControlledOutcome::Cancelled | ControlledOutcome::Returned(_) => {}
-                            ControlledOutcome::Failed(defect)
-                            | ControlledOutcome::Stopped(defect) => {
-                                let wire = coord.active_wire();
-                                let rendered = load_bytecode(&wire)
-                                    .map(|bc| render_defect(&bc, &defect))
-                                    .unwrap_or_else(|_| defect.reason.clone());
-                                let _ = writeln!(errors, "mo serve: main failed:\n{rendered}");
-                                let _ = errors.flush();
-                                exit_code = 70;
-                            }
-                        }
+            }
+            let stopped_ref = Arc::clone(&coord.actor_stopped);
+            let outcome = Process::run_main_upgradable(
+                UpgradableMainConfig {
+                    image: compiled.image,
+                    main_fn,
+                    actors_by_name,
+                    external_actors,
+                    limits: opts.limits,
+                    scheduler_workers: opts
+                        .schedulers
+                        .unwrap_or_else(mo_vm::default_scheduler_workers),
+                },
+                &mut host,
+                upgrade_rx,
+                Some(&mut || !stopped_ref.load(Ordering::Acquire) && !is_signalled()),
+            );
+            if !is_signalled() && !coord.actor_stopped.load(Ordering::Acquire) {
+                match outcome {
+                    ControlledOutcome::Cancelled | ControlledOutcome::Returned(_) => {}
+                    ControlledOutcome::Failed(defect) | ControlledOutcome::Stopped(defect) => {
+                        let wire = coord.active_wire();
+                        let rendered = load_bytecode(&wire)
+                            .map(|bc| render_defect(&bc, &defect))
+                            .unwrap_or_else(|_| defect.reason.clone());
+                        let _ = writeln!(errors, "mo serve: main failed:\n{rendered}");
+                        let _ = errors.flush();
+                        exit_code = 70;
                     }
                 }
             }

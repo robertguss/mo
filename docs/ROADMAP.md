@@ -14,9 +14,9 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 
 ## Current Position
 
-- **Active Phase:** Phase 7 — External Dogfood Hardening & Pre-1.0 Polish
-- **Active Milestone:** `7.4` Cold-Start JIT, Pure-Mo `Url` Perf & Runtime Paydown
-- **Next Required Action:** Plan Milestone `7.4`, starting with a reproducible cold-start JIT baseline on a 20+ module application. The version remains `0.9.5`. Defer any `1.0` evaluation until after Phase 7 and sustained real-world stability.
+- **Completed Phase:** Phase 7 — External Dogfood Hardening & Pre-1.0 Polish
+- **Last Completed Milestone:** `7.4` Cold-Start JIT, Pure-Mo `Url` Perf & Runtime Paydown
+- **Next Required Action:** Continue external use on `0.9.5` and track reproducible failures across live upgrades, restarts, and long-running services. Defer any `1.0` evaluation until sustained real-world stability.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
@@ -26,7 +26,7 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 2 / 2 | Done |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 4 / 4 | Done |
 | **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 4 / 4 | Done |
-| **Phase 7** | External Dogfood Hardening & Pre-1.0 Polish | 3 / 4 | In Progress |
+| **Phase 7** | External Dogfood Hardening & Pre-1.0 Polish | 4 / 4 | Done |
 
 ---
 
@@ -292,15 +292,19 @@ readiness evaluation. Each milestone gets its own deep-dive implementation plan 
   - **Exit Gate:** CLI golden/integration tests cover every updated subcommand and diagnostic;
     `bash ci/check.sh rust drivers static` passes.
 
-- [ ] **7.4 Cold-Start JIT, Pure-Mo `Url` Perf & Runtime Paydown**
-  - **Optimize (`DF-010`):** Cut cold-start `mo serve --engine jit` load-time Cranelift compilation
-    on multi-module (~20-module) apps from ~4.8s to `< 1s` via parallel/cached compilation or tiered
-    startup.
-  - **Optimize (`DF-004`):** Rewrite hot pure-Mo `Url` parsing/encoding loops on `BytesBuilder` so
-    200-trial unbounded `Text` promises stay well below the 2.0s `E1404` deadline.
-  - **Paydown (from `6.4`):** Investigate and bound Cranelift JIT RSS growth across repeated live
-    `mo push` swaps, and split oversized runtime modules (`crates/mo-vm/src/scheduler/multicore.rs`,
-    `crates/mo-vm/src/simulation.rs`, `crates/mo-service/src/protocol/server.rs`).
-  - **Exit Gate:** Reproducible alternating benchmarks confirm `< 1s` cold-start JIT on a 20+ module
-    app, unbounded `Url` promises finish comfortably under 2.0s, 1,000-seed VM-vs-JIT differential
-    passes with `0` divergences, and `bash ci/check.sh rust drivers static` passes.
+- [x] **7.4 Cold-Start JIT, Pure-Mo `Url` Perf & Runtime Paydown**
+  - [x] **Cold start (`DF-010`)** — Share the verified image with the matching fresh actor,
+    prepare the protocol concurrently, and serve in the VM while the initial JIT compiles.
+    Five alternating runs on 21 app modules measured 2,658 ms median readiness at `98b36605`
+    and 673 ms with tiered startup. The median first verified HTTPS response took 687 ms.
+  - [x] **URL handling (`DF-004`)** — Validate components on bytes, encode with `BytesBuilder`
+    and copy unescaped runs when decoding. The HTTP round-trip promise now generates `Text`
+    directly. At 200 trials, five runs measured a median 660 ms for the slowest promise.
+  - [x] **Runtime maintenance** — Split scheduler operations, simulation, and protocol dispatch.
+    Test native code reclamation after actor and scheduler release. Across pushes 8–16,
+    JIT RSS grew by 168 KiB on the fixture, below its 32 MiB regression threshold.
+  - **Exit Gate:** Run `python3 ci/check_serve_startup.py target/release/mo --baseline OLD_MO
+    --pairs 5 --check` for the sub-second startup target and repeat without `--baseline OLD_MO`
+    using `--pairs 1 --pushes 16 --check` for RSS. Run `target/release/mo test --json --calls
+    200 lib/url.mo` under the default two-second budget, `python3 ci/check_jit_differential.py
+    target/release/mo-fe --count 1000` with zero divergences, and `bash ci/check.sh rust drivers static`.
