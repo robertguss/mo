@@ -11,7 +11,7 @@ Exercises:
 - `Web.PubSub` live SSE (`/events`) + WebSocket (`/ws`) + persistent swapped relay
 - `worker-pool` supervised SQLite background jobs
 - Sustained multi-threaded load across N sequential live `mo push` upgrades
-  proving 0 dropped HTTP/SSE/WS requests, 0 lost jobs, and bounded RSS/FDs.
+  checking each generation over HTTP, SSE and WS, reconciling jobs and sampling RSS/FDs.
 """
 
 import argparse
@@ -87,6 +87,13 @@ end
 
 struct CountRow
   n: Int
+end
+
+struct JobCounts
+  total: Int
+  completed: Int
+  pending: Int
+  failed: Int
 end
 
 struct AppSummary
@@ -423,24 +430,17 @@ fn handle_jobs_status(ctx: Ctx, _wctx: Web.Context) : HttpServer.Response
     Ok(d): d
     Error(e): return error_response(e)
   end
-  rows = case Jobs.list_recent(db, 1000)
+  rows = case db.query(
+    "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE state = 'completed') AS completed, COUNT(*) FILTER (WHERE state IN ('pending', 'running')) AS pending, COUNT(*) FILTER (WHERE state = 'failed') AS failed FROM arvo_jobs",
+    []
+  )
     Ok(r): r
     Error(e): return error_response(ServerFailed(reason: "#{{e}}"))
   end
-  completed = rows.filter(fn(r) r.state == "completed" end).size
-  pending = rows.filter(fn(r) r.state == "pending" or r.state == "running" end).size
-  failed = rows.filter(fn(r) r.state == "failed" end).size
-  HttpServer.encoded_json_response(
-    200,
-    Json.Object(
-      {{
-        "total": Json.int(rows.size),
-        "completed": Json.int(completed),
-        "pending": Json.int(pending),
-        "failed": Json.int(failed)
-      }}
-    )
-  )
+  case Sqlite.decode[JobCounts](rows)
+    Ok(counts): HttpServer.json_status(200, counts.first or stop "job aggregate returned no row")
+    Error(e): error_response(ServerFailed(reason: "#{{e}}"))
+  end
 end
 
 fn handle_sse(ctx: Ctx, _wctx: Web.Context, stream: HttpServer.SseStream) : Unit
@@ -875,6 +875,8 @@ def main() -> None:
     parser.add_argument("--metrics-out", type=str, default="")
     args = parser.parse_args()
 
+    if args.pushes < 0 or args.soak_seconds <= 0:
+        parser.error("pushes must be nonnegative and soak duration positive")
     mo = str(pathlib.Path(args.mo).resolve())
     with tempfile.TemporaryDirectory(prefix="mo-pressure-arvo-") as tmp:
         root = pathlib.Path(tmp)
@@ -933,6 +935,7 @@ def main() -> None:
             str(args.schedulers),
             "--unconfined",
         ]
+        stop_evt = threading.Event()
         proc = subprocess.Popen(
             serve_cmd,
             cwd=app_dir,
@@ -966,7 +969,6 @@ def main() -> None:
             )
             assert st_nocsrf == 403, f"expected 403 without CSRF, got {st_nocsrf}"
 
-            stop_evt = threading.Event()
             lock = threading.Lock()
             counters = {
                 "http_ok": 0,
@@ -980,6 +982,8 @@ def main() -> None:
             latencies_ms: list[float] = []
             errors: list[str] = []
             versions_seen: set[str] = set()
+            sse_versions: set[str] = set()
+            ws_versions: set[str] = set()
 
             def http_worker(wid: int) -> None:
                 seq = 0
@@ -1051,8 +1055,11 @@ def main() -> None:
                     seq += 1
                     try:
                         st_s, sse_text = https_sse_check(port)
-                        if st_s == 200 and "event: ping" in sse_text and "data: live-v" in sse_text:
+                        data = [line.removeprefix("data: live-") for line in sse_text.splitlines()
+                                if line.startswith("data: live-")]
+                        if st_s == 200 and "event: ping" in sse_text.splitlines() and len(data) == 1:
                             with lock:
+                                sse_versions.add(data[0])
                                 counters["sse_ok"] += 1
                         else:
                             with lock:
@@ -1066,8 +1073,10 @@ def main() -> None:
                                 errors.append(f"SSE exc: {exc}")
                     try:
                         reply = https_ws_echo(port, f"ping-{seq}")
-                        if reply.endswith(f":ping-{seq}") and reply.startswith("v"):
+                        version, _, echo = reply.partition(":")
+                        if echo == f"ping-{seq}" and version.startswith("v"):
                             with lock:
+                                ws_versions.add(version)
                                 counters["ws_ok"] += 1
                         else:
                             with lock:
@@ -1137,6 +1146,7 @@ def main() -> None:
             for t in threads:
                 t.join(timeout=10.0)
 
+            assert all(not t.is_alive() for t in threads)
             samples.append(sample_proc(proc.pid))
 
             deadline_jobs = time.monotonic() + 15.0
@@ -1145,7 +1155,7 @@ def main() -> None:
                 st_j, _, body_j = https_request(port, "GET", "/jobs")
                 assert st_j == 200
                 final_jobs = json.loads(body_j.decode())
-                if final_jobs["pending"] == 0 and final_jobs["completed"] >= counters["notes_created"]:
+                if final_jobs["pending"] == 0:
                     break
                 time.sleep(0.1)
 
@@ -1158,7 +1168,10 @@ def main() -> None:
             metrics = {
                 "soak_seconds": round(time.monotonic() - soak_start, 2),
                 "schedulers": args.schedulers,
+                "requested_pushes": args.pushes,
                 "pushed_versions": pushed_versions,
+                "sse_versions": sorted(sse_versions),
+                "ws_versions": sorted(ws_versions),
                 "versions_observed": sorted(versions_seen),
                 "counters": counters,
                 "errors": errors,
@@ -1188,6 +1201,10 @@ def main() -> None:
             assert counters["sse_err"] == 0, f"SSE errors: {counters} {errors}"
             assert counters["ws_err"] == 0, f"WS errors: {counters} {errors}"
             assert counters["http_ok"] > 0 and counters["sse_ok"] > 0 and counters["ws_ok"] > 0
+            expected = [f"v{n}" for n in range(1, args.pushes + 2)]
+            assert pushed_versions == expected, ("incomplete push sequence", pushed_versions, expected)
+            for protocol, observed in (("HTTP", versions_seen), ("SSE", sse_versions), ("WS", ws_versions)):
+                assert observed == set(expected), (protocol, observed, expected)
             assert final_stats["version"] == pushed_versions[-1], final_stats
             assert final_stats["relay_ticks"] > 0 and final_stats["relay_ok"] == final_stats["relay_ticks"], (
                 f"PubSub relay lost ticks across hot swap: {final_stats}"
@@ -1197,6 +1214,7 @@ def main() -> None:
                 counters,
             )
             assert final_jobs["failed"] == 0 and final_jobs["pending"] == 0, final_jobs
+            assert final_jobs["total"] == final_jobs["completed"] == counters["notes_created"], final_jobs
             assert final_stats["jobs_done"] == counters["notes_created"], (
                 final_stats,
                 counters,

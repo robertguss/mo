@@ -300,7 +300,7 @@ fn load_side_with_upgrade_old(
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
     let checked = mo_service::upgrade::bundle::check_bundle_program_for(
-        &new_bundle,
+        mo_service::upgrade::bundle::BundleSource::Candidate(&new_bundle),
         Some(&old_bundle),
         migration,
         None,

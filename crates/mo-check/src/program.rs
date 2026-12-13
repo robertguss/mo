@@ -379,6 +379,7 @@ pub(crate) fn spec_wording(tree: &SyntaxTree, text_node: NodeId) -> Vec<u8> {
 pub(crate) fn check_imports(
     modules: &ModuleSet,
     signatures: &mut Signatures,
+    deferred_tests: &[bool],
     diags: &mut DiagBag,
 ) -> bool {
     let mut valid = true;
@@ -405,7 +406,11 @@ pub(crate) fn check_imports(
             parent == i && !has_alias && origin_node.children.get(1).copied().flatten().is_some();
         let starts_underscore =
             parent != i && tree.node_text(origin).and_then(|b| b.first()) == Some(&b'_');
-        if used || has_list || starts_underscore {
+        if used
+            || has_list
+            || starts_underscore
+            || deferred_tests.get(module.index()) == Some(&true)
+        {
             continue;
         }
         let span = if parent == i {
@@ -452,6 +457,7 @@ fn check_specs(
     constants: &mut crate::infer::ConstantContext,
     services_view: ProgramServicesView<'_>,
     functions: &[CheckedFunction],
+    deferred_tests: &[bool],
     diags: &mut DiagBag,
     arena_remaining: &mut usize,
 ) -> Option<Vec<CheckedSpec>> {
@@ -669,6 +675,9 @@ fn check_specs(
         vec![unit_ty],
     );
     for m in 0..modules.len() {
+        if deferred_tests.get(m) == Some(&true) {
+            continue;
+        }
         let mid = ModuleId(m as u32);
         let tree = &modules.modules[m].syntax.tree;
         let Some(items_nid) = tree
@@ -798,8 +807,11 @@ pub fn check_program(
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CheckOptions {
-    pub ide_mode: bool,
+pub enum CheckOptions {
+    #[default]
+    Full,
+    Ide,
+    RecordedReplay,
 }
 
 #[must_use]
@@ -811,7 +823,7 @@ pub fn check_program_with_options(
 ) -> Option<CheckedProgram> {
     let out = check_program_inner(sources, modules, diags, options);
 
-    if !options.ide_mode
+    if options != CheckOptions::Ide
         && let Some(program) = &out
     {
         let before = diags.len();
@@ -833,17 +845,17 @@ fn check_program_inner(
     options: CheckOptions,
 ) -> Option<CheckedProgram> {
     debug_assert!(!modules.modules.is_empty());
-    if (diags.has_any() && !options.ide_mode) || resource_failed(diags) {
+    let ide_mode = options == CheckOptions::Ide;
+    if (diags.has_any() && !ide_mode) || resource_failed(diags) {
         return None;
     }
     let mut arena_remaining = modules.arena_remaining;
-    let interfaces = if options.ide_mode {
+    let interfaces = if ide_mode {
         crate::modules::resolve_modules_for_ide(&modules, diags)?
     } else {
         resolve_modules(&modules, diags)?
     };
-    let mut signatures =
-        prepare_signatures_with_mode(&modules, &interfaces, diags, options.ide_mode)?;
+    let mut signatures = prepare_signatures_with_mode(&modules, &interfaces, diags, ide_mode)?;
     let mut pre_check_bytes = 0usize;
     for scope in &interfaces.scopes {
         pre_check_bytes = pre_check_bytes
@@ -949,8 +961,13 @@ fn check_program_inner(
         }
     }
 
+    let mut deferred_tests = if options == CheckOptions::RecordedReplay {
+        vec![false; modules.len()]
+    } else {
+        Vec::new()
+    };
     for module in &modules.modules {
-        if options.ide_mode && module.library {
+        if ide_mode && module.library {
             continue;
         }
         let tree = &module.syntax.tree;
@@ -968,6 +985,13 @@ fn check_program_inner(
                 continue;
             };
             let kind = tree.node(item).kind;
+            if kind == SyntaxKind::Test
+                && !module.library
+                && options == CheckOptions::RecordedReplay
+            {
+                deferred_tests[module.id.index()] = true;
+                continue;
+            }
             if kind == SyntaxKind::Test && sources.is_none() {
                 let _ = report(
                     diags,
@@ -1054,7 +1078,7 @@ fn check_program_inner(
 
     let mut services = Vec::new();
     let mut has_service_program = false;
-    if !signatures.recovering && !options.ide_mode {
+    if !signatures.recovering && !ide_mode {
         services = prepare_services(
             &modules,
             &interfaces,
@@ -1084,7 +1108,7 @@ fn check_program_inner(
         let fn_sym = signatures.functions[sig_id.index()].function;
         let sym = interfaces.symbol(fn_sym);
         let module = modules.module(sym.module);
-        if options.ide_mode && (module.library || module.is_dependency()) {
+        if ide_mode && (module.library || module.is_dependency()) {
             continue;
         }
         if sym.module == ModuleId(0) && sym.name == "main" {
@@ -1113,7 +1137,7 @@ fn check_program_inner(
         }
     }
     diags.sort();
-    if options.ide_mode {
+    if ide_mode {
         let raw_constants = crate::infer::bodies::collect_checked_constants(
             &constants,
             &(0..constants.items.len()).collect::<Vec<_>>(),
@@ -1308,6 +1332,7 @@ fn check_program_inner(
             &mut constants,
             view,
             &functions,
+            &deferred_tests,
             diags,
             &mut arena_remaining,
         )?
@@ -1377,7 +1402,7 @@ fn check_program_inner(
         return None;
     }
 
-    if !check_imports(&modules, &mut signatures, diags) {
+    if !check_imports(&modules, &mut signatures, &deferred_tests, diags) {
         return None;
     }
 

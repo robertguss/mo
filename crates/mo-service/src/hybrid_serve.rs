@@ -32,7 +32,9 @@ use crate::store_path::{
     inspect_bundle_actors, list_probe_store_paths, refuse_legacy_actor_store,
     resolve_durable_actor_stores_wait, validate_actor_name,
 };
-use crate::upgrade::bundle::{bundle_candidate, bundle_from_path, compile_bundle_for};
+use crate::upgrade::bundle::{
+    BundleSource, bundle_candidate, bundle_from_path, compile_bundle_for,
+};
 
 const UNICODE_METRICS: DisplayMetrics = DisplayMetrics {
     next_grapheme: mo_prim::unicode16::next_grapheme_bytes,
@@ -314,7 +316,7 @@ impl UpgradeSync for HybridCoordinator {
         });
         let existing_ctx = (!context.is_empty()).then_some(context);
         let compiled = compile_bundle_for(
-            bundle,
+            BundleSource::Candidate(bundle),
             old_bundle,
             migration,
             existing_ctx,
@@ -999,7 +1001,7 @@ fn serve_scoped<'scope>(
         .name("mo-protocol-warmup".into())
         .spawn_scoped(scope, crate::protocol::protocol_bytecode);
     let Some(mut compiled) = compile_bundle_for(
-        &initial_bundle,
+        BundleSource::Candidate(&initial_bundle),
         old_bundle.as_deref(),
         opts.migration,
         initial_context.as_deref(),
@@ -1068,9 +1070,7 @@ fn serve_scoped<'scope>(
         let _ = writeln!(errors, "error E1409: {error}");
         return 1;
     }
-    let mut startup = (opts.entry_file.is_some()
-        && old_bundle.is_none()
-        && initial_context.is_none()
+    let mut startup = (old_bundle.is_none()
         && opts.migration.is_none()
         && !compiled.schema_synthesized)
         .then(|| crate::serve::StartupArtifact {

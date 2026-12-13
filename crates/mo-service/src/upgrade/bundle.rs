@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
 use mo_bytecode::load as load_bytecode;
 use mo_check::{
-    CheckedProgram, LibraryMode, LoadOptions, check_migration_entry_for_actor, check_program,
-    default_embedded_library, default_library_root, find_durable_actor, load_bundle_with_library,
-    load_program_bytes,
+    CheckOptions, CheckedProgram, LibraryMode, LoadOptions, check_migration_entry_for_actor,
+    check_program_with_options, default_embedded_library, default_library_root, find_durable_actor,
+    load_bundle_with_library, load_program_bytes,
 };
 use mo_codegen::compile_services;
 use mo_core::check_program_services;
@@ -472,6 +472,27 @@ fn relative_bundle_path(base: &Path, path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+#[derive(Clone, Copy)]
+pub enum BundleSource<'a> {
+    Candidate(&'a [u8]),
+    Recorded(&'a [u8]),
+}
+
+impl<'a> BundleSource<'a> {
+    fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Candidate(bytes) | Self::Recorded(bytes) => bytes,
+        }
+    }
+
+    fn check_options(self) -> CheckOptions {
+        match self {
+            Self::Candidate(_) => CheckOptions::Full,
+            Self::Recorded(_) => CheckOptions::RecordedReplay,
+        }
+    }
+}
+
 pub struct CompiledBundle {
     pub wire: Vec<u8>,
     pub image: Image,
@@ -499,7 +520,7 @@ pub fn check_bundle_program(
     sources: &mut SourceMap,
 ) -> Option<CheckedBundleProgram> {
     check_bundle_program_for(
-        bundle_bytes,
+        BundleSource::Candidate(bundle_bytes),
         old_bundle_or_meta,
         migration,
         existing_context,
@@ -515,7 +536,7 @@ pub fn check_bundle_program(
     reason = "bundle check takes bundle, optional old bundle, migration, context, library, actor, and diagnostics"
 )]
 pub fn check_bundle_program_for(
-    bundle_bytes: &[u8],
+    source: BundleSource<'_>,
     old_bundle_or_meta: Option<&[u8]>,
     migration: Option<&str>,
     existing_context: Option<&[u8]>,
@@ -524,7 +545,7 @@ pub fn check_bundle_program_for(
     diags: &mut DiagBag,
     sources: &mut SourceMap,
 ) -> Option<CheckedBundleProgram> {
-    let parsed_bundle = match read_bundle(bundle_bytes) {
+    let parsed_bundle = match read_bundle(source.bytes()) {
         Some(b) => b,
         None => {
             let _ = diags.push(Diagnostic::new(
@@ -590,7 +611,13 @@ pub fn check_bundle_program_for(
             if old_diags.has_any() {
                 return None;
             }
-            let old_prog = check_program(Some(&old_sources), old_set, &mut old_diags)?;
+            let options = if existing_context.is_some() {
+                CheckOptions::RecordedReplay
+            } else {
+                CheckOptions::Full
+            };
+            let old_prog =
+                check_program_with_options(Some(&old_sources), old_set, &mut old_diags, options)?;
             if old_diags.has_any() {
                 return None;
             }
@@ -644,7 +671,7 @@ pub fn check_bundle_program_for(
             return None;
         }
     }
-    let program: CheckedProgram = check_program(Some(sources), set, diags)?;
+    let program = check_program_with_options(Some(sources), set, diags, source.check_options())?;
     if diags.has_any() {
         return None;
     }
@@ -679,7 +706,7 @@ pub fn compile_bundle(
     sources: &mut SourceMap,
 ) -> Option<CompiledBundle> {
     compile_bundle_for(
-        bundle_bytes,
+        BundleSource::Candidate(bundle_bytes),
         old_bundle_or_meta,
         migration,
         existing_context,
@@ -696,7 +723,7 @@ pub fn compile_bundle(
     reason = "bundle compilation takes bundle, optional old bundle, migration, context, library, identity, actor, and diagnostics"
 )]
 pub fn compile_bundle_for(
-    bundle_bytes: &[u8],
+    source: BundleSource<'_>,
     old_bundle_or_meta: Option<&[u8]>,
     migration: Option<&str>,
     existing_context: Option<&[u8]>,
@@ -714,7 +741,7 @@ pub fn compile_bundle_for(
         is_retained,
         schema_synthesized,
     } = check_bundle_program_for(
-        bundle_bytes,
+        source,
         old_bundle_or_meta,
         migration,
         existing_context,
@@ -890,7 +917,7 @@ pub fn compile_bundle_for(
         context_digest: ctx_digest,
         image: image_key,
         ordinal: 0,
-        bundle: bundle_bytes.to_vec(),
+        bundle: source.bytes().to_vec(),
         context: ctx_bytes,
     };
 

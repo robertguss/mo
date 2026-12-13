@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure a fresh Arvo server through readiness and a verified HTTPS response."""
+"""Measure Arvo startup and folder-only recovery through a verified HTTPS response."""
 
 import argparse
 import json
@@ -7,6 +7,7 @@ import statistics
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from check_pressure_arvo import build_arvo_main, generate_self_signed_tls, https_request, sample_proc
@@ -36,7 +37,7 @@ end
     (app / "main.mo").write_text(source)
 
 
-def health(port, generation, previous_hits):
+def health(port, generation, previous_hits, *, pushing=False):
     deadline = time.monotonic() + 10
     hits = previous_hits
     while time.monotonic() < deadline:
@@ -46,7 +47,7 @@ def health(port, generation, previous_hits):
         assert status == 200 and payload["hits"] == hits, (status, payload)
         if payload["version"] == f"v{generation}":
             return hits
-        assert generation > 1 and payload["version"] == f"v{generation - 1}", payload
+        assert pushing and payload["version"] == f"v{generation - 1}", payload
         time.sleep(0.05)
     raise TimeoutError(f"generation {generation} did not answer")
 
@@ -60,6 +61,21 @@ def ready(server, path):
             return json.loads(path.read_text())["port"]
         time.sleep(0.001)
     raise TimeoutError("server did not publish its port")
+
+
+@contextmanager
+def serving(command, cwd):
+    with subprocess.Popen(command, cwd=cwd, stdout=subprocess.DEVNULL) as server:
+        try:
+            yield server
+        finally:
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    raise
 
 
 def measure(mo, engine, pushes):
@@ -76,37 +92,40 @@ def measure(mo, engine, pushes):
         modules = sum(not m["library"] for m in index["modules"])
         assert modules >= 20, modules
         port_file, admin = root / "ready.json", root / "admin.sock"
-        command = [mo, "serve", entry, "--data", data, "--engine", engine, "--port", "0",
+        command = [mo, "serve", "--data", data, "--engine", engine, "--port", "0",
                    "--bind", "127.0.0.1", "--schedulers", "4", "--ready-file", port_file,
                    "--admin-socket", admin]
         start = time.perf_counter()
-        with subprocess.Popen(command, cwd=app, stdout=subprocess.DEVNULL) as server:
-            try:
-                port = ready(server, port_file)
-                ready_ms = round(1000 * (time.perf_counter() - start), 1)
-                hits = health(port, 1, 0)
-                response_ms = round(1000 * (time.perf_counter() - start), 1)
-                rss = [sample_proc(server.pid)["rss_kb"]]
-                for i in range(2, pushes + 2):
-                    application(app, f"v{i}")
-                    subprocess.run([mo, "push", entry, "--admin-socket", admin], cwd=app,
-                                   check=True, stdout=subprocess.DEVNULL, timeout=90)
-                    hits = health(port, i, hits)
-                    rss.append(sample_proc(server.pid)["rss_kb"])
-                result = dict(modules=modules, ready_ms=ready_ms, response_ms=response_ms, rss_kib=rss)
-                if pushes >= 8:
-                    if not all(rss):
-                        raise RuntimeError("RSS measurement requires Linux /proc")
-                    warm = rss[pushes // 2:]
-                    result["warm_growth_kib"] = max(warm) - warm[0]
-                return result
-            finally:
-                server.terminate()
-                try:
-                    server.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    server.kill()
-                    raise
+        with serving([*command, entry], app) as server:
+            port = ready(server, port_file)
+            ready_ms = round(1000 * (time.perf_counter() - start), 1)
+            hits = health(port, 1, 0)
+            response_ms = round(1000 * (time.perf_counter() - start), 1)
+            rss = [sample_proc(server.pid)["rss_kb"]]
+            for i in range(2, pushes + 2):
+                application(app, f"v{i}")
+                subprocess.run([mo, "push", entry, "--admin-socket", admin], cwd=app,
+                               check=True, stdout=subprocess.DEVNULL, timeout=90)
+                hits = health(port, i, hits, pushing=True)
+                rss.append(sample_proc(server.pid)["rss_kb"])
+            server.kill()
+            server.wait(timeout=15)
+
+        port_file.unlink(missing_ok=True)
+        start = time.perf_counter()
+        with serving(command, root) as server:
+            port = ready(server, port_file)
+            restart_ready_ms = round(1000 * (time.perf_counter() - start), 1)
+            health(port, pushes + 1, hits)
+            restart_response_ms = round(1000 * (time.perf_counter() - start), 1)
+        result = dict(modules=modules, ready_ms=ready_ms, response_ms=response_ms, rss_kib=rss,
+                      restart_ready_ms=restart_ready_ms, restart_response_ms=restart_response_ms)
+        if pushes >= 8:
+            if not all(rss):
+                raise RuntimeError("RSS measurement requires Linux /proc")
+            warm = rss[pushes // 2:]
+            result["warm_growth_kib"] = max(warm) - warm[0]
+        return result
 
 
 def main():
@@ -129,13 +148,16 @@ def main():
         for name, binary, engine in variants:
             sample = measure(binary, engine, args.pushes)
             print(json.dumps(dict(trial=trial, name=name, **sample)), flush=True)
-            timings[name].append(sample["ready_ms"])
+            timings[name].append(sample)
             if name == "jit" and "warm_growth_kib" in sample:
                 growth.append(sample["warm_growth_kib"])
         variants.reverse()
-    for name, values in timings.items():
-        print(json.dumps(dict(name=name, median_ready_ms=statistics.median(values))))
-    if args.check and statistics.median(timings["jit"]) >= 1000:
+    for name, samples in timings.items():
+        print(json.dumps(dict(name=name, **{
+            f"median_{key}": statistics.median(s[key] for s in samples)
+            for key in ("ready_ms", "response_ms", "restart_ready_ms", "restart_response_ms")
+        })))
+    if args.check and statistics.median(s["ready_ms"] for s in timings["jit"]) >= 1000:
         raise SystemExit("JIT median readiness reached one second")
     if args.check and max(growth, default=0) >= MAX_WARM_GROWTH_KIB:
         raise SystemExit("JIT warm RSS growth reached 32 MiB")

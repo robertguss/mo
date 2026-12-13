@@ -15,6 +15,7 @@ exports and imports in `expose` and `use` lines before other declarations.
 - In `mo.toml`, omitting `allow` on a dependency defaults strictly to `allow = []` (pure only); `mo diff [OLD] NEW [--migrate Module.fn]` alarms with exit code `3` (`spec_deleted`, `spec_relaxed`, `wire_schema_breaking`, `capability_widened`, `public_api_breaking`, `migration_unverified`).
 - Qualify filesystem cases such as `EntryKind.Link` and `FileError.NotFound(path: _)` in expressions and patterns. Bare names are available to your own types.
 - Create the data directory before `mo serve`. A call returning the actor state as its reply is read-only. Return `(state, reply)` to save a change.
+- Check upgrades against a stopped data folder with `mo check FILE --upgrade-from DIR`. If a library change breaks only old test bodies, fix the candidate tests and use `mo serve FILE --data DIR --upgrade` to replay the recorded actor.
 - Keep `use UpgradeOld` in a separate migration module. Pass `--migrate-file migrations/v2.mo --migrate V2.migrate` to `mo check FILE --upgrade-from OLD` and `mo push` so ordinary checks and tests can run independently.
 - Use `mo format FILE` before review. `mo format --check FILE` reports differences without writing. `mo fix FILE` applies fixes offered by compiler diagnostics.
 - Start `mo lsp` for an editor or `mo mcp` for an agent. Both support type and definition lookup on incomplete code.

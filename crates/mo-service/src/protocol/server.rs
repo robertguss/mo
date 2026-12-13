@@ -44,6 +44,7 @@ use crate::service_loop::swap::PreparedSwap;
 use crate::service_loop::{ServiceEvent, ServiceEventSummary, ServiceLoop, ServiceStatus};
 use crate::store::programs::{ActivationStatus, StoreActivation, StoredProgram};
 use crate::store::{StoreRecord, StoreRecordKind};
+use crate::upgrade::bundle::BundleSource;
 use crate::upgrade::compile::{CompileJob, CompilePoll, compile_image_sync_for};
 use crate::upgrade::{
     UpgradeChildren, UpgradeReport, compare_programs, program_metadata, run_migration_state,
@@ -328,7 +329,7 @@ impl ProtocolServer {
                 files_only_ctx.as_deref()
             };
             let Some(img) = compile_image_sync_for(
-                bundle,
+                BundleSource::Candidate(bundle),
                 old_input,
                 mig,
                 ctx_input,

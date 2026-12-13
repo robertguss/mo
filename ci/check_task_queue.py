@@ -29,6 +29,19 @@ INITIALIZE = {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
 ALL_JOBS = 'all_jobs'
 
 
+def add_queue_revision(queue):
+    body = queue.read_text().replace('expose Queue,', 'expose Queue, restore,')
+    body = body.replace('  next_id: Int\n', '  next_id: Int\n  revision: Int\n')
+    body = body.replace('Queue(jobs:', 'Queue(revision: 1, jobs:')
+    body += ("\nfn restore(jobs: Map(Int, Job), next_id: Int, revision: Int) : Queue\n"
+             "  kept = jobs.values.map(fn(job) (job.id, job) end).to_map\n"
+             "  top = case jobs.values.map(fn(job) job.id + 1 end).max\n"
+             "    Some(id): id\n    None: next_id\n  end\n"
+             "  return Queue(jobs: kept, next_id: top, revision: revision) if top > next_id\n"
+             "  Queue(jobs: kept, next_id: next_id, revision: revision)\nend\n")
+    queue.write_text(body)
+
+
 class Queue:
     """One mo serve process and an MCP HTTP client against the task-queue api."""
 

@@ -1507,6 +1507,8 @@ fn replay_one_message(
     let svc = &file.services[service_idx as usize];
     let state_ty = svc.state_type;
     let mut proc = Process::new(image, limits, HostContext::stdio(Vec::new(), Vec::new()));
+    proc.set_engine(mo_vm::Engine::Vm)
+        .map_err(|_| ServiceStatus::Failed)?;
     let state_in = decode_value(proc.heap(), &file.types, state_ty, state_enc)
         .map_err(|_| ServiceStatus::Corrupt)?;
 

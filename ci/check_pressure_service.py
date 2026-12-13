@@ -18,12 +18,12 @@ import os
 import pathlib
 import shutil
 import signal
-import struct
 import subprocess
-import sys
 import tempfile
 import threading
 import time
+
+from check_task_queue import add_queue_revision
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -66,14 +66,39 @@ def mcp_call(
         conn.close()
 
 
-def parse_tool_result(rpc: dict) -> tuple[bool, object]:
-    res = rpc["result"]
-    is_err = bool(res.get("isError", False))
-    text = res["content"][0]["text"]
-    try:
-        return is_err, json.loads(text)
-    except json.JSONDecodeError:
-        return is_err, text
+def checked_call(port: int, token: str, req_id: int, tool: str, **arguments):
+    status, rpc = mcp_call(port, token, req_id, tool, arguments)
+    assert status == 200 and rpc.get("id") == req_id and "result" in rpc, (tool, status, rpc)
+    result = rpc["result"]
+    assert not result.get("isError"), (tool, result)
+    text = result["content"][0]["text"]
+    if tool in ("heartbeat", "acknowledge"):
+        assert text == "ok", (tool, result)
+        return None
+    value = result["structuredContent"]
+    assert json.loads(text) == value, (tool, result)
+    return value["value"] if tool in ("submit", "lease") else value
+
+
+def reconcile(port: int, token: str, submitted: dict[int, str], acked: set[int]) -> dict:
+    stats = checked_call(port, token, 999_999, "stats")
+    assert submitted and submitted.keys() == acked, (len(submitted), len(acked))
+    assert stats["total"] == stats["done"] == len(acked), stats
+    seen = set()
+    after = 0
+    while True:
+        page = checked_call(port, token, 1_000_000 + after, "list", filter="all_jobs", after=after, limit=100)
+        for job in page["jobs"]:
+            jid = job["id"]
+            assert jid > after and jid in submitted, job
+            assert job == {"id": jid, "payload": submitted[jid], "state": "done", "attempts": 1}, job
+            seen.add(jid)
+            after = jid
+        if page.get("next") is None:
+            break
+        assert page["jobs"] and page["next"] == after, page
+    assert seen == acked, (len(seen), len(acked))
+    return stats
 
 
 def wait_ready(ready_file: pathlib.Path, proc: subprocess.Popen, timeout: float = 30.0) -> int:
@@ -106,52 +131,26 @@ def sample_proc(pid: int) -> dict[str, int]:
     return {"t": int(time.monotonic()), "rss_kb": rss_kb, "fd_count": fd_count}
 
 
-def make_migrated_v2(src_dir: pathlib.Path, dst_dir: pathlib.Path) -> pathlib.Path:
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src_dir / "job-queue.mo", dst_dir / "job-queue.mo")
-    text = (src_dir / "main.mo").read_text(encoding="utf-8")
-    v2 = text.replace(
-        'Mcp.server[App]("task-queue", "0.1.0")',
-        'Mcp.server[App]("task-queue", "0.2.0")',
-        1,
+def make_candidates(src: pathlib.Path, root: pathlib.Path):
+    main = (src / "main.mo").read_text()
+    migration = root / "v2.mo"
+    migration.write_text(
+        "module V2\nuse JobQueue{Queue}\nuse UpgradeOld\n" +
+        (ROOT / "tests/kill-loop/migration.mo.inc").read_text()
     )
-    assert v2 != text, "failed to patch MCP version in task-queue v2"
-    v2_main = dst_dir / "main.mo"
-    v2_main.write_text(v2, encoding="utf-8")
-    return v2_main
-
-
-def make_schema_v3(src_dir: pathlib.Path, dst_dir: pathlib.Path) -> pathlib.Path:
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src_dir / "job-queue.mo", dst_dir / "job-queue.mo")
-    text = (src_dir / "main.mo").read_text(encoding="utf-8")
-    v3 = text.replace(
-        "  state Queue = JobQueue.empty\n",
-        "  state Queue = JobQueue.empty\n",
-        1,
-    )
-    v3 = v3.replace(
-        'Mcp.server[App]("task-queue", "0.1.0")',
-        'Mcp.server[App]("task-queue", "0.3.0")',
-        1,
-    )
-    v3 += "\nfn count_jobs_query(queue: Queue) : Int\n  JobQueue.jobs(queue).size\nend\n"
-    v3_main = dst_dir / "main.mo"
-    v3_main.write_text(v3, encoding="utf-8")
-    return v3_main
-
-
-def write_mosb(path: pathlib.Path, entry: str, files: list[tuple[str, bytes]]) -> pathlib.Path:
-    def field(value: bytes) -> bytes:
-        return struct.pack("<I", len(value)) + value
-
-    wire = bytearray(b"MOSB\x01")
-    wire += field(entry.encode("utf-8"))
-    wire += struct.pack("<I", len(files))
-    for rel, content in sorted(files, key=lambda item: item[0]):
-        wire += field(rel.encode("utf-8")) + field(content)
-    path.write_bytes(bytes(wire))
-    return path
+    for version in (2, 3):
+        folder = root / f"v{version}"
+        folder.mkdir()
+        queue = folder / "job-queue.mo"
+        shutil.copyfile(src / queue.name, queue)
+        add_queue_revision(queue)
+        candidate = main.replace('Mcp.server[App]("task-queue", "0.1.0")',
+                                 f'Mcp.server[App]("task-queue", "0.{version}.0")', 1)
+        assert candidate != main
+        if version == 3:
+            candidate += "\nfn count_jobs_query(queue: Queue) : Int\n  JobQueue.jobs(queue).size\nend\n"
+        (folder / "main.mo").write_text(candidate)
+    return root / "v2/main.mo", root / "v3/main.mo", ["--migrate-file", str(migration), "--migrate", "V2.migrate"]
 
 
 def run_checked(cmd: list[str], cwd: pathlib.Path | None = None, timeout: int = 300) -> subprocess.CompletedProcess:
@@ -170,6 +169,8 @@ def main() -> None:
     parser.add_argument("--skip-offline", action="store_true")
     parser.add_argument("--metrics-out", type=str, default="")
     args = parser.parse_args()
+    if args.soak_seconds <= 0 or args.sim_runs <= 0:
+        parser.error("soak duration and simulation runs must be positive")
 
     mo = str(pathlib.Path(args.mo).resolve())
     tq_dir = ROOT / "services/task-queue"
@@ -297,7 +298,7 @@ end
             vopr_line = next(line for line in vopr_res.stdout.splitlines() if line.startswith("vopr_sim:"))
         offline_summary["vopr_sim_runs"] = args.sim_runs
         offline_summary["vopr_receipt"] = vopr_line
-        print(f"service-pressure: VOPR 1,000-seed chaos+code-swaps + queue-tests receipt passed ({vopr_line})")
+        print(f"service-pressure: VOPR {args.sim_runs:,}-seed chaos+code-swaps + queue-tests receipt passed ({vopr_line})")
 
         diff_clean = subprocess.run(
             [mo, "diff", str(tq_main), str(tq_main), "--json"],
@@ -356,29 +357,15 @@ end
         data_dir.mkdir()
         admin_sock = root / "admin.sock"
         ready_file = root / "ready.json"
-        v2_main = make_migrated_v2(tq_dir, root / "v2")
-        v3_main = make_schema_v3(tq_dir, root / "v3")
-        old_bundle = write_mosb(
-            root / "v1.mosb",
-            "main.mo",
-            [
-                ("main.mo", (tq_dir / "main.mo").read_bytes()),
-                ("job-queue.mo", (tq_dir / "job-queue.mo").read_bytes()),
-            ],
-        )
-        v2_bundle = write_mosb(
-            root / "v2.mosb",
-            "main.mo",
-            [
-                ("main.mo", v2_main.read_bytes()),
-                ("job-queue.mo", (v2_main.parent / "job-queue.mo").read_bytes()),
-            ],
-        )
-
+        v2_main, v3_main, migration = make_candidates(tq_dir, root)
+        preflight = [mo, "check", str(v2_main), "--upgrade-from", str(tq_main)]
+        refused = subprocess.run(preflight, capture_output=True, text=True, timeout=60)
+        assert refused.returncode == 1 and "E1421" in refused.stderr, refused
+        run_checked([*preflight, *migration])
         env = os.environ.copy()
         env["QUEUE_TOKEN"] = token
 
-        def start_server(entry: pathlib.Path) -> tuple[subprocess.Popen, int]:
+        def start_server(entry: pathlib.Path | None) -> tuple[subprocess.Popen, int]:
             if ready_file.exists():
                 ready_file.unlink()
             if admin_sock.exists():
@@ -387,7 +374,7 @@ end
                 [
                     mo,
                     "serve",
-                    str(entry),
+                    *([str(entry)] if entry else []),
                     "--port",
                     "0",
                     "--bind",
@@ -402,121 +389,98 @@ end
                     str(args.schedulers),
                     "--unconfined",
                 ],
-                cwd=entry.parent,
+                cwd=root,
                 env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
-            port = wait_ready(ready_file, p)
+            try:
+                port = wait_ready(ready_file, p)
+            except BaseException:
+                p.kill()
+                p.wait()
+                raise
             return p, port
 
+        stop_evt = threading.Event()
+        pause_evt = threading.Event()
+        worker_count = 3
+        paused = threading.Barrier(worker_count + 1, timeout=30)
         proc, port = start_server(tq_main)
         try:
             st_bad, _ = mcp_call(port, "wrong-token", 1, "stats")
             assert st_bad == 401, f"expected 401 for bad bearer token, got {st_bad}"
 
-            stop_evt = threading.Event()
-            pause_evt = threading.Event()
             lock = threading.Lock()
-            state_box = {"port": port}
             counters = {
                 "submitted": 0,
                 "acked": 0,
-                "failed_jobs": 0,
                 "stats_ok": 0,
                 "rpc_err": 0,
             }
-            committed_ids: set[int] = set()
+            submitted: dict[int, str] = {}
             acked_ids: set[int] = set()
             errors: list[str] = []
 
             submit_target = 3000
-            submit_interval = max(0.05, args.soak_seconds / float(submit_target))
+            total_dur = max(args.soak_seconds, 8)
+            submit_interval = total_dur * 0.9 / submit_target
+            soak_start = time.monotonic()
 
             def client_worker(wid: int) -> None:
-                req_id = wid * 100_000
-                last_submit = 0.0
+                req_id = wid
+
+                def call(tool, **arguments):
+                    nonlocal req_id
+                    req_id += worker_count
+                    return checked_call(port, token, req_id, tool, **arguments)
+
                 while not stop_evt.is_set():
                     if pause_evt.is_set():
-                        time.sleep(0.05)
+                        paused.wait()
+                        paused.wait()
                         continue
-                    cur_port = state_box["port"]
-                    now_t = time.monotonic()
                     try:
-                        if now_t - last_submit >= submit_interval and counters["submitted"] < submit_target:
-                            last_submit = now_t
-                            req_id += 1
-                            st, rpc = mcp_call(
-                                cur_port,
-                                token,
-                                req_id,
-                                "submit",
-                                {"payload": f"task-{wid}-{req_id}"},
-                            )
-                            if st != 200:
-                                if not pause_evt.is_set():
-                                    with lock:
-                                        counters["rpc_err"] += 1
-                                        if len(errors) < 20:
-                                            errors.append(f"submit http {st}")
-                                continue
-                            is_err, val = parse_tool_result(rpc)
-                            job_id = val.get("value") if isinstance(val, dict) else val
-                            if is_err or not isinstance(job_id, int):
-                                with lock:
-                                    counters["rpc_err"] += 1
-                                    if len(errors) < 20:
-                                        errors.append(f"submit err {val}")
-                                continue
-                            with lock:
+                        with lock:
+                            index = counters["submitted"]
+                            send = index < submit_target and time.monotonic() >= soak_start + index * submit_interval
+                            if send:
                                 counters["submitted"] += 1
-                                committed_ids.add(job_id)
-
-                        req_id += 1
-                        st_l, rpc_l = mcp_call(cur_port, token, req_id, "lease")
-                        if st_l == 200:
-                            is_e, lval = parse_tool_result(rpc_l)
-                            if not is_e and isinstance(lval, dict) and lval.get("value"):
-                                job = lval["value"]
-                                jid = int(job["id"])
-                                att = int(job["attempts"])
-                                req_id += 1
-                                st_h, _ = mcp_call(
-                                    cur_port, token, req_id, "heartbeat", {"id": jid, "attempt": att}
-                                )
-                                req_id += 1
-                                st_a, rpc_a = mcp_call(
-                                    cur_port, token, req_id, "acknowledge", {"id": jid, "attempt": att}
-                                )
-                                if st_h == 200 and st_a == 200:
-                                    ae, _ = parse_tool_result(rpc_a)
-                                    if not ae:
-                                        with lock:
-                                            counters["acked"] += 1
-                                            acked_ids.add(jid)
-                        req_id += 1
-                        st_s, _ = mcp_call(cur_port, token, req_id, "stats")
-                        if st_s == 200:
+                        if send:
+                            payload = f"task-{wid}-{index}"
+                            job_id = call("submit", payload=payload)
                             with lock:
-                                counters["stats_ok"] += 1
+                                assert type(job_id) is int and job_id not in submitted, job_id
+                                submitted[job_id] = payload
+                        job = call("lease")
+                        if job is not None:
+                            jid, attempt = job["id"], job["attempts"]
+                            call("heartbeat", id=jid, attempt=attempt)
+                            call("acknowledge", id=jid, attempt=attempt)
+                            with lock:
+                                assert jid not in acked_ids, jid
+                                counters["acked"] += 1
+                                acked_ids.add(jid)
+                        stats = call("stats")
+                        assert stats["total"] >= stats["done"], stats
+                        with lock:
+                            counters["stats_ok"] += 1
                     except Exception as exc:
-                        if not pause_evt.is_set():
-                            with lock:
-                                counters["rpc_err"] += 1
-                                if len(errors) < 20:
-                                    errors.append(f"mcp exc: {exc}")
-                    time.sleep(0.025)
+                        with lock:
+                            counters["rpc_err"] += 1
+                            if len(errors) < 20:
+                                errors.append(f"mcp exc: {exc}")
+                    stop_evt.wait(0.025)
 
-            workers = [threading.Thread(target=client_worker, args=(i,), daemon=True) for i in range(3)]
+            workers = [threading.Thread(target=client_worker, args=(i,), daemon=True) for i in range(worker_count)]
             for w in workers:
                 w.start()
 
             samples: list[dict[str, int]] = []
-            soak_start = time.monotonic()
-            soak_end = soak_start + max(args.soak_seconds, 8)
+            soak_end = soak_start + total_dur
             pushed_v2 = False
             pushed_v3 = False
-            killed_once = False
+            recovered = None
             next_sample = soak_start
             rehearse_ok = False
             fetch_ok = False
@@ -525,7 +489,6 @@ end
             while time.monotonic() < soak_end:
                 now = time.monotonic()
                 elapsed = now - soak_start
-                total_dur = max(args.soak_seconds, 8)
                 if now >= next_sample:
                     samples.append(sample_proc(proc.pid))
                     next_sample = now + min(30.0, max(2.0, total_dur / 10.0))
@@ -552,36 +515,40 @@ end
                             "--artifact",
                             str(export_moex),
                             "--old-bundle",
-                            str(old_bundle),
+                            str(tq_main),
                             "--candidate",
-                            str(v2_bundle),
+                            str(v2_main),
+                            *migration,
                         ],
                         cwd=v2_main.parent,
                     )
                     rehearse_ok = True
                     run_checked(
-                        [mo, "push", str(v2_main), "--admin-socket", str(admin_sock)],
+                        [mo, "push", str(v2_main), "--admin-socket", str(admin_sock), *migration],
                         cwd=v2_main.parent,
                     )
                     pushed_v2 = True
 
-                if pushed_v2 and not killed_once and elapsed >= total_dur * 0.55:
+                if pushed_v2 and recovered is None and elapsed >= total_dur * 0.55:
                     pause_evt.set()
-                    time.sleep(0.2)
-                    os.kill(proc.pid, signal.SIGKILL)
-                    proc.wait(timeout=10)
-                    proc, port = start_server(v2_main)
-                    state_box["port"] = port
-                    killed_once = True
+                    paused.wait()
+                    proc.kill()
+                    exit_code = proc.wait(timeout=10)
+                    assert exit_code == -signal.SIGKILL, exit_code
+                    proc, port = start_server(None)
+                    assert not errors, errors
+                    recovered = reconcile(port, token, submitted, acked_ids)
+                    print(f"service-pressure: reconciled {recovered['done']} jobs after folder-only restart")
                     pause_evt.clear()
+                    paused.wait()
 
-                if killed_once and not pushed_v3 and elapsed >= total_dur * 0.78:
+                if recovered is not None and not pushed_v3 and elapsed >= total_dur * 0.78:
                     run_checked(
                         [mo, "push", str(v3_main), "--admin-socket", str(admin_sock)],
                         cwd=v3_main.parent,
                     )
                     with lock:
-                        committed_before_query = len(committed_ids)
+                        committed_before_query = len(submitted)
                     q_res = run_checked(
                         [
                             mo,
@@ -607,10 +574,10 @@ end
                 w.join(timeout=10.0)
 
             samples.append(sample_proc(proc.pid))
-            st_final, rpc_final = mcp_call(state_box["port"], token, 999_999, "stats")
-            assert st_final == 200, (st_final, rpc_final)
-            _, final_stats = parse_tool_result(rpc_final)
-            assert isinstance(final_stats, dict)
+            assert all(not w.is_alive() for w in workers)
+            assert counters["rpc_err"] == 0, f"MCP errors: {counters} {errors}"
+            assert counters["stats_ok"] > 0 and counters["submitted"] == len(submitted), counters
+            final_stats = reconcile(port, token, submitted, acked_ids)
 
             rss_vals = [s["rss_kb"] for s in samples if s["rss_kb"] > 0]
             fd_vals = [s["fd_count"] for s in samples if s["fd_count"] > 0]
@@ -619,10 +586,11 @@ end
                 "schedulers": args.schedulers,
                 "offline": offline_summary,
                 "counters": counters,
-                "committed_ids": len(committed_ids),
+                "committed_ids": len(submitted),
                 "acked_ids": len(acked_ids),
                 "pushed_v2": pushed_v2,
-                "killed_and_recovered": killed_once,
+                "killed_and_recovered": recovered is not None,
+                "recovered_jobs": recovered["done"] if recovered else 0,
                 "pushed_v3": pushed_v3,
                 "fetch_ok": fetch_ok,
                 "rehearse_ok": rehearse_ok,
@@ -643,10 +611,8 @@ end
             if args.metrics_out:
                 pathlib.Path(args.metrics_out).write_text(json.dumps(metrics, indent=2))
 
-            assert counters["rpc_err"] == 0, f"MCP errors: {counters} {errors}"
-            assert pushed_v2 and killed_once and pushed_v3 and fetch_ok and rehearse_ok and query_ok
-            assert final_stats["total"] >= len(committed_ids), (final_stats, len(committed_ids))
-            assert final_stats["done"] >= len(acked_ids), (final_stats, len(acked_ids))
+            assert pushed_v2 and recovered and pushed_v3 and fetch_ok and rehearse_ok and query_ok
+            assert 0 < recovered["done"] < final_stats["done"], (recovered, final_stats)
             print(
                 f"service-pressure: PASS soak={metrics['soak_seconds']}s "
                 f"submitted={counters['submitted']} acked={counters['acked']} "
@@ -657,6 +623,7 @@ end
             )
         finally:
             stop_evt.set()
+            paused.abort()
             proc.terminate()
             try:
                 proc.wait(timeout=10)

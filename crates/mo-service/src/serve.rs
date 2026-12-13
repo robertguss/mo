@@ -63,6 +63,7 @@ use crate::service_loop::{ServiceEvent, ServiceLoop, service_status_text};
 use crate::store::programs::{ActivationStatus, StoreActivation, StoredProgram};
 use crate::store::{ServiceStore, StoreRecord, StoreRecordKind, StoreStatus};
 use crate::store_path::{RETIRED_STORE_MESSAGE, resolve_actor_identity, uses_retired_service};
+use crate::upgrade::bundle::BundleSource;
 use crate::upgrade::bundle::bundle_candidate;
 use crate::upgrade::compile::{CompileJob, CompilePoll, compile_image_sync_for};
 use crate::upgrade::{
@@ -169,6 +170,23 @@ pub(crate) struct StartupArtifact {
     pub code: mo_vm::SharedProgram,
     pub service: u32,
     pub program: StoredProgram,
+}
+
+fn matches_startup(
+    program: &StoredProgram,
+    recorded: Option<&StoredProgram>,
+    head_image: Option<u64>,
+    initial_context: Option<&[u8]>,
+) -> bool {
+    match (recorded, head_image) {
+        (None, None) => initial_context.is_none(),
+        (Some(active), Some(image)) => {
+            image == active.image
+                && initial_context == Some(active.context.as_slice())
+                && program == active
+        }
+        _ => false,
+    }
 }
 
 impl StartupArtifact {
@@ -372,7 +390,7 @@ pub(crate) fn open_with_startup(
         };
         let mut old_report = UpgradeReport::default();
         if let Some(img) = compile_image_sync_for(
-            &prev_prog.bundle,
+            BundleSource::Recorded(&prev_prog.bundle),
             None,
             None,
             Some(&prev_prog.context),
@@ -392,7 +410,10 @@ pub(crate) fn open_with_startup(
                 report.refuse(
                     ErrorCode::UpgradeRecordedCompile as u16,
                     "compile",
-                    "recorded source cannot compile and its log tail cannot be replayed",
+                    format!(
+                        "recorded source cannot compile and its log tail cannot be replayed: {}",
+                        old_report.message
+                    ),
                 );
                 let _ = write!(errors, "{}", report.to_text());
                 return Err(1);
@@ -425,20 +446,30 @@ pub(crate) fn open_with_startup(
         None
     };
 
+    let expected_recovery_image = head_info.as_ref().map(|(_, img, _, _)| *img);
     let mut cand_img = startup
         .filter(|artifact| {
-            recorded.is_none()
-                && head_info.is_none()
-                && spec.initial_context.is_none()
+            !changed
                 && spec.migration.is_none()
                 && artifact.program.source == cand_digest
                 && artifact.program.build == spec.build_digest
                 && artifact.program.bundle == bundle_bytes
         })
-        .and_then(StartupArtifact::instantiate)
+        .and_then(|mut artifact| {
+            artifact.program.ordinal = next_ordinal;
+            if !matches_startup(
+                &artifact.program,
+                recorded.as_ref(),
+                expected_recovery_image,
+                spec.initial_context,
+            ) {
+                return None;
+            }
+            artifact.instantiate()
+        })
         .or_else(|| {
             compile_image_sync_for(
-                &bundle_bytes,
+                BundleSource::Candidate(&bundle_bytes),
                 cand_old_input,
                 requested_migration,
                 cand_ctx_input,
@@ -461,7 +492,7 @@ pub(crate) fn open_with_startup(
         report.message.clear();
         report.detail.clear();
         cand_img = compile_image_sync_for(
-            &bundle_bytes,
+            BundleSource::Candidate(&bundle_bytes),
             Some(&schema_only),
             requested_migration,
             None,
@@ -571,7 +602,6 @@ pub(crate) fn open_with_startup(
         return Err(1);
     }
 
-    let expected_recovery_image = head_info.as_ref().map(|(_, img, _, _)| *img);
     store.pending_owner = actor_identity;
 
     let mut service_loop = if changed {
@@ -1302,5 +1332,49 @@ fn io_err_short(e: &std::io::Error) -> &'static str {
         std::io::ErrorKind::PermissionDenied => "Permission denied",
         std::io::ErrorKind::NotADirectory => "Not a directory",
         _ => "I/O error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StoredProgram, matches_startup};
+
+    #[test]
+    fn startup_requires_an_empty_store_or_the_exact_active_generation() {
+        let active = StoredProgram {
+            source: [1; 32],
+            build: [2; 32],
+            schema: [3; 32],
+            context_digest: [4; 32],
+            image: 5,
+            ordinal: 6,
+            bundle: vec![7],
+            context: vec![8],
+        };
+        let head = Some(active.image);
+        let context = Some(active.context.as_slice());
+        let recorded = Some(&active);
+        assert!(matches_startup(&active, None, None, None));
+        assert!(!matches_startup(&active, None, None, context));
+        assert!(!matches_startup(&active, None, head, None));
+        assert!(!matches_startup(&active, recorded, None, context));
+        assert!(!matches_startup(&active, recorded, Some(9), context));
+        assert!(!matches_startup(&active, recorded, head, None));
+        assert!(!matches_startup(&active, recorded, head, Some(&[9])));
+
+        let matches = |program: &StoredProgram| matches_startup(program, recorded, head, context);
+        assert!(matches(&active));
+        let mut other = active.clone();
+        other.schema[0] ^= 1;
+        assert!(!matches(&other));
+        other = active.clone();
+        other.context.push(9);
+        assert!(!matches(&other));
+        other = active.clone();
+        other.image += 1;
+        assert!(!matches(&other));
+        other = active.clone();
+        other.build[0] ^= 1;
+        assert!(!matches(&other));
     }
 }

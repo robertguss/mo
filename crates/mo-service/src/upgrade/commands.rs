@@ -18,7 +18,7 @@ use crate::listener::signals::install_signal_handlers;
 use crate::protocol::{Pf, ProtocolFunctions, build_protocol_image};
 use crate::store::history::{FolderStatus, read_program_from_file};
 
-use super::bundle::{bundle_candidate, bundle_from_path_opts};
+use super::bundle::{BundleSource, bundle_candidate, bundle_from_path_opts};
 use super::{UpgradeReport, compare_programs, program_metadata};
 
 pub struct UpgradeCheckOptions<'a> {
@@ -100,8 +100,13 @@ pub fn run_upgrade_check(
     report.base = Some(crate::binary::sha256_bytes(&old_bundle));
     report.candidate = Some(cand_digest);
 
+    let previous = if is_folder {
+        BundleSource::Recorded(&old_bundle)
+    } else {
+        BundleSource::Candidate(&old_bundle)
+    };
     let Some(old_img) = crate::upgrade::compile::compile_image_sync_for(
-        &old_bundle,
+        previous,
         None,
         None,
         if is_folder { old_ctx.as_deref() } else { None },
@@ -120,7 +125,7 @@ pub fn run_upgrade_check(
         Some(old_bundle.as_slice())
     };
     let Some(next_img) = crate::upgrade::compile::compile_image_sync_for(
-        &cand_bundle,
+        BundleSource::Candidate(&cand_bundle),
         next_old,
         opts.migration,
         if is_folder { old_ctx.as_deref() } else { None },

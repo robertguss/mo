@@ -354,7 +354,7 @@ pub fn run_bundle_test(
             .as_deref()
             .and_then(|b| std::str::from_utf8(b).ok());
         let Some(checked) = mo_service::upgrade::bundle::check_bundle_program_for(
-            &bundle_bytes,
+            mo_service::upgrade::bundle::BundleSource::Candidate(&bundle_bytes),
             old_bytes.as_deref(),
             None,
             ctx_bytes.as_deref(),

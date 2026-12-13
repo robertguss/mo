@@ -2431,6 +2431,7 @@ fn check_internal_limit_error_codes_exercised() {
     assert!(!crate::program::check_imports(
         &set,
         &mut signatures,
+        &[],
         &mut work_diags
     ));
     assert!(

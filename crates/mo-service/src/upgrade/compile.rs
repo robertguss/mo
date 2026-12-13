@@ -45,7 +45,7 @@ use crate::binary::compile_context::read_compile_context;
 use crate::binary::sha256_bytes;
 use crate::store::programs::StoredProgram;
 
-use super::bundle::compile_bundle_for;
+use super::bundle::{BundleSource, compile_bundle_for};
 use super::{UpgradeImage, UpgradeReport, load_service_image_with_hint};
 
 #[must_use]
@@ -607,7 +607,7 @@ pub fn execute_emit_bundle_for(
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
     let compiled = compile_bundle_for(
-        &bundle_bytes,
+        BundleSource::Candidate(&bundle_bytes),
         old_bytes.as_deref(),
         migration,
         ctx_bytes.as_deref(),
@@ -673,7 +673,7 @@ pub fn compile_image_sync(
     report: &mut UpgradeReport,
 ) -> Option<UpgradeImage> {
     compile_image_sync_for(
-        bundle_bytes,
+        BundleSource::Candidate(bundle_bytes),
         old_bundle,
         migration,
         context,
@@ -690,7 +690,7 @@ pub fn compile_image_sync(
     reason = "synchronous bundle compile forwards all inputs and populates UpgradeReport"
 )]
 pub fn compile_image_sync_for(
-    bundle_bytes: &[u8],
+    source: BundleSource<'_>,
     old_bundle: Option<&[u8]>,
     migration: Option<&str>,
     context: Option<&[u8]>,
@@ -703,7 +703,7 @@ pub fn compile_image_sync_for(
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
     let compiled = compile_bundle_for(
-        bundle_bytes,
+        source,
         old_bundle,
         migration,
         context,

@@ -10,7 +10,7 @@ use mo_service::binary::compile_context::read_compile_context;
 use mo_service::binary::export::read_export;
 use mo_service::binary::hex_encode;
 use mo_service::history::build_refusal;
-use mo_service::upgrade::bundle::bundle_from_path_opts;
+use mo_service::upgrade::bundle::{BundleSource, bundle_from_path_opts};
 use mo_service::upgrade::compile::compile_image_sync_for;
 use mo_service::upgrade::{UpgradeReport, compare_programs, program_metadata, run_migration_state};
 
@@ -194,7 +194,7 @@ pub fn run_rehearse(
 
     let retained = recorded_context.as_deref();
     let Some(old_img) = compile_image_sync_for(
-        &old_bundle,
+        BundleSource::Candidate(&old_bundle),
         None,
         None,
         retained,
@@ -229,7 +229,7 @@ pub fn run_rehearse(
         Some(old_bundle.as_slice())
     };
     let Some(next_img) = compile_image_sync_for(
-        &candidate,
+        BundleSource::Candidate(&candidate),
         next_old,
         opts.migration,
         retained,

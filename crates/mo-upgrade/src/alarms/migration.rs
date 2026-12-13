@@ -4,7 +4,7 @@ use mo_heap::saved::encode_value;
 use mo_host::HostContext;
 use mo_service::store::ServiceStore;
 use mo_service::store_path::resolve_offline_actor_store;
-use mo_service::upgrade::bundle::bundle_from_loaded_program;
+use mo_service::upgrade::bundle::{BundleSource, bundle_from_loaded_program};
 use mo_service::upgrade::compile::compile_image_sync_for;
 use mo_service::upgrade::{UpgradeReport, run_migration_state};
 use mo_vm::{Limits, Outcome, Process};
@@ -97,7 +97,7 @@ pub(super) fn rehearse_migration(
 
     let mut report = UpgradeReport::default();
     let Some(old_img) = compile_image_sync_for(
-        &old_bundle,
+        BundleSource::Candidate(&old_bundle),
         None,
         None,
         actor_selector_bytes,
@@ -189,7 +189,7 @@ pub(super) fn rehearse_migration(
     };
 
     let Some(next_img) = compile_image_sync_for(
-        new_bundle,
+        BundleSource::Candidate(new_bundle),
         Some(&old_bundle),
         Some(mig_name),
         actor_selector_bytes,

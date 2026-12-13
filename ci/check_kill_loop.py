@@ -42,7 +42,7 @@ import tempfile
 import threading
 import time
 
-from check_task_queue import ALL_JOBS, FOLDER, TOKEN, Queue
+from check_task_queue import ALL_JOBS, FOLDER, TOKEN, Queue, add_queue_revision
 
 UPGRADE_TOKEN = 'KillLoopUpgradeCredential0123'
 APPROVAL_TOKEN = 'KillLoopApprovalCredential0123'
@@ -439,16 +439,7 @@ class Run:
                 main += migration
                 (folder / 'main.mo').write_text(main)
             queue = folder / 'job-queue.mo'
-            body = queue.read_text().replace('expose Queue,', 'expose Queue, restore,')
-            body = body.replace('  next_id: Int\n', '  next_id: Int\n  revision: Int\n')
-            body = body.replace('Queue(jobs:', 'Queue(revision: 1, jobs:')
-            body += ("\nfn restore(jobs: Map(Int, Job), next_id: Int, revision: Int) : Queue\n"
-                     "  kept = jobs.values.map(fn(job) (job.id, job) end).to_map\n"
-                     "  top = case jobs.values.map(fn(job) job.id + 1 end).max\n"
-                     "    Some(id): id\n    None: next_id\n  end\n"
-                     "  return Queue(jobs: kept, next_id: top, revision: revision) if top > next_id\n"
-                     "  Queue(jobs: kept, next_id: next_id, revision: revision)\nend\n")
-            queue.write_text(body)
+            add_queue_revision(queue)
             self.upgrades.append(folder)
         folder = self.root / 'oversized'
         shutil.copytree(self.upgrades[2], folder)

@@ -94,12 +94,7 @@ impl WorkspaceCache {
                 &mut diags,
                 &mut self.syntax,
             )?;
-            check_program_with_options(
-                Some(&sources),
-                modules,
-                &mut diags,
-                CheckOptions { ide_mode: true },
-            )
+            check_program_with_options(Some(&sources), modules, &mut diags, CheckOptions::Ide)
         })
         .ok()
         .flatten();

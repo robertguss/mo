@@ -16,7 +16,7 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 
 - **Completed Phase:** Phase 7 — External Dogfood Hardening & Pre-1.0 Polish
 - **Last Completed Milestone:** `7.4` Cold-Start JIT, Pure-Mo `Url` Perf & Runtime Paydown
-- **Next Required Action:** Continue external use on `0.9.5` and track reproducible failures across live upgrades, restarts, and long-running services. Defer any `1.0` evaluation until sustained real-world stability.
+- **Next Required Action:** Track the deployed `mo-links` archive checks through sustained use, restarts and live upgrades on `0.9.5`. Use a stopped copy to check replay before changing the runtime. Defer any `1.0` evaluation until sustained real-world stability.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
@@ -220,7 +220,7 @@ Make Mo fast, live-upgradable across processes, and battle-tested before any `1.
     stateful service `ci/check_pressure_service.py`), run 30-minute dedicated `exe.dev` soaks for
     both Arvo (`101,920` HTTP, `16,703` SSE, `16,703` WS, `33,972` jobs, `6` live pushes, `0`
     errors) and Task-Queue (`3,000` durable jobs, `81,193` stats RPCs, `SIGKILL` WAL recovery,
-    `v2`/`v3` migrations, `1,000`-seed VOPR chaos, `0` errors), run 4-axis cross-model `interrogate`
+    two live upgrades, `1,000`-seed VOPR chaos, `0` errors), run 4-axis cross-model `interrogate`
     audits (fixing 18 confirmed P1/P2 audit findings + 4 Stage-5 production bugs including the
     cross-generation durable-actor `MutatingReply` live-upgrade fix), hold `>= 85%` workspace line
     coverage (`85.03%` lines / `86.65%` functions), and pass `CI=1 bash ci/check.sh` across all 6
@@ -308,3 +308,48 @@ readiness evaluation. Each milestone gets its own deep-dive implementation plan 
     using `--pairs 1 --pushes 16 --check` for RSS. Run `target/release/mo test --json --calls
     200 lib/url.mo` under the default two-second budget, `python3 ci/check_jit_differential.py
     target/release/mo-fe --count 1000` with zero divergences, and `bash ci/check.sh rust drivers static`.
+
+## External validation after Phase 7
+
+- `mo-links` at `55d8fdb` needs two `assert Web.job_pool_stop(...)` updates and
+  `entry = "src/main.mo"` for zero-argument checks. An isolated copy passed 158 checks
+  and retained the coordinator counter through six pushes and a folder-only restart per engine.
+- [x] **Folder-only recovery** — Reuse the first actor’s compiled code when its stored
+  program, compilation context and head image match. Replay stays on the VM. Run
+  `python3 ci/check_serve_startup.py target/release/mo --pairs 5 --pushes 2 --check`
+  to verify the last version and durable counter after a forced stop on both engines.
+- Five alternating pairs on the isolated `mo-links` copy with four schedulers and no
+  concurrent pressure drivers reduced median folder-only readiness from 3.47 s at
+  `6380d5dc` to 1.09 s on JIT and from 1.90 s to 1.10 s on VM. Median time through the
+  first verified write was 1.11 s on JIT and 1.12 s on VM. Fresh startup took 1.18 s
+  on JIT and 1.19 s on VM, up from 1.15 s and 1.12 s in the same sample.
+- The original task-queue pressure test changed the server version twice without changing
+  the state schema. The revised test requires `E1421` without a migration, rehearses and
+  pushes a real queue revision, then checks every job after recovery and a subsequent push.
+- [x] **Live upgrade with a backlog** — `Supervisor.drain_on_upgrade` keeps the old
+  `Web.JobPool` workers alive until the queue exits. With one worker, 32 accepted jobs
+  held until the swap and then taking 125 ms each all finished. The third generation
+  activated without forced purge. Run `cargo test --release -p mo-cli --test hot_swap_tests
+  three_generations_job_pool_and_supervisor`.
+- [x] **Populated queue validation** — An isolated `mo-links` copy saved 563 bookmarks on
+  JIT and 561 on VM. Two live pushes per engine drained without retries. Two forced stops
+  per engine each left 24 pending rows requiring explicit recovery. A separate 205-row
+  backlog required two batches of 200 and 5.
+- [x] **Application recovery in isolation** — With the recovery patch on `mo-links`
+  at `55d8fdb`, VM and JIT each finished 205 pending links after a forced stop and
+  folder-only restart. Only the interrupted fetch repeated, after its 75-second lease
+  expired. Both engines also recovered an interrupted explicit retry and 25 pending
+  links from the previous schema. A kill between the SQLite commit and the coordinator
+  call left the HTTP counts correct before and after restart. The counts now reflect
+  current untrashed links. The coordinator retains its callback history.
+- [x] **Controlled rollout** — The live `mo-links` upgrade preserved every bookmark and
+  collection. Both initial archive checks matched SQLite. A systemd timer checks every
+  15 minutes. Direct upgrade of a copy failed with `E1429` because the recorded tests
+  ignored the new Boolean result of `Web.job_pool_stop`. Recording compatible test
+  callers on the old runtime first allowed replay and upgrade without editing the store.
+- [x] **Direct upgrade across a library change** — A disposable store reproduced
+  `E1429` with one logged mutation. Folder preflight and upgrade replay now skip
+  recorded top-level test bodies. Invalid handlers still block replay and failing
+  candidate tests still block activation. Run `python3 ci/check_upgrade_fallback.py
+  target/release/mo`. The isolated `mo-links` upgrade recovered 25 pending links
+  directly from the old runtime on both VM and JIT.
