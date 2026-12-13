@@ -7,27 +7,25 @@ Guidance for coding agents (Claude Code, Codex, Cursor and others) working in th
 
 Mo is a pre-release language and runtime for "living software", designed for agents first. The
 toolchain is one pure-Rust program, `mo` (`check`, `run`, `test`, `format`, `fix`, `emit`, `build`,
-`serve`, `fetch`, `push`, `replay`, `rewind`, `query`, `rehearse`, `history`, `diff`, `install`, `mcp`, `lsp`, `deps`, `guide`, `doc`),
-built from a 17-crate Cargo workspace (`#![forbid(unsafe_code)]`, zero OpenSSL, zero system
-`libsqlite3`) that compiles a whole program from source to bytecode and runs it on its own VM.
+`install`, `serve`, `diff`, `statechart`, `bench`, `fetch`, `push`, `rehearse`, `history`, `replay`,
+`rewind`, `query`, `deps`, `kit`, `mcp`, `lsp`, `guide`, `doc`), built from an 18-crate Cargo
+workspace (17 `#![forbid(unsafe_code)]` crates plus optional `mo-jit` quarantining two `unsafe`
+blocks to `crates/mo-jit/src/trampoline.rs`; zero OpenSSL, zero system `libsqlite3`) that compiles
+a whole program from source to bytecode and runs it on its VM or Cranelift JIT.
 Commit and PR titles say what the change does. Older commits and documents cite decisions as `D2xx`
 and tasks as `MO-NN`; neither numbering continues, and a decision is written as the rule itself in
-the document it belongs to.
+the code or governing document.
 
-The documents that define correct behaviour, in order of authority:
+The documents that define correct behaviour, in order of authority (code wins on any conflict):
 
 - `docs/CONSTITUTION.md`: the Mo Constitution — target workloads, explicit non-goals, the six
-  locked architectural decisions, verification architecture, and phased roadmap. Highest authority
-  for what Mo is and is not.
-- `docs/ROADMAP.md`: the single authoritative Master Roadmap — active phase, active milestone,
-  deliverables, deletions, and exit gates. Always check the active milestone before starting work
-  and update checkboxes as slices land.
-- `docs/reference/README.md`: the Mo Language Reference v0.1. It is embedded into the binary
-  (`mo guide --reference`) by `crates/mo-cli/build.rs`, as is `docs/agent-guide.md`.
-- `docs/design/architecture.md`: how the pure-Rust toolchain is built (crate boundaries and
-  testing strategy). `docs/design/bytecode.md` is the bytecode spec.
-- `docs/design/library.md`: where each library function is implemented.
-- `docs/design/sandbox-properties.md`: runtime security properties, threat model, and gaps.
+  locked architectural decisions, and verification architecture.
+- `docs/ROADMAP.md`: the single live Master Roadmap — active phase, deliverables, deletions, and
+  exit gates. Always check the active phase before starting work and update checkboxes as slices land.
+- `docs/reference/README.md`: the Mo Language Reference. Embedded into `mo` (`mo guide --reference`)
+  by `crates/mo-cli/build.rs`, alongside `docs/agent-guide.md` and `docs/agent-operations.md`.
+- `docs/design/library.md`: CI-enforced map of every primitive and host operation (`sh ci/library_map.sh`).
+- `docs/design/sandbox-properties.md`: runtime security properties, threat model, and known gaps.
 
 ## Governance Gate (Non-Negotiable)
 
@@ -70,8 +68,8 @@ ci/wait-for-results FILE [TIMEOUT]             # wait for a detached ci/check.sh
 ```
 
 - Warnings are errors (`cargo clippy --workspace --all-targets --all-features -- -D warnings`,
-  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`), and every crate uses
-  `#![forbid(unsafe_code)]` with `[lints] workspace = true`.
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`), all 17 non-JIT crates use
+  `#![forbid(unsafe_code)]`, and every crate uses `[lints] workspace = true`.
 - Locally, `ci/check.sh` skips checks whose optional tool is missing and says so in its summary;
   with `CI=1` a missing tool fails. A skip is not a pass.
 - The `drivers` group runs Python black-box checks against `target/release/mo`
@@ -96,9 +94,10 @@ A PR that changes a Mo program under `lib/`, `examples/` or `services/task-queue
 queue the program is `services/task-queue/queue-tests.mo`.
 
 The `nightly` GitHub Actions workflow checks `main` daily at 07:17 UTC and on manual dispatch,
-never on pull requests or pushes. It runs `rust`, `static`, `drivers`, `bench`, and `lean` with
-`CI=1` in parallel jobs, plus a rotating 1,000-seed Rust-VM-vs-Lean Core execution differential
-check (`ci/check_core_differential.py target/release/mo-fe`) and Core typechecker/printer check.
+never on pull requests or pushes. It runs `rust`, `static`, `drivers`, `bench`, `lean`, and
+`models` with `CI=1` in parallel jobs, plus a 1,000-seed VM-vs-JIT differential check
+(`ci/check_jit_differential.py target/release/mo-fe`) and a rotating 1,000-seed Rust-VM-vs-Lean
+Core differential check (`ci/check_core_differential.py target/release/mo-fe`).
 A red nightly is the next PR, before any feature.
 
 `main` requires no status check (only force-pushes are blocked). A PR gets one review and merges
@@ -145,18 +144,19 @@ the file counts. `2>&1` matters: the `failed:` lines naming each failed check go
 Pipeline: source → parser (`crates/mo-syntax`) → names, types and rule checks (`crates/mo-check`) →
 lowering to Mo Core and monomorphization (`crates/mo-lower`) → Core checker (`crates/mo-core`) →
 bytecode compiler with reference counting, borrowing and in-place reuse (`crates/mo-codegen`) →
-loader and verifier (`crates/mo-bytecode`) → VM (`crates/mo-vm`). The VM never sees source, syntax
-trees or Core.
+loader and verifier (`crates/mo-bytecode`) → VM (`crates/mo-vm`) or optional Cranelift JIT
+(`crates/mo-jit`). The VM and JIT never see source, syntax trees or Core.
 
-The workspace crates live under `crates/` (`mo-def`, `mo-base`, `mo-core`, `mo-syntax`, `mo-check`,
-`mo-lower`, `mo-codegen`, `mo-fe`, `mo-bytecode`, `mo-heap`, `mo-prim`, `mo-host`,
-`mo-vm`, `mo-test`, `mo-service`, `mo-upgrade`, `mo-cli`).
+The 18 workspace crates live under `crates/` (`mo-def`, `mo-base`, `mo-core`, `mo-syntax`,
+`mo-check`, `mo-lower`, `mo-codegen`, `mo-fe`, `mo-bytecode`, `mo-jit`, `mo-heap`, `mo-prim`,
+`mo-host`, `mo-vm`, `mo-test`, `mo-service`, `mo-upgrade`, `mo-cli`).
 
-Four shared contracts live in `crates/mo-def/defs/` (and are parsed at build time by `crates/mo-def/build.rs`); changing one means changing every side that reads it:
+Four shared contracts live in `crates/mo-def/defs/` (parsed at build time by `crates/mo-def/build.rs`);
+changing one means updating every side that reads it:
 
-- **Mo Core**: `formal/` (Lean, the reference evaluator), `crates/mo-def/defs/{core.h,ops.def}`,
-  and `crates/mo-core`, exchanged as text (`formal/TEXT.md`, `formal/TRANSLATION.md`).
-- **Bytecode**: `docs/design/bytecode.md`, `crates/mo-def/defs/opcodes.def`, and `crates/mo-bytecode`.
+- **Mo Core**: `formal/MoCore/` (Lean reference evaluator), `crates/mo-def/defs/{core.h,ops.def}`,
+  and `crates/mo-core`.
+- **Bytecode**: `crates/mo-def/defs/opcodes.def` and `crates/mo-bytecode`.
 - **Primitives**: `crates/mo-def/defs/prims.def`. Every line needs a row in `docs/design/library.md`
   (`sh ci/library_map.sh`).
 - **Capability operations**: `crates/mo-def/defs/hostops.def` and `crates/mo-host`. All
@@ -164,7 +164,8 @@ Four shared contracts live in `crates/mo-def/defs/` (and are parsed at build tim
 
 ## Rust rules (Adapted Tiger Style)
 
-- `#![forbid(unsafe_code)]` and `[lints] workspace = true` in every crate and binary entry point.
+- `#![forbid(unsafe_code)]` in all 17 non-JIT crates (`crates/mo-jit/src/trampoline.rs` is the sole
+  quarantined exception) and `[lints] workspace = true` in every crate.
 - Zero OpenSSL (`libssl`/`libcrypto`) and zero system `libsqlite3` dynamic linkage.
 - Every input, buffer, queue, and mailbox has a named limit in `crates/mo-def/defs/limits.h`.
   Compiler-input limits are diagnostics; runtime limits (stack, call depth, heap) are bug reports.
@@ -185,11 +186,11 @@ Four shared contracts live in `crates/mo-def/defs/` (and are parsed at build tim
 ## Tests
 
 - Unit and integration tests live in `crates/*/src/*test*.rs` and `crates/*/tests/*.rs`, including
-  `crates/mo-cli/tests/corpus_replay.rs` (replaying all 48 `fuzz/corpus/` seed directories) and
+  `crates/mo-cli/tests/corpus_replay.rs` (replaying `fuzz/corpus/` seed directories) and
   `crates/mo-cli/tests/confinement_tests.rs` (verifying Linux Landlock/Seccomp/rlimit/process-group
   confinement for `Command` and upgrade compile children).
 - Checker diagnostics are pinned by `tests/check/diagnostics/eNNNN` inputs with adjacent `.diag`
-  expectations (format in that folder's `README.md`). Nothing regenerates them; edit by hand.
+  expectations. Nothing regenerates them; edit by hand.
 - Every code in `crates/mo-def/defs/codes.h` needs a case in `tests/errors/` (exact `mo check`
   message, see its `README.md`) or a line in `tests/errors/unit.tsv`; `ci/check_errors.py` fails
   otherwise.
@@ -204,8 +205,8 @@ Four shared contracts live in `crates/mo-def/defs/` (and are parsed at build tim
 
 ## Workflow
 
-- Follow the phased roadmap in `docs/CONSTITUTION.md` and satisfy the Governance Gate before
-  implementing structural changes.
+- Follow the live phased roadmap in `docs/ROADMAP.md` (governed by `docs/CONSTITUTION.md`) and
+  satisfy the Governance Gate before implementing structural changes.
 - Every test must assert observable behavior and provide real value; audit and delete redundant or
   low-value tests as you work (target >= 85% coverage).
 - Every stdlib codec/parser Brick requires round-trip `promise`s plus negative-space fuzzing; every

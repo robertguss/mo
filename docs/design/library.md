@@ -2,14 +2,11 @@
 
 This is a map of Mo's core library: every function
 of reference section 14, and every operator that section 3 defines on a
-built-in type, with where it is implemented. It belongs to Architecture v0.1
-(`architecture.md`) and points into two of its contracts, `crates/mo-def/defs/prims.def`
-and `crates/mo-def/defs/hostops.def` (`bytecode.md` sections 6 and 7). `sh ci/library_map.sh`
+built-in type, with where it is implemented. It points into `crates/mo-def/defs/prims.def`
+and `crates/mo-def/defs/hostops.def`. `sh ci/library_map.sh`
 checks that this map and those two tables agree, and that each
 primitive's Core route exists in both Rust (`crates/mo-def/defs/ops.def`) and Lean's codec tables. Arithmetic
-instruction routes are checked too. The explicit lowering recipes and the
-two existing unmodeled quoted-text helpers are listed in
-`formal/TRANSLATION.md`; a new primitive without a Core route fails the check.
+instruction routes are checked too; a new primitive without a Core route fails the check.
 
 The runtime-owned store operations in the `STOREOP` section of `hostops.def`
 are not library functions. `LOAD` reads a snapshot and consecutive messages,
@@ -17,7 +14,7 @@ are not library functions. `LOAD` reads a snapshot and consecutive messages,
 covered log. `crates/mo-service/` implements all three for disk and in-memory SQLite.
 The separate `FAILUREOP` table names typed capture, listing, bounded metadata catalog, indexed pair lookup, export and summary operations. Capture atomically writes a diagnostic pair and retention changes, reporting committed, clean refusal or unsafe outcome; none changes recovery state.
 No handler receives the store capability, and no checker signature, Core form
-or bytecode operation exposes it. See [saved state](saved-state.md).
+or bytecode operation exposes it (`crates/mo-heap/src/saved.rs`, `crates/mo-service/src/store/`).
 
 The runtime-only `LISTENEROP` section of `hostops.def` is not a library family
 either. `NOW`, `WAIT`, `ACCEPT`, `READ`, `WRITE`, `AUTH`, `HALF_CLOSE` and `CLOSE`
@@ -34,19 +31,18 @@ The map prefixes their row IDs with `SIM_` to distinguish this family.
 The library is written in Mo wherever it can be. Rust
 implements only what Mo can't express or must be fast: arithmetic and
 conversions, text and byte operations, the basic list, map and set
-operations, and the capability operations (architecture section 7). Every
+operations, and the capability operations. Every
 function that takes a function as a parameter is Mo code in `lib/`, so Rust never
-calls back into Mo (`bytecode.md` section 6).
+calls back into Mo.
 
 Two facts settle most of the choices that rule leaves open:
 
 - **Order is Mo code.** The order of a record, a choice type, a tuple or a list
-  is a `compare` function that lowering generates (architecture 4.3,
-  `bytecode.md` section 8). So everything that sorts or picks the smallest
+  is a `compare` function that lowering generates. So everything that sorts or picks the smallest
   element is Mo code, `sort`, `min` and `max` as well as `sort_by`: a
   primitive would have to call `compare` back.
 - **Equality and hashing are not.** The VM compares and hashes any value
-  structurally, without running Mo code (`bytecode.md` section 8). So
+  structurally, without running Mo code. So
   `contains?`, `unique`, `to_set`, and the map and set operations, set algebra
   included, are primitives.
 
@@ -54,11 +50,11 @@ Two facts settle most of the choices that rule leaves open:
 
 | Where | Implemented as | The third column gives |
 | --- | --- | --- |
-| instruction | an instruction of `bytecode.md` section 4.4, on immediates | the instruction family, and the type it works at |
-| primitive | Rust in `crates/mo-prim/`, called by the `prim` instruction (`bytecode.md` 4.6) | its id in `crates/mo-def/defs/prims.def` |
-| host | a capability operation in `crates/mo-host/`, called by the `host` instruction (`bytecode.md` 7) | its id in `crates/mo-def/defs/hostops.def` |
-| generic | the VM's structural equality and hashing, driven by the type table (`bytecode.md` 8) | what runs it |
-| lowering | Core that lowering writes in place, or generates for each type (architecture 4.3) | what it becomes |
+| instruction | a VM bytecode instruction (`crates/mo-def/defs/opcodes.def`), on immediates | the instruction family, and the type it works at |
+| primitive | Rust in `crates/mo-prim/`, called by the `prim` instruction | its id in `crates/mo-def/defs/prims.def` |
+| host | a capability operation in `crates/mo-host/`, called by the `host` instruction | its id in `crates/mo-def/defs/hostops.def` |
+| generic | the VM's structural equality and hashing, driven by the type table | what runs it |
+| lowering | Core that `crates/mo-lower/` writes in place, or generates for each type | what it becomes |
 | Mo | Mo code in `lib/` | its file |
 
 The fourth column gives the reason for a choice that the rule doesn't make by
@@ -90,8 +86,8 @@ two rows in a section.
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
-| hashing, for map keys and set members | generic | the map and set primitives, with SipHash-1-3 (`bytecode.md` 8) | |
-| `x.compare(y)` (D232), the order `sort`, `sort_by`, `sort_by_desc`, `min` and `max` use, and `<` on tuples, lists, records and choice types | lowering | generated for each type with `Order`: the type's own `compare` where it has one; for the immediates of `bytecode.md` 4.4, `lt` and `eq`, except for `Float`, whose order is `cmp_float`, with not-a-number last; `Equal` for `Unit`; `Text.%compare`, `BigInt.%compare` and `Bytes.%compare`; tuples part by part from the left, lists element by element, records field by field and choice types case by case, in declaration order | the text forms and the order programs see are Mo functions, not VM operations (`bytecode.md` 8). Mo code in `lib/` orders with `compare`, not `<`, because `<` on floats follows IEEE 754 and leaves not-a-number unordered |
+| hashing, for map keys and set members | generic | the map and set primitives, with SipHash-1-3 | |
+| `x.compare(y)` (D232), the order `sort`, `sort_by`, `sort_by_desc`, `min` and `max` use, and `<` on tuples, lists, records and choice types | lowering | generated for each type with `Order`: the type's own `compare` where it has one; for immediate scalars, `lt` and `eq`, except for `Float`, whose order is `cmp_float`, with not-a-number last; `Equal` for `Unit`; `Text.%compare`, `BigInt.%compare` and `Bytes.%compare`; tuples part by part from the left, lists element by element, records field by field and choice types case by case, in declaration order | the text forms and the order programs see are Mo functions, not VM operations. Mo code in `lib/` orders with `compare`, not `<`, because `<` on floats follows IEEE 754 and leaves not-a-number unordered |
 | `to_text`, at a type without its own, and `#{x}` in a text | lowering | generated for each type with `Text`, in the form that looks like code (reference 9.2): from the built-in types' `to_text`, with `Text.%quoted` and `Char.%quoted` for texts and characters inside another value, joined with `Text.%concat` | as for `compare` |
 
 ## Bool
@@ -107,7 +103,7 @@ two rows in a section.
 
 ## Int
 
-`bytecode.md` 4.4: numeric functions other than the operators and generated
+Numeric functions other than the operators and generated
 `compare` are primitives.
 
 | Function | Where | Implemented by | Why |
@@ -157,7 +153,7 @@ two rows in a section.
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
-| `a + b` | primitive | `BIGINT_ADD` | `bytecode.md` 4.4's instructions take immediates, and a `BigInt` is a reference |
+| `a + b` | primitive | `BIGINT_ADD` | arithmetic instructions take immediates, and a `BigInt` is a reference |
 | `a - b` | primitive | `BIGINT_SUB` | as for `+` |
 | `a * b` | primitive | `BIGINT_MUL` | as for `+` |
 | `a / b` | primitive | `BIGINT_DIV` | as for `+` |
@@ -253,7 +249,7 @@ no functions, only tests that pin what reference section 14 says they do.
 | `"… #{x} …"`, interpolation | lowering | each part's text form, as `to_text` gives it, joined from the left with `Text.%concat` (architecture 4.3) | |
 | `Text.%concat` | primitive | `TEXT_CONCAT` | lowering's own, for interpolation. It consumes its left side, so a text built from the left reuses its memory, as `append` does |
 | `a == b`, `a != b` | generic | `equal`, and `not` for `!=`: equal when their bytes are | |
-| `a < b`, `a <= b`, `a > b`, `a >= b` | primitive | `TEXT_COMPARE`, by character code, then `eq` on the `Ordering` it gives | `bytecode.md` 4.4 compares only immediates |
+| `a < b`, `a <= b`, `a > b`, `a >= b` | primitive | `TEXT_COMPARE`, by character code, then `eq` on the `Ordering` it gives | comparison instructions compare only immediates |
 | `byte_count` | primitive | `TEXT_BYTE_COUNT` | |
 | `char_count` | primitive | `TEXT_CHAR_COUNT` | |
 | `empty?` | primitive | `TEXT_IS_EMPTY` | |
@@ -283,7 +279,7 @@ no functions, only tests that pin what reference section 14 says they do.
 | `Text.from_chars(chars)` | primitive | `TEXT_FROM_CHARS` | |
 | `to_text` | lowering | the text itself | |
 | `Text.%quoted` | primitive | `TEXT_QUOTED` | lowering's own: inside another value's text form, a text is quoted and escaped as in code (reference 9.2) |
-| `Text.%structural` | primitive | `TEXT_STRUCTURAL`: the VM's structural text form of a value of any type (`bytecode.md` 8) | lowering's own: `fail` gives both sides of a failed `==` or the value that didn't match a failed `is` (architecture 4.3), and those may have no `Text` ability, as `Bytes` and functions don't, or a `to_text` of their own that stops |
+| `Text.%structural` | primitive | `TEXT_STRUCTURAL`: the VM's structural text form of a value of any type | lowering's own: `fail` gives both sides of a failed `==` or the value that didn't match a failed `is`, and those may have no `Text` ability, as `Bytes` and functions don't, or a `to_text` of their own that stops |
 | `find(needle)` | primitive | `TEXT_FIND` | |
 | `rfind(needle)` | primitive | `TEXT_RFIND` | |
 | `split_once(separator)` | primitive | `TEXT_SPLIT_ONCE` | |
@@ -313,7 +309,7 @@ no functions, only tests that pin what reference section 14 says they do.
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
 | `a == b`, `a != b` | generic | `equal`, and `not` for `!=` | |
-| `a < b`, `a <= b`, `a > b`, `a >= b` | primitive | `BYTES_COMPARE`, byte by byte, then `eq` on the `Ordering` it gives | `bytecode.md` 4.4 compares only immediates |
+| `a < b`, `a <= b`, `a > b`, `a >= b` | primitive | `BYTES_COMPARE`, byte by byte, then `eq` on the `Ordering` it gives | comparison instructions compare only immediates |
 | `size` | primitive | `BYTES_SIZE` | |
 | `get(i)` | primitive | `BYTES_GET` | |
 | `decode_utf8` | primitive | `BYTES_DECODE_UTF8` | |
@@ -364,7 +360,7 @@ no functions, only tests that pin what reference section 14 says they do.
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
-| `a == b`, `a != b` | generic | `equal`, and `not` for `!=` | `bytecode.md` 4.4's `eq` doesn't take `unit` |
+| `a == b`, `a != b` | generic | `equal`, and `not` for `!=` | `eq` instruction doesn't take `unit` |
 | `a < b`, `a <= b`, `a > b`, `a >= b` | lowering | `false` for `<` and `>`, and `true` for `<=` and `>=`, once both sides are computed: the one value is equal to itself | |
 | `to_text` | lowering | `"Unit"` | |
 
@@ -476,7 +472,7 @@ against reference sections 3.8, 9.2 and 14. It has no functions; the operations 
 | --- | --- | --- | --- |
 | `a..b` | instruction | `make_range` | |
 | `for i in r` | lowering | a join point that counts from `range_start` while below `range_end`, so the counter never overflows (architecture 4.3) | |
-| `a == b`, `a != b` | generic | `equal`, and `not` for `!=`: equal when their ends are | `bytecode.md` 4.4's `eq` doesn't take `range` |
+| `a == b`, `a != b` | generic | `equal`, and `not` for `!=`: equal when their ends are | `eq` instruction doesn't take `range` |
 | `to_text` | lowering | `0..3`: the ends' `to_text`, from `range_start` and `range_end`, joined with `Text.%concat` | |
 | `to_list` | primitive | `RANGE_TO_LIST` | a conversion; it allocates its list once |
 | `contains?(n)` | primitive | `RANGE_CONTAINS` | Mo code can't read a range's ends |
@@ -621,9 +617,9 @@ spec code (reference 12.4).
 
 ## ReadFiles
 
-`ReadFiles` is a capability type of its own (`bytecode.md` 2.1), so its
+`ReadFiles` is a capability type of its own, so its
 operations have lines of their own in `hostops.def`. The host runs them with
-the same code as `Files`'s, on a handle marked read-only (`bytecode.md` 7).
+the same code as `Files`'s, on a handle marked read-only.
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |

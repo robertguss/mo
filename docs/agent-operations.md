@@ -30,7 +30,7 @@ Flight recording, time-travel debugging, chaos testing, and the live control pla
 
 `mo test --record DIR FILE.mo` writes a private `.motrace` for each failing test and shrunk promise counterexample. Run `mo rewind DIR/FILE-N.motrace` to inspect the failure, or `mo replay --to-test DIR/FILE-N.motrace` to print a regression test. Recordings made from Mo source include the loaded workspace modules, so rewind can open those traces after the original files move. Existing version 1 traces still use the original source paths.
 
-Use `mo mcp` over stdio for `mo_check`, `mo_diagnostics`, `mo_test`, `mo_diff`, `mo_replay`, `mo_fix`, and `mo_symbols`. Position tools `mo_type_at`, `mo_hover`, `mo_definition`, `mo_references`, and `mo_rename` take a `file`, a 1-based `line` and `column`, and an optional program `entry`. Rename returns edits for the caller to apply. `mo lsp` reads open buffers over stdio, offers completion and signature help, and supports hover, definition, references, symbols, rename, formatting, and quick fixes. Typed positions can remain available on incomplete source. An example still running after one second is reported as interrupted. See `editors/README.md` for editor setup.
+Use `mo mcp` over stdio for `mo_check`, `mo_diagnostics`, `mo_test`, `mo_diff`, `mo_replay`, `mo_fix`, and `mo_symbols`. Position tools `mo_type_at`, `mo_hover`, `mo_definition`, `mo_references`, and `mo_rename` take a `file`, a 1-based `line` and `column`, and an optional program `entry`. Rename returns edits for the caller to apply. `mo lsp` reads open buffers over stdio, offers completion and signature help, and supports hover, definition, references, symbols, rename, formatting, and quick fixes. Typed positions can remain available on incomplete source. An example still running after one second is reported as interrupted. See `README.md` for editor setup.
 
 `mo run --sandbox --unconfined` still supervises the child process and enforces its timeout, CPU limit, and VM heap limit on Unix. Linux also limits the child's address space. macOS does not support that address-space limit.
 
@@ -366,7 +366,7 @@ On this build, accept a remaining diagnostic only when Know this build names it:
 
 E1408 is also an expected build limitation when `mo run` targets a `durable actor` entry module. Use `mo serve` to run it. Use `Actor` in tests for scheduling and persistence, `Web.handle` / `Mcp.handle_json` / `HttpServer.fake()` for HTTP and MCP handlers, or test ordinary handlers directly for their value logic. `Actor` provides no networking or deployment.
 
-Where the reference says nothing, do not add a rule, and do not fill that silence from the architecture or from `formal/TRANSLATION.md`.
+Where the reference says nothing, do not add a rule, and do not fill that silence from compiler internals.
 
 Section 12 shows the form of a spec. When the task is a program, read section 11.2 for `main`'s result and the program's exit status.
 

@@ -250,8 +250,7 @@ def check_task(task, mo):
     data = meta(task)
     folder = here / task
     if not (folder / "SHA256SUMS").exists() or (folder / "SHA256SUMS").read_text() != sums(task):
-        problems.append("SHA256SUMS does not match its files; frozen tasks don't change "
-                        "(see bench/v0/README.md)")
+        problems.append("SHA256SUMS does not match its files; frozen tasks don't change")
     verdict, step, lines = grade(task, folder / "hidden/reference", mo)
     if verdict != "pass":
         problems.append(f"the reference: {describe(verdict, step)}")

@@ -128,8 +128,7 @@ def main():
         ok = True
         for tool in TOOLS:
             if (here / tool / "SHA256SUMS").read_text() != sums(tool):
-                print(f"FAIL {tool}/SHA256SUMS does not match its files; frozen tasks don't "
-                      f"change (see bench/tools/README.md)")
+                print(f"FAIL {tool}/SHA256SUMS does not match its files; frozen tasks don't change")
                 ok = False
             ok = grade(tool, reference(tool)) and ok
         return 0 if ok else 1

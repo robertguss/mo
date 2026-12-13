@@ -1,305 +1,205 @@
 # Mo Master Roadmap
 
-Single authoritative execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md) and
-enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
+Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md) and enforced by
+[AGENTS.md](../AGENTS.md).
 
-**Operating rules for every session and agent:**
-1. Work strictly in order. Do not start a later phase before the active milestone's exit gate passes.
-2. Any milestone marked `[GATE]` requires an approved plain-English design memo from Robert before
+**Operating rules:**
+1. Work strictly in order. Do not start a later phase before the active phase's exit gate passes.
+2. Any item marked `[GATE]` requires an approved plain-English design memo from Robert before
    writing code.
-3. The code is always the source of truth. Update checkboxes here as each slice lands; keep prose
-   minimal and delete stale docs and code comments rather than letting them rot.
+3. Each phase below gets its own deep-dive `/plan` before implementation begins.
+4. Code is the source of truth; delete stale docs and code comments rather than letting them rot.
+5. `crates/mo-def/defs/version.def` stays pre-1.0 (`0.9.5`). No `1.0` evaluation until Phases 0–4
+   pass and external services survive sustained real traffic.
 
 ---
 
 ## Current Position
 
-- **Active Phase:** Phase 7 — External Dogfood Hardening & Pre-1.0 Polish
-- **Active Milestone:** `7.2` Prelude Hygiene, Type Ergonomics & Single-Step Migrations `[GATE]`
-- **Next Required Action:** Review and approve the Milestone `7.2` Governance Gate design memo (`DF-003`, `DF-005`, `DF-012`, `DF-013`) before writing code (`crates/mo-def/defs/version.def` remains `0.9.5`; any `1.0` evaluation is deferred until after Phase 7 and sustained real-world stability).
+- **Active Phase:** Phase 0 — Security, Soundness & Truth Stop-Bleed
+- **Next Required Action:** Deep-dive `/plan` for Phase 0 before writing code.
+- **Completed Foundation (archived in git history):**
+  - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
+    and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
+    eliminated `*_raw` seams, added `mo kit`/`--recipe`/Layer 4 `mo.toml` ceilings, shipped
+    `mo statechart`/`mo diff` alarms/`mo bench`/`*_test.mo`/`--mutants --changed`, added multi-core
+    scheduler, two-version `CodeServer` hot code swap, and `crates/mo-jit` (Cranelift).
+  - **Milestone 7.1 (`#486`):** `Process.code_upgraded?` upgrade/sim separation, `Web.PubSub`/
+    `Web.JobPool`/`Supervisor` swap drain fixes, atomic `0600` SQLite DB creation, and initial
+    `mo serve --data DIR` root alignment (which surfaced the P8 `Command` escape addressed in
+    Phase 0 below).
 
-| Phase | Focus | Progress | Status |
-| --- | --- | --- | --- |
-| **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 4 / 4 | Done |
-| **Phase 2** | BEAM Process Runtime & VOPR Simulator | 3 / 3 | Done |
-| **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 3 / 3 | Done |
-| **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 2 / 2 | Done |
-| **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 4 / 4 | Done |
-| **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 4 / 4 | Done |
-| **Phase 7** | External Dogfood Hardening & Pre-1.0 Polish | 1 / 4 | In Progress |
-
----
-
-## Phase 1 — Clean House
-
-Remove dead weight, vestigial syntax, misleading docs, and comment clutter before building new
-foundations.
-
-- [x] **1.1 Evict Desktop GUI (`Display` / `crates/mo-gui`) `[GATE]`**
-  - **Delete:** `crates/mo-gui`, `lib/display.mo`, all 17 `DISPLAY_*` hostops in
-    `crates/mo-def/defs/hostops.def`, `Display` capability/types across `mo-check`/`mo-host`/`mo-bytecode`/`mo-vm`,
-    `mo install --app`, `--inspect-socket`, `experimental-gui` Cargo feature and GUI deps
-    (`winit`, `softbuffer`, `arboard`, `tiny-skia`, `cosmic-text`), `examples/desktop-counter.mo`,
-    and all `Display` entries in `docs/reference/README.md`, `docs/design/library.md`,
-    `docs/agent-guide.md`, `docs/design/sandbox-properties.md`, and `docs/design/architecture.md`.
-  - **Keep:** Binary `Files.File` handles and endian `Bytes` primitives.
-  - **Exit Gate:** `rg -i "mo-gui|mo_gui|DISPLAY_|experimental-gui|desktop-counter" crates/ lib/ Cargo.toml`
-    returns 0 GUI matches after excluding terminal width and diagnostic formatting;
-    `sh ci/library_map.sh` and the `rust`, `drivers`, and `static` checks pass.
-
-- [x] **1.2 Remove Vestigial `Simulation` and `service` Remnants `[GATE]`**
-  - **Delete:** Obsolete `Simulation` entries in `CAPABILITY_NAMES` and `BUILTIN_TYPES`
-    (`crates/mo-check/src/types.rs`) and any dead `service ... end` remnants not required by
-    `durable actor`.
-  - **Exit Gate:** `make -C grammar grammar` and `bash ci/check.sh rust drivers` pass.
-
-- [x] **1.3 Prune Archived Experiments, Stale Docs, and Code Comments**
-  - **Change:** Decouple `ci/check.sh`, `ci/check_offline.py`, and `ci/cli_promises.py` from
-    the archived experiments (moving the active regression fixtures into `ci/` and `tests/`), sync
-    remaining active specs (`docs/design/architecture.md`, `docs/design/saved-state.md`,
-    `docs/reference/README.md` `mo build` wording), strip inline code comments across `crates/` and
-    `lib/`, and add a CI check blocking new inline comments.
-  - **Delete:** The archived experiments and the pre-cleanup `v0.9.5` feature audit.
-  - **Exit Gate:** `mo run tools/linkcheck.mo`, `bash ci/check.sh rust drivers static`, and comment
-    hygiene check pass.
-
-- [x] **1.4 Test Suite Audit & Coverage Baseline**
-  - **Change:** Measure workspace Rust test coverage, audit existing tests to delete redundant or
-    implementation-coupled tests, and establish a `>= 85%` coverage baseline.
-  - **Exit Gate:** Reproducible coverage measurement `>= 85%`; `bash ci/check.sh rust` passes.
+| Phase | Focus | Status |
+| --- | --- | --- |
+| **Phases 1–6 & 7.1** | Core compiler, BEAM processes, `HttpServer`, stdlib, verification CLI, JIT | Done (in git) |
+| **Phase 0** | Security, Soundness & Truth Stop-Bleed | Active |
+| **Phase 1** | Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps | Pending |
+| **Phase 2** | Architectural Subtraction (~25k+ LOC of duplicate/dead layers) | Pending |
+| **Phase 3** | Honest JIT Tiering, Stdlib Performance & Verification Quality | Pending |
+| **Phase 4** | Dogfood DX Hardening (`7.2`–`7.3`) & Pre-1.0 Re-evaluation | Pending |
 
 ---
 
-## Phase 2 — BEAM Process Runtime & VOPR Simulator
+## Phase 0 — Security, Soundness & Truth Stop-Bleed
 
-Build Mo's core two-role concurrency architecture (`process` alongside `durable actor`) with fault
-isolation, capability confinement, and deterministic simulation.
+Close every confirmed sandbox escape, safe-API UB/abort hazard, and verification blind spot before
+any feature or DX work resumes.
 
-- [x] **2.1 Process Surface & Capability Confinement `[GATE]`**
-  - **Build:** `process` syntax and types (`Process`, `Pid`, `Mailbox`, `MonitorRef`), dynamic
-    `spawn` accepting only explicitly passed/attenuated capabilities, mandatory bounded mailbox
-    limits in `crates/mo-def/defs/limits.h`, mandatory deadlines on blocking receive/call, Bison
-    LR(1) grammar updates, and Lean Core updates.
-  - **Exit Gate:** `make -C grammar grammar`, `bash ci/check.sh rust lean`, and negative checker
-    tests proving ungranted capabilities cannot cross `spawn`.
+- [ ] **0.1 Close Sandbox & Host Capability Escapes `[GATE]`**
+  - **Fix P8 durable-store isolation (`mo serve --data DIR`):** Separate durable actor stores from
+    the application's `Command`/`Files` root (or refuse `Command` at `DIR` root, since Landlock and
+    Seatbelt cannot express negative exclusions). Make `is_reserved_service_store_path`
+    ASCII-case-insensitive (closing macOS APFS bypasses) and verify resolved `(st_dev, st_ino)`
+    against store files (closing in-root symlink bypasses).
+  - **Fail closed on `Command.run`:** Flip `require_confinement` to `true` in
+    `crates/mo-host/src/command.rs` unless explicitly opted out.
+  - **SSRF / DNS-rebinding defense:** Validate resolved `SocketAddr`s in `crates/mo-host/src/network.rs`
+    against loopback/private/link-local/IPv4-mapped-IPv6 ranges unless explicitly allowed, and
+    connect to the validated address.
+  - **Fix `mo run --sandbox`:** Call `Image::init_bounded` so `--max-work` bounds global
+    initializers, cap parent stdout/stderr capture bytes, and move untrusted compilation inside
+    the confined/rlimited boundary.
+  - **Harden SQLite, `--admin-socket`, and `lib/mcp.mo`:** Switch SQLite `eval_authorizer` to a
+    PRAGMA allowlist, drop `SQLITE_OPEN_MUTEX` before WAL retry sleeps, remove unsynchronized
+    process-global `umask` mutation in `crates/mo-service/src/listener/mod.rs`, and replace
+    `lib/mcp.mo`'s static zero-entropy `Mcp-Session-Id` with real `SecureRandom` sessions (or
+    remove the fake header check) and typed error enums.
 
-- [x] **2.2 Isolated-Heap Preemptive VM Scheduler, Links, Monitors & Supervisors `[GATE]`**
-  - **Build:** Per-process isolated heaps with deep-copy/immutable-share messaging (zero shared
-    mutable state), reduction-budget preemptive scheduler in `crates/mo-vm`, direct-style I/O inside
-    processes (zero `async`/`await` coloring), links, monitors, trap-exits, and OTP-style
-    supervisors (`one_for_one`, `one_for_all`, `rest_for_one`, restart budgets) in
-    `lib/supervisor.mo`.
-  - **Delete:** `Task`'s VM magic-string hook in `crates/mo-vm/src/task.rs`; reimplement
-    `lib/task.mo` (`Task.all`, `Task.race`, `Task.map_bounded`) in pure Mo on `process`.
-  - **Exit Gate:** Fault-isolation tests proving crashing/OOM processes never corrupt siblings;
-    supervisor restart-intensity tests; `rg "task\.mo" crates/mo-vm/` returns 0 matches.
+- [ ] **0.2 Close Bytecode, JIT & Live-Upgrade Soundness Holes**
+  - **Verified bytecode typestate:** Wrap `BytecodeFile` so `mo-vm` and `mo-jit` accept only
+    verified immutable bytecode (no safe-API UB from mutated `pub` fields).
+  - **Eliminate JIT `SIGABRT` on helper panic:** Switch `mo-jit` entry and `JitHelperTable` ABI
+    to `extern "C-unwind"` or remove panicking `expect`/`assert!`/indexing in `jit_runtime.rs`.
+  - **Verifier DoS & Layer 4 fixes:** Replace unbounded $O(N^2)$ fixpoints in
+    `crates/mo-bytecode/src/verify.rs` (`compute_type_capability_masks`, `stored_closure_captures`)
+    with work-budgeted worklists; check `Opcode::Sim` in `verify_module_capabilities`; resolve
+    scoped capability-capturing closures and `allow = ["ReadFiles"]` with `ReadFiles.open`
+    explicitly; check uncalled generic instantiations in `mo-check/src/ceilings.rs`.
+  - **Fix multi-actor upgrade split-brain:** Stop ignoring `peer.commit_staged_upgrade()` and
+    `start_prepared()` errors in `crates/mo-service/src/hybrid_serve.rs`.
 
-- [x] **2.3 Deterministic Seeded Scheduler & Mo VOPR (`mo test --sim` / `--chaos`)**
-  - **Build:** Single-seed deterministic scheduler in `crates/mo-vm` and `crates/mo-test` driving
-    processes and fake capabilities, injecting crashes at message boundaries, duplicate deliveries
-    (idempotency checks), out-of-order messages, and timer storms, shrinking failures to minimal
-    reproducible traces (`--seed`). Sync `models/` TLA+ specs with the scheduler and durable-actor
-    upgrade protocol and add a Rust-level VOPR scheduler simulator.
-  - **Exit Gate:** Identical `--seed` produces byte-identical traces; VOPR catches planted
-    race/idempotency defects and shrinks them; TLC passes on `models/`.
-
----
-
-## Phase 3 — Thin `HttpServer` Brick & Pure-Mo Web / Arvo
-
-Move web routing, OpenAPI, hubs, jobs, and Arvo out of the Rust compiler and into pure Mo on top of
-Phase 2 processes.
-
-- [x] **3.1 Thin Capability-Confined `HttpServer` Transport Brick `[GATE]`**
-  - **Build:** `HttpServer` capability in `crates/mo-def/defs/hostops.def`, `crates/mo-host`, and
-    `lib/http-server.mo`: HTTP/1.1, TLS (`rustls`), streaming bodies, RFC 6455 WebSocket framing,
-    SSE framing, named pool/timeout limits in `limits.h`, and a zero-socket in-memory
-    `HttpServer.fake()` for `mo test`.
-  - **Exit Gate:** Transport + `HttpServer.fake()` tests, `sh ci/library_map.sh`, and
-    `bash ci/check.sh rust drivers` pass.
-
-- [x] **3.2 `Json.schema[T]()` & Pure-Mo Web / OpenAPI / Jobs / MCP Core `[GATE]`**
-  - **Build:** Compiler-derived `Json.schema[T]()` (JSON Schema / OpenAPI 3.1 from Mo structs and
-    enums), pure-Mo router, middleware, exhaustive `case` error-to-status mapping, process-backed
-    WebSocket/SSE hubs, background job workers, and MCP-over-HTTP handlers.
-  - **Exit Gate:** Pure-Mo web app serves HTTP, WebSockets, SSE, OpenAPI 3.1 `/docs`, jobs, and MCP
-    tools, verified via zero-socket `mo test` and live loopback tests.
-
-- [x] **3.3 Delete `api ... end` Compiler DSL & Rust `mo-service` Web Sprawl `[GATE]`**
-  - **Delete:** `api ... end` syntax/checker/lowering (`crates/mo-check/src/apis.rs`,
-    `crates/mo-lower/src/apis.rs`), hardcoded Rust HTTP/WS/SSE/job code in `crates/mo-service`
-    (`api_server.rs`, `ws_hub`, `sse_broker`, `sse_relay`, `SpawnJob`), `lib/api.mo`, and `ApiTest`.
-    Scope `crates/mo-service` strictly to durable-actor storage, `--admin-socket`, and live upgrade
-    support.
-  - **Migrate:** Port `packages/arvo/`, `examples/arvo-starter/`, and `services/*` onto
-    `HttpServer` and Phase 2 processes in the same wave (no compatibility shims).
-  - **Exit Gate:** `apis.rs` removed from `mo-check` and `mo-lower`; all `packages/arvo/`,
-    `examples/`, and `services/` pass `mo test`; `bash ci/check.sh rust drivers static` passes.
+- [ ] **0.3 PR CI & Honest Verification Gates**
+  - **Add PR CI:** Create `.github/workflows/ci.yml` running `bash ci/check.sh rust static` plus
+    targeted `drivers` smoke on PRs and pushes.
+  - **Close silent CI holes:** Un-skip `ci/check_unicode16.py` and Bison-vs-`mo-syntax` grammar
+    parity (`check_grammar_corpus_parity`), rotate seeds in `nightly.yml` for
+    `ci/check_jit_differential.py`, and extend `ci/check_lean_axioms.sh` to audit every Lean proof
+    file (`Theorems.lean`, `Safety.lean`, `PrimSafety.lean`, `Check.lean`, `Fuel.lean`).
+  - **Fix fuzzing & test theater:** Rewire or delete the 19 misrouted `fuzz/corpus/` directories in
+    `crates/mo-cli/tests/corpus_replay.rs`, add real mutation/structure-aware fuzzing for
+    `mo-syntax`, `mo-bytecode`, `http_server`, and `lib/` codecs, and replace vacuous assertions in
+    `crates/mo-cli/tests/bench_tests.rs` (`L714-1441`) with focused behavioral tests.
+  - **Exit Gate:** Negative security tests prove all P0 escapes fail closed; PR CI runs green on a
+    PR; `corpus_replay` exercises real target subsystems; `ci/check_lean_axioms.sh` audits all proof
+    files; `bash ci/check.sh rust drivers static lean` passes.
 
 ---
 
-## Phase 4 — Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain
+## Phase 1 — Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps
 
-Harden the standard library to Tiger Style standards and build Mo's four-layer supply-chain defense.
+Make `HttpServer`, `Network`, and BEAM processes resilient under hostile concurrency and realistic
+server load.
 
-- [x] **4.1 Audit All `lib/` Bricks & Eliminate All `*_raw` Seams `[GATE]`**
-  - **Change:** Audit every `lib/*.mo` module and replace every remaining `*_raw` primitive and
-    hostop with typed `enum` error returns. Add round-trip `promise`s + negative-space fuzzing to
-    every codec/parser Brick and reference-model differential tests to every stateful collection
-    Brick.
-  - **Exit Gate:** `rg "_raw" crates/mo-def/defs/{prims,hostops}.def` returns 0 matches;
-    `sh ci/library_map.sh`, `cargo test --workspace`, and `mo test` across all stdlib suites pass.
-
-- [x] **4.2 Owned Kits, Spec Recipes & Capability-Jailed `mo.toml` `[GATE]`**
-  - **Build:**
-    - Owned Kit scaffolds (`mo kit`) for copy-into-repo app infrastructure (auth, sessions, admin,
-      Arvo starters).
-    - Spec Recipes (`mo check --recipe`) verifying locally generated implementations against shared
-      signatures, capability ceilings, `examples`, `promise`s, and `test`s.
-    - Enforced per-dependency `allow = [...]` ceilings in `mo.toml`, compiler, bytecode verifier,
-      and `mo diff`.
-    - Enforced Layer 0 invariant: zero build-time code execution, zero macros, zero install scripts.
-  - **Exit Gate:** Negative tests prove jailed dependencies fail when exceeding `allow = [...]`;
-    recipe conformance tests pass; `mo diff` alarms on widened dependency capabilities.
-
----
-
-## Phase 5 — Deterministic Verification Suite (`pstack` in Mo)
-
-Compile high-signal verification practices into deterministic `mo` compiler and CLI commands.
-
-- [x] **5.1 `mo statechart` on Real Mo Actors `[GATE]`**
-  - **Build:** Bounded state-space explorer over compiled Mo `actor` / `durable actor` bytecode
-    emitting a plain-English Mermaid statechart, flagging any `promise` violation with its shortest
-    real-code counterexample, and exporting regression tests via `--to-test`.
-  - **Exit Gate:** Verified on `job-queue`, `task-queue`, and intentionally broken actors with zero
-    model-vs-code drift.
-
-- [x] **5.2 `mo diff` Spec-Weakening Alarm & `mo test --receipt`**
-  - **Build:** Upgrade `mo diff` to alarm loudly on deleted/relaxed `promise`s, `forbids` anchors,
-    `examples`, `test`s, wire/JSON schema breaks, and widened capabilities, and auto-run
-    `mo rehearse` on durable state schema changes. Add machine-generated `mo test --receipt`.
-  - **Exit Gate:** Integration tests prove every spec-weakening edit triggers a loud `mo diff`
-    alarm and `mo test --receipt` reports exact verifiable run counts.
-
-- [x] **5.3 Anti-Lying `mo bench`**
-  - **Build:** Release-only `mo bench` enforcing alternating `A/B` runs (`>= 5` per side), median +
-    range overlap checks, black-box anti-DCE sink, output-equality and zero-error assertions, and
-    deterministic VM instruction / allocation / RC-reuse limiter counters.
-  - **Exit Gate:** Tests prove noisy, erroring, or dead-code-eliminated benchmarks fail or report
-    inconclusive.
-
-- [x] **5.4 Black-Box Boundary Tests & Diff-Scoped `--mutants`**
-  - **Build:** Public-surface tests (`*_test.mo` / `test public`) restricted to `expose`d APIs and
-    fake capabilities, plus `mo test --mutants --changed` scoping mutation checks to functions
-    modified since `HEAD`.
-  - **Exit Gate:** Negative tests confirm black-box tests cannot reach private helpers;
-    `--mutants --changed` kills unasserted mutations in seconds.
+- [ ] **1.1 Non-Blocking `epoll`/`kqueue` Reactor for `HttpServer` & `Network`**
+  - Replace the 32-thread blocking `IoPool` + 50 Hz `poll(2)` loop for sockets with a true
+    non-blocking reactor; reserve a bounded blocking pool strictly for `Sqlite`, `Files`, and
+    `Command`; enforce total write deadlines on HTTP/WS responses so 32 slow clients cannot starve
+    the server.
+- [ ] **1.2 Offload `Opcode::Sim` & Enforce Aggregate Memory Budgets**
+  - Suspend BEAM processes calling `durable actor` / `actor` (`Opcode::Sim`) with explicit
+    deadlines instead of blocking OS scheduler threads on `reply_rx.recv()`.
+  - Enforce aggregate process-tree heap budgets and charge queued mailbox `Vec<u8>` buffers against
+    `--max-heap` ceilings.
+- [ ] **1.3 Collapse Duplicated Schedulers**
+  - Unify single-core (`crates/mo-vm/src/scheduler/{mod,ops,http,mailbox}.rs`) and multi-core
+    (`crates/mo-vm/src/scheduler/multicore.rs`, 5.4k LOC) into one scheduler core parameterized by
+    execution driver (deterministic single-thread VOPR vs multi-worker).
+- [ ] **Exit Gate:** 64-connection Slowloris test leaves concurrent HTTP/SQLite traffic unaffected;
+  slow durable actor calls do not stall sibling processes; aggregate child+mailbox memory stops
+  cleanly at `--max-heap`; `bash ci/check.sh rust drivers` passes.
 
 ---
 
-## Phase 6 — Performance, Hot Code Swap, Cranelift & Pressure Testing
+## Phase 2 — Architectural Subtraction `[GATE]`
 
-Make Mo fast, live-upgradable across processes, and battle-tested before any `1.0` claim.
+Delete duplicated layers, surviving C-port fossils, and unnecessary maintenance surface (~25k+ LOC).
 
-- [x] **6.1 VM & Collection Hot-Path Optimization + Zero-`unsafe` Multi-Core Scheduler**
-  - **Build:** Optimize VM dispatch (`fast_exec` direct-indexed loop, superinstruction fusions, leaf-op fast paths) and persistent `List` / `Map` / `Set` / `Text` Perceus unique-owner hot paths, plus add a zero-`unsafe` thread-per-core work-stealing multi-core `Scheduler` (`--schedulers N`, `MO_LIMIT_SCHEDULER_WORKERS_MAX = 64`) keeping VOPR `--sim` single-threaded and deterministic.
-  - **Exit Gate:** Alternating `mo bench` + `bench/performance/compare_baselines.py` prove Mo beats Python 3 with non-overlapping ranges across all 4 workloads (`cold-start` 0.48x, `text-processing` 0.63x, `map-updates` 0.67x, `list-building` 0.82x), `--schedulers 1` vs `8` scales 5.74x with zero `unsafe`, and 1,000-seed Lean Core differential check passes.
-
-- [x] **6.2 Two-Version Bytecode Hot Code Swap for `process`es `[GATE]`**
-  - **Build:** Two-version `CodeServer` (`current` + `old`) across single-core and multi-core schedulers, capability-safe `Process.swap` / `Process.code_upgraded?` / `Process.SwapError` / `Process.CodeSwap` / `Process.CodePurged`, cross-generation wire schemas (`mo-heap::saved`), zero-drop `HttpListenerPool` handoff, non-blocking `mo push` drain + `--force-purge` (`MO_LIMIT_UPGRADE_DRAIN_MS`), and VOPR `--sim-code-swaps` fault injection/shrinking.
-  - **Exit Gate:** Single+multi-core `Process.swap` + all 4 `SwapError` tests, 1,000-seed VOPR `--sim-code-swaps` determinism + minimal shrink tests, and live `mo serve` + 3-push `HttpServer` + `Web.PubSub` + `durable actor` zero-drop soak & `--force-purge` tests pass alongside `drivers`, `static`, and `lean` gates.
-
-- [x] **6.3 Pure-Rust Cranelift Load-Time JIT Backend `[GATE]`**
-  - **Build:** `BeamAsm`-style pure-Rust Cranelift lowering from verified `MOBC` bytecode in isolated `crates/mo-jit` (quarantining `unsafe` to a 45-line `trampoline.rs` while all 17 other crates stay `#![forbid(unsafe_code)]`), keeping the bytecode VM as canonical oracle and preserving Perceus RC/reuse, exact instruction budgets, deterministic scheduling, two-version hot code swap, and rewind semantics.
-  - **Exit Gate:** 1,000-seed VM-vs-Cranelift differential suite passes with 0 divergences (`0/1000` Core seeds, `0/1` fixture, `0/187` runnable goldens), `bench/performance/check_jit.py` passes all 4 compute benchmarks (`>= 2×` non-overlapping: Fibonacci 27.49×, Float kernel 55.83×, Prime sieve 2.39×, State machine 2.92×) plus all 4 regression workloads (`list-building`, `map-updates`, `text-processing`, `cold-start < Python`), and `jit` is now the default production engine on `x86_64`/`aarch64`.
-
-- [x] **6.4 Real-World Pressure Testing & `1.0` Evaluation `[GATE]`**
-  - **Verify:** Build and run real applications across all three target domains (full-stack Arvo
-    web app `ci/check_pressure_arvo.py`, daily-driver CLI `tools/mopack/`, long-running living
-    stateful service `ci/check_pressure_service.py`), run 30-minute dedicated `exe.dev` soaks for
-    both Arvo (`101,920` HTTP, `16,703` SSE, `16,703` WS, `33,972` jobs, `6` live pushes, `0`
-    errors) and Task-Queue (`3,000` durable jobs, `81,193` stats RPCs, `SIGKILL` WAL recovery,
-    `v2`/`v3` migrations, `1,000`-seed VOPR chaos, `0` errors), run 4-axis cross-model `interrogate`
-    audits (fixing 18 confirmed P1/P2 audit findings + 4 Stage-5 production bugs including the
-    cross-generation durable-actor `MutatingReply` live-upgrade fix), hold `>= 85%` workspace line
-    coverage (`85.03%` lines / `86.65%` functions), and pass `CI=1 bash ci/check.sh` across all 6
-    groups (`rust`, `static`, `drivers`, `bench`, `lean`, `models`) plus 1,000-seed JIT differential
-    and `bench/performance/check_jit.py`.
-  - **Outcome:** All Stage 1–5 technical gates passed and merged (`#484`). External dogfooding
-    (`mo-links`, 21 modules deployed and live-upgraded on `exe.dev`) surfaced 14 concrete pre-1.0
-    findings (`DF-001`–`DF-014`); Robert explicitly deferred `1.0` (`version.def` remains `0.9.5`)
-    and opened Phase 7 to harden Mo against real external usage.
+- [ ] **2.1 Delete Hidden Third HTTP/MCP Stack (`runtime/` + `mo-service/src/protocol/`)**
+  - Remove `runtime/*.mo` (3.9k LOC) and `crates/mo-service/src/protocol/` (5.2k LOC, including the
+    2,060-line `receive_body` function); replace with a thin Rust JSON-RPC handler over the
+    mode-`0600` admin Unix socket reusing `mo-host` primitives.
+- [ ] **2.2 Retire Third Concurrency Runtime (`mo-vm/src/simulation.rs`)**
+  - Unify non-durable `actor` onto `process` (or one shared state-machine core with `durable actor`)
+    and delete the 4.2k-LOC `simulation.rs` OS-thread runtime plus all remaining `Simulation`
+    remnants across `mo-check`, `mo-bytecode`, and `formal/`.
+- [ ] **2.3 Single-Schema Tables & Compiler/CLI De-duplication**
+  - Generate primitive/hostop/stdlib signatures once from `mo-def` (replacing C-header parsing in
+    `mo-def/build.rs`, `crates/mo-def/defs/core.h`, and 6×–7× hand-duplicated tables across
+    `mo-check`, `mo-lower`, `mo-core`, `mo-codegen`, `mo-bytecode`).
+  - Stop running `mo_core::check_program_services` twice per compile; gate `mo-core/src/codec.rs`
+    behind a Cargo feature; trim `mo-fe` (3k LOC) to Core batch commands only; break up
+    `mo-cli/src/cli.rs`'s 101-field `Cli` struct and unify the 4 duplicate TOML parsers.
+- [ ] **2.4 Delete Dead Scripts, Duplicate Kits & Bloat**
+  - Delete `mo-test/src/strength.rs` (1.4k LOC), all 8 orphaned C-era scripts (`ci/check_host.py`,
+    `check_heap_numbers.py`, `formal/HeapFloatOracle.lean`, `check_primitives.py`,
+    `check_sha256.py`, `ci/orb/*`), stale `bench/performance/results.json`, the 3,030-LOC verbatim
+    copy between `kits/arvo-*` and `examples/arvo-starter/` (verify via `mo kit add` in CI), and
+    evicted `api_declaration` in `editors/tree-sitter-mo/grammar.js`.
+- [ ] **Exit Gate:** Net deletion >= 20k LOC; `bash ci/check.sh rust drivers static lean` passes
+  with `>= 85%` genuine line coverage.
 
 ---
 
-## Phase 7 — External Dogfood Hardening & Pre-1.0 Polish
+## Phase 3 — Honest JIT Tiering, Stdlib Performance & Verification Quality
 
-Resolve the real-world runtime, security, prelude, DX, and performance gaps exposed by external
-dogfooding (`mo-links`, `DF-001`–`DF-014`) and Phase 6.4 audits before revisiting any `1.0`
-readiness evaluation. Each milestone gets its own deep-dive implementation plan before execution.
+Fix real-world performance cliffs, stdlib algorithmic bugs, and shallow verification heuristics.
 
-- [x] **7.1 Live-Upgrade & Capability Root Correctness `[GATE]`**
-  - **Fix (`DF-014`):** Make `Process.code_upgraded?` distinguish real cross-generation upgrades
-    from single-generation VOPR `--sim-code-swaps`, harden `Web.PubSub` (`pubsub_start`) swap-error
-    cleanup, and make `Web.JobPool` (`job_pool_start`), `Supervisor` (`lib/web.mo`,
-    `lib/supervisor.mo`), and `kits/worker-pool` gracefully drain and exit on `Process.CodeSwap`
-    so consecutive `mo push` calls never stall with `E1415: old generation still pinned`.
-  - **Fix (`DF-009`):** Unify capability root directories under `mo serve --data DIR` so `Files`,
-    `ReadFiles`, `Command`, and `Sqlite` share a single consistent root (matching `mo serve --help`)
-    while protecting reserved durable-actor stores (`service.sqlite*`, `actors.sqlite*`, `actors/`)
-    across single-core, multi-core workers, and `Command.allow_read_path`.
-  - **Fix (`DF-002`):** Create newly opened SQLite databases atomically with mode `0o600` (with
-    SQLite propagating `0o600` onto `-wal`/`-shm` sidecars while preserving existing DB file
-    permissions) so apps never widen authority to `Command` (`chmod 600`) or suffer a TOCTOU window.
-  - **Exit Gate:** Two consecutive live `mo push` upgrades succeed with zero `--force-purge` over
-    `HttpServer` + `Web.PubSub` + `Web.JobPool` + `Supervisor`; integration test proves `mo serve
-    --data DIR` aligns `Sqlite`, `Files`, `ReadFiles`, and `Command` roots; `Sqlite.open` DB +
-    WAL/SHM sidecars are born `0600` atomically; `sh ci/library_map.sh` and `bash ci/check.sh rust
-    drivers static` pass.
+- [ ] **3.1 Tiered/Shared Cranelift JIT & Bounded RSS (`DF-010`)**
+  - Share `NativeCode` across HTTP scheduler and all durable actors (`1` compile per startup/`mo push`,
+    not `1 + N_actors`); drop `JITModule` metadata after finalization via custom
+    `JITMemoryProvider`; replace eager load-time full-opt Cranelift compilation with lazy/tiered
+    hot-function compilation (cutting ~20-module cold start from `~4.8s` to `< 1s` and keeping
+    CLI `--help` at VM speed); add direct unit tests in `crates/mo-jit`.
+- [ ] **3.2 Stdlib Hot-Path, Splitting & Brick Bar (`DF-004`)**
+  - Rewrite `lib/url.mo` and `lib/web.mo` (`escape_html`, pre-split routes, `Crypto.sha256` ETags,
+    `Map`-indexed `PubSub`) off O(n²) loops; delete `lib/http-server.mo`'s duplicate UTF-8
+    `percent_decode`; split 2,315-line `lib/web.mo` into `web.mo`, `pubsub.mo`, and `job-pool.mo`;
+    add missing `promise` suites (`http`, `http-server`, `websocket`, `mcp`, `cli`, `path`) and
+    differential tests (`list`).
+- [ ] **3.3 Upgrade `mo diff`, `mo statechart`, `mo lsp`, `mo deps` & Benchmarks**
+  - Fix `mo diff` (AST/Core comparison, fail-closed `forbids` splice, test-body assertion checks),
+    `mo statechart` (feed harvested state scalars into structs, include `now_us` in `seen_states`),
+    `mo test --receipt` (record `--chaos`, `code_swaps_injected`, `mo.lock`), `mo lsp` (single
+    typecheck, off-UI-thread examples, in-process formatting), and `mo deps` (`git` timeout +
+    recoverable staging).
+  - Equalize `bench/performance` Python/Node baselines (fair Unicode/byte ops, alternating trials,
+    20-module cold-start JIT check) and wire `check_jit.py` into nightly.
+  - Upgrade `ci/gen_core.py` (recursion, loops, broader primitives) and update
+    `models/ProcessScheduler.tla` (`CodeServer` hot swap + `CHECK_DEADLOCK TRUE`).
+- [ ] **Exit Gate:** `< 1s` cold-start JIT on 20+ modules, flat RSS across 10 `mo push` swaps,
+  unbounded `Url` promises `< 2s`, 1,000-seed rotating VM-vs-JIT differential passes, and
+  `bash ci/check.sh rust drivers static lean models` passes.
 
-- [ ] **7.2 Prelude Hygiene, Type Ergonomics & Single-Step Migrations `[GATE]`**
-  - **Fix (`DF-003`):** Remove unqualified `EntryKind` (`Link`, `File`, `Folder`, `Other`) and
-    `FileError` (`NotFound`, `Failed`, ...) variants from the global prelude, qualifying them
-    behind their type/module prefixes (matching `Network.*` and `Sqlite.*`) and migrating in-repo
-    callers in the same wave.
-  - **Fix (`DF-005`):** Default unconstrained diverging `if`/`case` statements (e.g., both branches
-    `return`) to `Unit` instead of raising spurious `E0054`.
-  - **Fix (`DF-012`):** Allow read-only actor `calls` handlers whose return type equals `state`
-    (distinguish timers by `every` rather than `E0101` return-type heuristics), and improve
-    `mo serve --data DIR` missing-directory ergonomics.
-  - **Fix (`DF-013`):** Support single-step durable schema migrations without breaking standalone
-    `mo check` / `mo test` on `use UpgradeOld` (e.g., `--migrate-file` or upgrade-only migration
-    blocks).
-  - **Exit Gate:** Negative and positive tests prove `struct Link` and `NotFound` compile cleanly in
-    user modules, diverging `if`/`else` returns type-check cleanly, read-only actor calls returning
-    state work, and a single-step `mo push --migrate` keeps the repo `mo check`/`mo test`-clean;
-    `make -C grammar grammar` and `bash ci/check.sh rust drivers static lean` pass.
+---
 
-- [ ] **7.3 External Project DX, CLI, Docs & Testing Polish**
-  - **Fix (`DF-001`, `DF-006`):** Optional `mo = ">=..."` version constraint and `[package] entry`
-    in `mo.toml` for zero-arg `mo check`/`mo test`; `mo format --check`; multi-kit `mo kit add`
-    suppressing already-installed dependency notes.
-  - **Fix (`DF-007`, `DF-011`):** Fix `mo doc --help` (`--list` text), stop silently truncating
-    `mo doc <Module>` at 12 symbols, attach parameter names to built-in primitives
-    (`HttpServer.open_fake`, `SseStream.write_event`, etc.), generate Reference §10.3's reserved
-    module list from the compiler table, align `Web.pubsub_stop` vs `Web.job_pool_stop`, and rename
-    `Simulation.restart` runtime bug text to `Actor.restart`.
-  - **Fix (`DF-004`, `DF-008`):** Include `E1404` promise timeouts in `mo test` summary totals,
-    add substring/suggestion matching in `mo test --only`, evaluate `test fn` fake-fixture helpers
-    (preserving `E0098` production isolation), and delete orphaned C-era `ci/check_host.py`.
-  - **Exit Gate:** CLI golden/integration tests cover every updated subcommand and diagnostic;
-    `bash ci/check.sh rust drivers static` passes.
+## Phase 4 — Dogfood DX Hardening (`7.2`–`7.3`) & Pre-1.0 Re-evaluation
 
-- [ ] **7.4 Cold-Start JIT, Pure-Mo `Url` Perf & Runtime Paydown**
-  - **Optimize (`DF-010`):** Cut cold-start `mo serve --engine jit` load-time Cranelift compilation
-    on multi-module (~20-module) apps from ~4.8s to `< 1s` via parallel/cached compilation or tiered
-    startup.
-  - **Optimize (`DF-004`):** Rewrite hot pure-Mo `Url` parsing/encoding loops on `BytesBuilder` so
-    200-trial unbounded `Text` promises stay well below the 2.0s `E1404` deadline.
-  - **Paydown (from `6.4`):** Investigate and bound Cranelift JIT RSS growth across repeated live
-    `mo push` swaps, and split oversized runtime modules (`crates/mo-vm/src/scheduler/multicore.rs`,
-    `crates/mo-vm/src/simulation.rs`, `crates/mo-service/src/protocol/server.rs`).
-  - **Exit Gate:** Reproducible alternating benchmarks confirm `< 1s` cold-start JIT on a 20+ module
-    app, unbounded `Url` promises finish comfortably under 2.0s, 1,000-seed VM-vs-JIT differential
-    passes with `0` divergences, and `bash ci/check.sh rust drivers static` passes.
+Resume the deferred `mo-links` external dogfood ergonomics on the hardened, slimmed architecture.
+
+- [ ] **4.1 Prelude Hygiene, Type Ergonomics & Single-Step Migrations (`7.2`) `[GATE]`**
+  - Qualify `EntryKind` (`Link`, `File`, `Folder`, `Other`) and `FileError` variants out of the
+    global prelude (`DF-003`); default unconstrained diverging `if`/`case` statements to `Unit`
+    (`DF-005`); allow read-only actor `calls` returning `state` and improve `mo serve --data DIR`
+    missing-directory errors (`DF-012`); support single-step durable migrations without breaking
+    standalone `mo check`/`mo test` (`DF-013`).
+- [ ] **4.2 External Project DX, CLI & Testing Polish (`7.3`)**
+  - Add optional `mo = ">=..."` version constraint and `[package] entry` in `mo.toml`,
+    `mo format --check`, and cleaner multi-kit `mo kit add` (`DF-001`, `DF-006`).
+  - Fix `mo doc --help` and remove 12-symbol truncation in `mo doc <Module>`, attach parameter
+    names to built-in primitives, generate Reference §10.3's reserved module list from the compiler
+    table, and align `Web.pubsub_stop` vs `Web.job_pool_stop` (`DF-007`, `DF-011`).
+  - Include `E1404` promise timeouts in `mo test` summaries, add substring/suggestion matching to
+    `mo test --only`, and evaluate `test fn` fake-fixture helpers (`DF-004`, `DF-008`).
+- [ ] **4.3 External Production Bar Check**
+  - Dogfood 2–3 real external services under live traffic and upgrades before opening any `1.0`
+    discussion.

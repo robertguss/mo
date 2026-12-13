@@ -2,7 +2,7 @@
 
 What the Mo toolchain guarantees about a program it loads and runs, where each guarantee is enforced, what evidence backs it, and what is explicitly outside scope. Following Wasmtime's security documentation style, every claim is stated as a numbered property with concrete enforcement points, evidence, and gaps.
 
-This document summarizes facts defined by [`bytecode.md`](bytecode.md) (verification rules), [`architecture.md`](architecture.md) (capabilities, execution, and testing), and the Rust host/confinement implementation (`crates/mo-host/`, `crates/mo-cli/src/sandbox_exec.rs`). Where prose and code disagree, the code wins.
+This document summarizes security guarantees enforced by `crates/mo-bytecode/`, `crates/mo-vm/`, `crates/mo-host/`, `crates/mo-service/`, and `crates/mo-cli/src/sandbox_exec.rs`. Where prose and code disagree, the code wins.
 
 ---
 
@@ -28,10 +28,10 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
 | --- | --- | --- |
 | **Safe Rust (`#![forbid(unsafe_code)]`)** | Compiler-enforced memory safety across all 17 non-JIT workspace crates (with `mo-jit` confining two `unsafe` blocks to its 45-line `trampoline.rs`); linkage audit forbids OpenSSL and system `libsqlite3`. | Every `cargo build` and `bash ci/check.sh rust` |
 | **Load-time verifier** | `crates/mo-bytecode/src/{read,validate,verify}.rs`: refuses malformed, ill-typed, ownership-invalid, or spec-leaking bytecode before execution. | Every image load |
-| **Workspace tests** | Rust unit and integration tests across `crates/*/src/*` and `crates/*/tests/*`, including 49-directory `fuzz/corpus/` replay (`corpus_replay.rs`), Linux Landlock/Seccomp/rlimit child confinement tests (`confinement_tests.rs`), and VM/verifier property and fuzz-smoke tests. | `bash ci/check.sh rust` |
+| **Workspace tests** | Rust unit and integration tests across `crates/*/src/*` and `crates/*/tests/*`, including `fuzz/corpus/` replay (`corpus_replay.rs`), Linux Landlock/Seccomp/rlimit child confinement tests (`confinement_tests.rs`), and VM/verifier property tests (`fuzz_tests.rs`). | `bash ci/check.sh rust` |
 | **Black-box drivers** | End-to-end tests of CLI, host confinement, live HTTP/TLS, SQLite, Command, services, upgrades, fetch, offline replay, and SIGKILL recovery. | `bash ci/check.sh drivers` |
-| **Lean 4 formal proofs** | Mechanized type-safety, saved-value round-trip, and replay-verdict theorems (`formal/`), plus Rust-vs-Lean Core differential tests. | `bash ci/check.sh lean` |
-| **TLA+ models** | Finite state-machine verification of export generations, failure capture, live upgrade swaps, and isolated-heap process scheduling/supervision with 19 negative controls (`models/`). | `bash ci/check.sh models` |
+| **Lean 4 formal proofs** | Mechanized type-safety proofs over pure sequential Mo Core + 28 modeled I/O ops (`formal/MoCore/`), plus standalone saved-value/verdict models (`Saved.lean`, `Verdict.lean`) and Rust-vs-Lean Core differential tests. | `bash ci/check.sh lean` |
+| **TLA+ models** | Finite state-machine models of export generations, failure capture, single-actor swaps, and basic 2-worker process supervision with 19 negative controls (`models/`). | `bash ci/check.sh models` |
 
 ---
 
@@ -41,7 +41,7 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
 
 *Every accepted bytecode image has every section count, table index, string offset, and constant within declared bounds (`crates/mo-def/defs/limits.h`), valid UTF-8 strings, and well-formed types and layouts.*
 
-- **Enforced by:** `crates/mo-bytecode/src/read.rs` and `validate.rs` (`bytecode.md` §9). Refusals report a specific error and byte offset.
+- **Enforced by:** `crates/mo-bytecode/src/read.rs` and `validate.rs`. Refusals report a specific error and byte offset.
 - **Evidence:** `crates/mo-bytecode` unit tests, binary/text round-trip tests, and corpus fuzz tests (`fuzz/corpus/`).
 - **Not covered:** Bounded corpus fuzzing does not formally prove reader completeness.
 
@@ -59,7 +59,7 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
 
 - **Enforced by:**
   1. `#![forbid(unsafe_code)]` across the entire `mo-heap` / `mo-vm` / `mo-prim` / `mo-host` runtime—preventing raw-pointer UAF, buffer overflows, and memory corruption by construction.
-  2. Ownership dataflow verification in `crates/mo-bytecode/src/verify.rs` (`bytecode.md` §§4.2, 9): tracks `Undefined`, `Value`, `Owned`, `Borrowed`, and reuse-token states across every block join and requires zero owned registers on `RET` and tail calls (`STOP`/`FAIL` discard the process heap whole).
+  2. Ownership dataflow verification in `crates/mo-bytecode/src/verify.rs`: tracks `Undefined`, `Value`, `Owned`, `Borrowed`, and reuse-token states across every block join and requires zero owned registers on `RET` and tail calls (`STOP`/`FAIL` discard the process heap whole).
 - **Evidence:** `crates/mo-bytecode` ownership verification tests, `crates/mo-heap` and `crates/mo-vm` Perceus reuse and leak-check tests (`fuzz_tests.rs`), and `ci/check.sh drivers`.
 - **Not covered:** Logic bugs in reference-count accounting can still manifest as safe runtime panics or budget errors rather than memory unsafety.
 
@@ -67,7 +67,7 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
 
 *Every `JUMP`, `BRANCH`, and `SWITCH` targets the start of an instruction within the same function; no path falls off the end; unreachable instructions are rejected.*
 
-- **Enforced by:** `crates/mo-bytecode/src/{validate.rs,verify.rs}` (`bytecode.md` §9).
+- **Enforced by:** `crates/mo-bytecode/src/{validate.rs,verify.rs}`.
 - **Evidence:** `crates/mo-bytecode` CFG verification tests and `crates/mo-vm` fuzz tests.
 - **Not covered:** Infinite loops are permitted by the verifier (see P9 for work bounds).
 
@@ -77,7 +77,7 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
 
 - **Enforced by:** Named ceilings in `crates/mo-def/defs/limits.h` (`MO_LIMIT_FUNCTION_REGISTER_BLOCKS`, `MO_LIMIT_VERIFY_WORK_PER_WORD`, `MO_LIMIT_VERIFY_BYTES_PER_WORD`), explicit worklists (no unbounded recursion), and linear-time ability and initialization summaries in `crates/mo-bytecode/src/verify.rs`.
 - **Evidence:** Verifier scaling regression tests in `crates/mo-bytecode` and `fuzz/corpus/`.
-- **Not covered:** Bounds are checked empirically and by unit tests rather than formally proved.
+- **Not covered:** Two fixpoint loops in `verify.rs` (`compute_type_capability_masks`, `stored_closure_captures`) currently lack explicit work budgets and can exhibit $O(N^2)$ verification time on crafted `.bc` images (tracked in Roadmap Phase 0.2).
 
 ### P6. Globals are initialized once in dependency order
 
@@ -100,7 +100,12 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
   - **Layer 4 — default-deny capability-jailed dependencies:** omitted `allow` in `mo.toml` defaults strictly to `allow = []` (pure only); transitive paths intersect ceilings unless fixed by the root `mo.toml`; `MOBC` v0.5 encodes each module's 64-bit `capability_mask` and `crates/mo-bytecode/src/verify.rs` refuses any function parameter, result, capture, register, global, exposed type, or transitive `HOST` instruction outside that mask; and `mo diff` alarms (`capability_widened`) whenever any dependency's `allow` ceiling expands.
   - `Sqlite.Database` installs a per-connection SQLite authorizer blocking `ATTACH`, `DETACH`, `VACUUM INTO`, `PRAGMA temp_store*`, and extension loading, keeping temporary storage in memory.
 - **Evidence:** `crates/mo-host`, `crates/mo-bytecode`, `crates/mo-upgrade`, `crates/mo-cli` (`package_ceiling_tests`, `package_git_tests`, `kit_and_recipe_tests`), and `crates/mo-vm` tests; `ci/check_network.py`, `ci/check_golden.py`, `ci/check_programs.py`.
-- **Not covered:** SQL statements inside an already-granted `Sqlite.Database` can still call SQLite built-ins such as `datetime('now')` or `random()` without `Clock` or `Random`. Under `Command.allow_loopback(net)`, Linux Landlock `NetPort` rules filter TCP destinations and binds by port number rather than IP address: a port already listening on loopback at child start can be connected on non-loopback interfaces on that same port, and when no port filter is given, ephemeral `bind(0)` plus `listen`/`accept` is permitted without IP filtering (port-narrowed loopback grants continue to block `bind`, `listen`, and `accept`).
+- **Not covered:**
+  - `Command.run` (`crates/mo-host/src/command.rs`) currently passes `require_confinement = false` and silently degrades to unconfined execution when OS confinement is unavailable (unlike `Command.start`, which fails closed; tracked in Roadmap Phase 0.1).
+  - `Network.allow_hosts` checks hostname string equality only; resolved IPs are not filtered against loopback/private/link-local addresses (SSRF / DNS rebinding; tracked in Roadmap Phase 0.1).
+  - `verify_module_capabilities` does not yet check `Opcode::Sim` or `CallClosure`/`TailCallClosure` (scoped capability-capturing closures), and `allow = ["ReadFiles"]` rejects `ReadFiles.open` because `Files.File` maps to `"Files"` (tracked in Roadmap Phase 0.2).
+  - SQLite's `eval_authorizer` defaults to `Allow` (allowing e.g. `PRAGMA cache_size` / `journal_mode = OFF`), and SQL statements can call `datetime('now')` or `random()` without `Clock` or `Random` (tracked in Roadmap Phase 0.1).
+  - Under `Command.allow_loopback(net)`, Linux Landlock `NetPort` rules filter TCP destinations and binds by port number rather than IP address.
 
 ### P8. File, SQLite, and Command capabilities cannot escape their granted directory
 
@@ -108,7 +113,10 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
 
 - **Enforced by:** Lexical path normalization plus kernel-enforced `openat2` with `RESOLVE_BENEATH` on Linux (falling back to component-by-component `openat` with `O_NOFOLLOW` and bounded link/step limits on other Unix hosts) in `crates/mo-host/`. `Sqlite.open` resolves parent directories through the same confined resolver, creates new database files atomically with mode `0600` (which SQLite propagates to `-wal`/`-shm` sidecars while preserving permissions on existing files), and verifies database and `-journal`/`-wal`/`-shm` sidecars with `O_NOFOLLOW`/`SQLITE_OPEN_NOFOLLOW`. Under `mo serve --data DIR`, `Files`, `ReadFiles`, `Command`, and `Sqlite` all share `DIR` as their unified root while refusing application access to reserved durable-actor stores (`service.sqlite*`, `actors.sqlite*`, and `actors/`) across single-core and multi-core worker hosts and `Command.allow_read_path`.
 - **Evidence:** `crates/mo-host` path-confinement, service-store protection, and hostile-symlink unit/integration tests (`real_files_confinement_symlinks_and_limits` and `protect_service_stores_blocks_files_readfiles_and_workers` in `crates/mo-host/src/lib.rs`, SQLite `0600` creation and Command escape tests in `crates/mo-host/src/slice1d_tests.rs`), `mo_serve_unifies_data_root_protects_actor_stores_and_creates_0600_sqlite` in `crates/mo-cli/tests/serve_hybrid_tests.rs`, and golden tests (`tests/golden/cap-files-within-escape/`, `tests/golden/cap-files-locks-readonly/`).
-- **Not covered:** Another process concurrently renaming an intermediate directory outside Mo during a lookup (directory-object authority, as in Capsicum/WASI/`cap-std`, rather than an atomic filesystem snapshot).
+- **Not covered (open P0 gaps tracked in Roadmap Phase 0.1):**
+  - Under `mo serve --data DIR`, granting `Command` currently exposes `DIR` read-write via Landlock/Seatbelt (which cannot express path exclusions), allowing a child process to read, symlink, or modify reserved durable-actor stores (`service.sqlite*`, `actors.sqlite*`, `actors/`).
+  - `is_reserved_service_store_path` checks exact lowercase ASCII lexical paths only, leaving case-insensitive macOS APFS (`Service.sqlite`) and in-root relative symlink bypasses open.
+  - Concurrent external processes renaming intermediate directories during a lookup remain outside P8.
 
 ### P9. Stack, call depth, and heap are bounded
 
@@ -116,7 +124,11 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
 
 - **Enforced by:** `mo-vm` stack/depth checks and `mo-heap` `HeapBudget` accounting. Service handlers, queries, and tests additionally enforce instruction budgets (`MO_LIMIT_SERVICE_WORK`, `--max-work`).
 - **Evidence:** `crates/mo-heap`, `crates/mo-vm`, `crates/mo-service`, and `ci/check_cli.py` limit tests.
-- **Not covered:** Default `mo run` enforces no wall-clock or instruction limit (halting is undecidable; embedders, services, `mo query`, and `mo run --sandbox` — which defaults to `MO_LIMIT_QUERY_WORK` unless `--max-work` is passed — set explicit work budgets).
+- **Not covered (open gaps tracked in Roadmap Phases 0–1):**
+  - Default `mo run` enforces no wall-clock or instruction limit.
+  - `mo run --sandbox` currently initializes globals with unbounded `Image::init` (bypassing `--max-work` until wall-clock kill), captures child stdout/stderr unboundedly in the parent, and compiles untrusted source before applying child confinement.
+  - Spawned BEAM processes each get independent heaps (up to `1024 × --max-heap`) and unbudgeted cross-process mailbox buffers (`Vec<u8>`) with no aggregate process-tree memory cap.
+  - `HttpServer` shares 32 blocking `IoPool` worker threads across all sockets/I/O, allowing 32 stalled connections (Slowloris) to starve the server.
 
 ### P10. Defects stop cleanly with isolated heaps
 
@@ -124,7 +136,7 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
 
 - **Enforced by:** `crates/mo-vm` stop handling and `mo-bytecode` readability replay; per-process isolated heaps in `mo-vm` (`HttpServer.accept_spawn` isolates every HTTP connection in its own process; durable actor handlers roll back uncommitted state and capture a bounded failure record).
 - **Evidence:** `crates/mo-vm` defect tests, `ci/check_offline.py`, `ci/check_offline_core.py`, and Lean 4 differential checks (`ci/check.sh lean`).
-- **Not covered:** Differential tests against Lean exercise pure and fake-capability Core programs, not live multi-threaded socket workloads.
+- **Not covered:** Differential tests against Lean exercise pure, acyclic, zero-capability Core programs, not live multi-threaded socket workloads. When `mo-jit` is enabled, `trampoline.rs` and `JitHelperTable` currently use `extern "C"` (so any panic in `jit_runtime.rs` aborts the whole OS process rather than isolating one actor; tracked in Roadmap Phase 0.2), and `BytecodeFile` exposes `pub` fields without a verified typestate wrapper.
 
 ### P11. Restored saved-state and export bytes are schema-validated before execution
 
@@ -159,12 +171,12 @@ Linux requires Landlock ABI 3 for filesystem confinement and ABI 4 for Command n
 
 ## Gaps
 
-These are explicitly not guaranteed today:
+These are explicitly not guaranteed today (open P0/P1 audit items are tracked in [ROADMAP.md](../ROADMAP.md)):
 
 1. **Bundled C dependency (SQLite) & Cranelift JIT.** While all 17 non-JIT Mo crates enforce `#![forbid(unsafe_code)]` (with `mo-jit` confining two `unsafe` blocks to its 45-line `trampoline.rs`) and link zero OpenSSL, SQLite itself is C code compiled into `rusqlite` (`bundled` feature), `ring` contains assembly/C cryptographic primitives, and `mo-jit` emits native machine code via Cranelift.
-2. **OS-level confinement applies at the child boundary.** Ordinary `mo run`, `mo test`, and the `mo serve` parent use Mo's capability boundary and safe-Rust runtime. A host without the required kernel facility refuses operations that require confinement.
-3. **No default CPU/time limit on `mo run`.** See P9.
-4. **Verified bytecode, not verified compiler.** A bug in `mo-check`, `mo-lower`, or `mo-codegen` can produce verified bytecode that miscompiles the source semantics (a correctness bug, not a sandbox escape); the Lean differential suite and golden corpus guard against this.
+2. **OS-level confinement applies at the child boundary.** Ordinary `mo run`, `mo test`, and the `mo serve` parent use Mo's capability boundary and safe-Rust runtime. `Command.run` currently fails open when OS confinement is absent (Roadmap Phase 0.1).
+3. **Open P0/P1 sandbox & availability bugs.** `Command` under `mo serve --data DIR` (P8), case-insensitive/symlink store-path checks (P8), missing SSRF/DNS-rebinding IP filters (P7), 32-connection `HttpServer` Slowloris starvation (P9), `mo run --sandbox` global-init/compile/stdout bounds (P9), static `Mcp-Session-Id` in `lib/mcp.mo`, and unsynchronized `umask` in `--admin-socket` creation are all open and tracked in Roadmap Phases 0–1.
+4. **Verified bytecode, not verified compiler.** A bug in `mo-check`, `mo-lower`, or `mo-codegen` can produce verified bytecode that miscompiles the source semantics; Lean proofs cover pure sequential Core + 28 modeled I/O ops only (120 of 148 `IoOp`s are unmodeled stop stubs).
 5. **Process-kill tests do not prove power-loss durability.** SIGKILL recovery drills validate crash consistency across process death with an intact OS page cache, not arbitrary disk firmware reordering.
 6. **Concurrent external filesystem mutations** are outside P8.
-7. **Inherited non-`O_CLOEXEC` parent file descriptors.** Mo opens its own SQLite, file, store, and Unix-socket descriptors with `O_CLOEXEC` (and explicitly closes store descriptors before spawning upgrade compilers), but under `#![forbid(unsafe_code)]` across all 17 non-JIT crates it does not invoke raw `close_range`/`fcntl` loops on arbitrary descriptors `>= 3` leaked into `mo` by an external parent shell or wrapper process.
+7. **Inherited non-`O_CLOEXEC` parent file descriptors.** Mo opens its own SQLite, file, store, and Unix-socket descriptors with `O_CLOEXEC`, but under `#![forbid(unsafe_code)]` does not invoke raw `close_range`/`fcntl` loops on arbitrary descriptors `>= 3` leaked by an external parent process.

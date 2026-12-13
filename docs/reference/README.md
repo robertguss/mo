@@ -1,7 +1,6 @@
-# Mo Language Reference, v0.9.5
+# Mo Language Reference
 
-**Version 0.1, approved on 12 October 2026.** This is core Mo, the language that later
-versions build services, live upgrades and approved intent on. It is written to
+**Pre-release (`0.9.5`).** This is the core Mo language specification, written to
 be read in full, by people and by agents, before writing Mo.
 
 Every rule has an example, and every code example parses with Mo's executable
@@ -2955,8 +2954,8 @@ and `mcp-service` ([Main](../../kits/mcp-service/main.mo)).
 
 ## 15. What comes later
 
-Live upgrades, including migrating saved state to a changed type, are tools
-(`docs/design/upgrades.md`) and change no rule in this reference. Demanding that
+Live upgrades, including migrating saved state to a changed type, are runtime tools
+(`crates/mo-upgrade/`, `crates/mo-service/`) and change no rule in this reference. Demanding that
 a function update its input in place (Phase 8); user-defined
 abilities (Phase 9). Phases 8 and 9 change no rule in this reference.
 

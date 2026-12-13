@@ -148,8 +148,8 @@ types, `examples`, `promise` + `allows`/`forbids` anchors + vacuity detection, `
    process scheduler and fake capabilities, injecting crashes at message boundaries, duplicate
    deliveries (idempotency checks), out-of-order messages, and timer storms, shrinking failures to
    the shortest message trace.
-5. **Black-box boundary tests & diff-scoped `--mutants`:** Public-surface tests (`*_test.mo` /
-   `test public`) that only see `expose`d APIs and fake capabilities, plus fast
+5. **Black-box boundary tests & diff-scoped `--mutants`:** Public-surface tests (`*_test.mo`)
+   that only see `expose`d APIs and fake capabilities, plus fast
    `mo test --mutants --changed` so "able to fail" runs in seconds on touched functions.
 
 **Stdlib Brick verification bar:** Every codec/parser Brick requires round-trip `promise`s plus
@@ -157,11 +157,10 @@ negative-space fuzzing; every stateful collection/data-structure Brick requires 
 against a simple reference model.
 
 #### Layer B — Verifying Mo's own Rust compiler and VM
-- Lean 4 Core ([formal/TEXT.md](../formal/TEXT.md)) + randomized Rust-VM-vs-Lean differential testing.
+- Lean 4 Core (`formal/MoCore/`) + randomized Rust-VM-vs-Lean differential testing.
 - Unambiguous LR(1) grammar check (`grammar/mo.y` via Bison).
-- Corpus replay (48+ fuzz seed directories) + structure-aware fuzzing.
-- Rust-level VOPR simulation for the BEAM scheduler + synced TLA+ `models/` (audited as Mermaid
-  charts via `pstack` `/statechart`).
+- Corpus replay (`fuzz/corpus/`) + structure-aware fuzzing (target bar tracked in `ROADMAP.md`).
+- Rust-level VOPR simulation for the BEAM scheduler + synced TLA+ `models/`.
 - High-value audited tests only (target >= 85% coverage; delete redundant or mock-heavy tests).
 
 #### Agent Workflow Layer (kept OUT of the compiler)
@@ -173,24 +172,7 @@ against a simple reference model.
 
 ## 3. Ordered Execution Roadmap
 
-Work executes in order, one verified slice at a time, with a design memo approved by Robert before
-each phase begins. Concrete milestones, deliverables, deletions, and exit gates are tracked in
-[ROADMAP.md](ROADMAP.md):
-
-1. **Phase 1 — Clean House:** Evict Desktop GUI (`crates/mo-gui`, `lib/display.mo`, 17 `DISPLAY_*`
-   hostops, `mo install --app`, `--inspect-socket`), remove vestigial `Simulation`/`service`
-   remnants, and fix inaccurate docs (`README.md`, `docs/ROADMAP.md`, `mo build` description).
-2. **Phase 2 — BEAM Process Runtime & VOPR:** Implement dynamic, capability-confined, supervised
-   `process`es, bounded mailboxes, deadlines, deterministic seeded scheduler, VOPR crash/idempotency
-   testing, and pure-Mo `Task` replacement.
-3. **Phase 3 — Thin `HttpServer` & Pure-Mo Web/Arvo:** Build capability-confined `HttpServer`
-   (HTTP/1.1 + TLS + streaming + WS + SSE + fake), remove `api ... end` compiler DSL and Rust
-   `mo-service` web sprawl, add `Json.schema[T]()`, and rebuild Arvo in pure Mo.
-4. **Phase 4 — Stdlib Audit, `*_raw` Elimination & Supply-Chain Tooling:** Audit all `lib/` Bricks,
-   retire all `*_raw` string-error seams, meet Brick verification standards, and add Owned Kits,
-   `mo check --recipe`, and capability-jailed `mo.toml`.
-5. **Phase 5 — Deterministic Verification Suite:** Ship `mo statechart`, `mo diff` spec-weakening
-   alarm and Trust Receipt, `mo bench`, black-box boundary tests, and diff-scoped `--mutants`.
-6. **Phase 6 — Performance & Pressure Testing:** Optimize VM and collections to comfortably beat
-   Python, add pure-Rust Cranelift backend (`BeamAsm`-style), pressure-test on real applications,
-   and only then evaluate `1.0`.
+Work executes in order, one verified slice at a time, with a deep-dive `/plan` before each phase
+and an approved plain-English design memo before any Governance Gate (`[GATE]`) change. Live
+phases, completed milestones, deletions, and exit gates are tracked solely in
+[ROADMAP.md](ROADMAP.md).

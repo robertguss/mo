@@ -340,7 +340,7 @@ step "Finite export, capture and swap models and negative controls"
 model_status=0
 python3 ci/check_models.py || model_status=$?
 if ((model_status == 77)); then
-	missing "Java or pinned TLC jar is not installed (see models/README.md)"
+	missing "Java or pinned TLC jar is not installed (see ci/check_models.py)"
 elif ((model_status != 0)); then
 	exit "$model_status"
 fi
