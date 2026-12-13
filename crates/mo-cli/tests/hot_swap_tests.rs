@@ -1733,6 +1733,7 @@ fn rewind_exits_nonzero_on_diverged_trace() -> TestResult<()> {
 }
 
 fn job_pool_upgrade_program(version: &str) -> String {
+    let workers = if version == "v1" { 1 } else { 4 };
     format!(
         r##"module Main
 use HttpServer
@@ -1802,10 +1803,13 @@ fn main(http: HttpServer, procs: Processes, clock: Clock, env: Env, audit: Audit
   pool = Web.job_pool_start[JobReq, (Audit, Clock)](
     procs,
     (audit, clock),
-    4,
+    {workers},
     fn(ctx, job)
       if job.slow
-        ctx.1.sleep(150.milliseconds)
+        while ctx.0.report.starts_with?("0|")
+          ctx.1.sleep(30.milliseconds)
+        end
+        ctx.1.sleep(125.milliseconds)
       end
       ctx.0.record_job("{version}:#{{job.id}}")
     end
@@ -1894,12 +1898,15 @@ fn run_live_three_gen_pool_and_supervisor_push(
     let port = wait_for_ready_port(&ready_file, &mut serve)?;
     let _ = wait_for_http_prefix(port, "/ver", "v1")?;
 
-    for i in 1..=6 {
-        let slow = if i == 6 { "1" } else { "0" };
-        let (st, body) = http_get_text(port, &format!("/enqueue?id={i}&slow={slow}"))?;
+    const BACKLOG: usize = 32;
+    let mut expected = Vec::new();
+    for i in 1..=BACKLOG {
+        let (st, body) = http_get_text(port, &format!("/enqueue?id={i}&slow=1"))?;
         assert_eq!(st, 200, "v1 enqueue {i} failed: {body}");
         assert_eq!(body, format!("queued:v1:{i}"));
+        expected.push(format!("v1:{i}"));
     }
+    assert_eq!(http_get_text(port, "/report")?, (200, "0|".to_string()));
 
     let push2 = Command::new(mo_bin())
         .args([
@@ -1929,13 +1936,29 @@ fn run_live_three_gen_pool_and_supervisor_push(
         .strip_prefix("queued:")
         .ok_or("missing queued prefix")?
         .to_string();
-    thread::sleep(Duration::from_millis(120));
+    expected.push(expected_handoff_tag);
 
     for i in 1..=6 {
         let slow = if i == 6 { "1" } else { "0" };
         let (st, body) = http_get_text(port, &format!("/enqueue?id={i}&slow={slow}"))?;
         assert_eq!(st, 200, "v2 enqueue {i} failed: {body}");
         assert_eq!(body, format!("queued:v2:{i}"));
+        expected.push(format!("v2:{i}"));
+    }
+
+    let deadline = Instant::now() + TIMEOUT;
+    let last = format!("v1:{BACKLOG}");
+    loop {
+        let (status, report) = http_get_text(port, "/report")?;
+        assert_eq!(status, 200);
+        if report.split(['|', ',']).any(|tag| tag == last) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "old pool did not drain: {report}"
+        );
+        thread::sleep(Duration::from_millis(50));
     }
 
     let push3 = Command::new(mo_bin())
@@ -1959,6 +1982,7 @@ fn run_live_three_gen_pool_and_supervisor_push(
         let (st, body) = http_get_text(port, &format!("/enqueue?id={i}&slow=0"))?;
         assert_eq!(st, 200, "v3 enqueue {i} failed: {body}");
         assert_eq!(body, format!("queued:v3:{i}"));
+        expected.push(format!("v3:{i}"));
     }
 
     let deadline = Instant::now() + TIMEOUT;
@@ -1973,7 +1997,7 @@ fn run_live_three_gen_pool_and_supervisor_push(
         };
         let stops: usize = stops_str.parse().unwrap_or(0);
         let jobs: Vec<&str> = jobs_str.split(',').filter(|s| !s.is_empty()).collect();
-        if stops >= 2 && jobs.len() >= 17 {
+        if stops >= 2 && jobs.len() >= expected.len() {
             break;
         }
         thread::sleep(Duration::from_millis(25));
@@ -1986,32 +2010,10 @@ fn run_live_three_gen_pool_and_supervisor_push(
         stops, 2,
         "both v1 and v2 supervisors must gracefully stop their workers: {final_report}"
     );
-    let jobs: Vec<&str> = jobs_str.split(',').filter(|s| !s.is_empty()).collect();
-    assert_eq!(
-        jobs.len(),
-        17,
-        "all 17 jobs across v1(6), handoff(1), v2(6), v3(4) must complete without loss: {final_report}"
-    );
-    assert!(
-        jobs.contains(&expected_handoff_tag.as_str()),
-        "missing handoff job {expected_handoff_tag} in {final_report}"
-    );
-    for i in 1..=6 {
-        assert!(
-            jobs.contains(&format!("v1:{i}").as_str()),
-            "missing v1:{i} in {final_report}"
-        );
-        assert!(
-            jobs.contains(&format!("v2:{i}").as_str()),
-            "missing v2:{i} in {final_report}"
-        );
-    }
-    for i in 1..=4 {
-        assert!(
-            jobs.contains(&format!("v3:{i}").as_str()),
-            "missing v3:{i} in {final_report}"
-        );
-    }
+    let mut jobs: Vec<&str> = jobs_str.split(',').collect();
+    jobs.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(jobs, expected, "lost or duplicate jobs: {final_report}");
 
     let exit = serve.terminate_and_wait()?;
     assert!(exit.success(), "mo serve should exit 0 on SIGTERM");

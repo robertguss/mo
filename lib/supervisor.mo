@@ -1,5 +1,5 @@
 module Supervisor
-expose Strategy(..), Restart(..), ChildSpec, Spec, Msg(..), child, spec, start
+expose Strategy(..), Restart(..), ChildSpec, Spec, Msg(..), child, spec, drain_on_upgrade, start
 use Process
 
 enum Strategy
@@ -26,6 +26,7 @@ struct Spec(C)
   max_restarts: Int
   within: Duration
   children: List(ChildSpec(C))
+  drain_until: Option(ProcessId)
 end
 
 enum Msg
@@ -50,7 +51,19 @@ end
 fn spec[C](strategy: Strategy, max_restarts: Int, within: Duration, children: List(ChildSpec(C))) : Spec(
   C
 )
-  Spec(strategy: strategy, max_restarts: max_restarts, within: within, children: children)
+  Spec(
+    strategy: strategy,
+    max_restarts: max_restarts,
+    within: within,
+    children: children,
+    drain_until: None
+  )
+end
+
+fn drain_on_upgrade[C](config: Spec(C), until: ProcessId) : Spec(C)
+  var next = config
+  next.drain_until = Some(until)
+  next
 end
 
 fn valid_spec[C](config: Spec(C)) : Bool
@@ -262,6 +275,16 @@ fn run_supervisor[C](
   inbox: Mailbox(Msg)
 ) : Unit
   ignore_result(inbox.trap_exits(true))
+  var drain_monitor: Option(MonitorRef) = None
+  if config.drain_until is Some(target)
+    case processes.monitor(inbox, target)
+      Ok(mon): drain_monitor = Some(mon)
+      Error(_):
+        ignore_result(boot_reply.send(Error(Process.Shutdown)))
+        inbox.close
+        return Unit
+    end
+  end
   self_id = processes.self_id
   max_retired = (config.children.size + 1) * 16
   var retired: List(ProcessId) = []
@@ -302,6 +325,7 @@ fn run_supervisor[C](
   end
   ignore_result(boot_reply.send(Ok(Unit)))
 
+  var upgrading = false
   var restart_count = 0
   var fallback_decays = 0
   var timers: Map(MonitorRef, ProcessId) = {}
@@ -321,7 +345,8 @@ fn run_supervisor[C](
       )
       Ok(Process.CodeSwap):
         if Process.code_upgraded?(processes)
-          running = false
+          upgrading = true
+          running = drain_monitor is Some(_)
         end
       Ok(Process.Exit(from: from, reason: reason)):
         if is_known_child(slots, from) or has_pid(retired, from) or (reason is Process.Normal)
@@ -330,7 +355,10 @@ fn run_supervisor[C](
           running = false
         end
       Ok(Process.Down(monitor: mon, reason: reason)):
-        if timers.has?(mon)
+        if drain_monitor == Some(mon)
+          drain_monitor = None
+          running = not upgrading
+        else if timers.has?(mon)
           timers = timers.remove(mon)
           if restart_count > 0
             restart_count -= 1
@@ -788,21 +816,17 @@ test "invalid specs, boot failure without caller kill, and reverse ordered shutd
   ignore_result(sup1.send(Shutdown))
 
   (log_pid, log_inbox) = Processes.open_mailbox[Text](processes, 4) or stop "log"
-  sup2 = start(
-    processes,
-    log_pid,
-    spec(
-      OneForOne,
-      2,
-      5.seconds,
-      [
-        child("first", Permanent, 2.seconds, test_trapping_first),
-        child("second", Permanent, 2.seconds, test_trapping_second)
-      ]
-    )
-  ) or
-    stop "start sup2"
-  ignore_result(sup2.send(Shutdown))
+  workers = spec(
+    OneForOne,
+    2,
+    5.seconds,
+    [
+      child("first", Permanent, 2.seconds, test_trapping_first),
+      child("second", Permanent, 2.seconds, test_trapping_second)
+    ]
+  )
+  sup2 = start(processes, log_pid, drain_on_upgrade(workers, log_pid.id)) or stop "start sup2"
+  assert sup2.send(Shutdown) == Ok(Unit)
   assert log_inbox.receive(5.seconds) == Ok("stopped:second")
   assert log_inbox.receive(5.seconds) == Ok("stopped:first")
   log_inbox.close

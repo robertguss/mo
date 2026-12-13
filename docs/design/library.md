@@ -924,7 +924,7 @@ opt-in and happens after parsing a complete response.
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
-| `child`, `spec`, `start` | Mo | `lib/supervisor.mo` | Pure-Mo OTP supervision trees (`OneForOne`, `OneForAll`, `RestForOne`) with restart intensity and bounded reverse-order shutdown |
+| `child`, `spec`, `drain_on_upgrade`, `start` | Mo | `lib/supervisor.mo` | Pure-Mo OTP supervision trees (`OneForOne`, `OneForAll`, `RestForOne`) with restart intensity and bounded reverse-order shutdown |
 
 ## Task
 

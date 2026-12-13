@@ -1883,7 +1883,8 @@ fn job_pool_start[Job, C](
     idx += 1
   end
   sup_spec = Supervisor.spec[JobWorkerCtx(Job, C)](Supervisor.OneForOne, 16, 10.seconds, children)
-  case Supervisor.start[JobWorkerCtx(Job, C)](processes, wctx, sup_spec)
+  draining = Supervisor.drain_on_upgrade(sup_spec, queue_pid.id)
+  case Supervisor.start[JobWorkerCtx(Job, C)](processes, wctx, draining)
     Ok(sup_pid): Ok(JobPool(queue: queue_pid, admission: admission_pid, supervisor: sup_pid))
     Error(err):
       ignore_http_res(admission_pid.send(StopAdmission))

@@ -2932,7 +2932,10 @@ Commands take up to 512 arguments and 1 MiB of argument bytes.
 stop_process helpers accept a typed Pid. **[Supervisor](../../lib/supervisor.mo)**,
 after `use Supervisor`, builds pure-Mo supervision trees (`OneForOne`,
 `OneForAll`, `RestForOne`) with `child`, `spec`, and `start(processes, context, spec)`.
-See section 11.4.
+By default a live upgrade starts child shutdown immediately. `Supervisor.drain_on_upgrade(spec, until)`
+returns a spec that keeps supervising children until the process identified by `until: ProcessId`
+exits. If it has already exited when the upgrade arrives, shutdown starts immediately.
+An explicit `Supervisor.Shutdown` still starts shutdown without waiting. See section 11.4.
 
 **[Task](../../lib/task.mo)**, after `use Task`, runs structured concurrent
 tasks on a `Processes` capability with a bounded lifetime. `Task.all` takes
@@ -2949,6 +2952,8 @@ and finish or are stopped before their caller returns. Tests pass
 **[HttpServer](../../lib/http-server.mo)**: capability-confined HTTP/1.1, TLS, streaming, SSE, and RFC 6455 WebSocket server transport. `HttpServer` is shareable across processes and narrows monotonically with `allow_bind(host, port)`. `HttpServer.listen(http, cfg)` binds a single-owner `HttpServer.Listener`; `listener.accept_spawn(processes, timeout, handler)` accepts one connection and spawns an isolated process owning `HttpServer.Exchange` (enforcing spawn-capture confinement on `handler`). `HttpServer.serve` and `HttpServer.start` / `HttpServer.shutdown` provide pure-Mo accept loops and graceful shutdown. `exchange` supports `request`, `respond`, `body_reader` (`HttpServer.BodyReader`), `start_stream` (`HttpServer.BodyWriter`), `start_sse` (`HttpServer.SseStream`), and `upgrade_ws` (`HttpServer.WebSocket`). Errors use `HttpServer.ServerError` (`BindDenied`, `AddressInUse`, `InvalidTls`, `TooManyConnections`, `BodyTooLarge`, `TimedOut`, `ProtocolError`, `AlreadyResponded`, `ConnectionClosed`, `IoError`) and WebSocket frames use `HttpServer.WsMessage` (`WsText`, `WsBytes`, `WsClosed`). In tests and promises, `HttpServer.fake()` runs the full HTTP/streaming/SSE/WebSocket lifecycle in memory via `open_fake` and `open_fake_ws` with zero sockets under both `mo test` and `mo test --sim`.
 
 **[Web](../../lib/web.mo)**, after `use Web`, provides a pure-Mo context-parameterized web layer on `HttpServer` and `Supervisor` with zero host operations: composable `Web.Router(C)` (`get`, `post`, `put`, `patch`, `delete`, `scope`, `:param` and `*tail` path params, typed path/query parsers, automatic `404` and `405` + `Allow`, `ws` and `sse` routes, `wrap` middleware, `Web.cors`, `ReadFiles`-confined `static_dir` with ETag/`304`/immutable caching, exhaustive error helpers, FastAPI-style `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json` capturing `Json.schema` with OpenAPI 3.1.0 `/openapi.json` + `/docs`, pure zero-socket `Web.handle`, and live `Web.start`/`Web.serve`), supervised `Web.PubSub(Msg)` with automatic dead-subscriber pruning via `Process.monitor`, and supervised ephemeral worker pools (`Web.job_pool_start`).
+During a live upgrade the old pool keeps its workers until its queue finishes draining.
+A stuck job can block the next push. A forced purge or process exit can discard unfinished jobs.
 `job_pool_stop(processes, pool)` attempts all three shutdown steps and returns `true`
 only if both the supervisor and admission sends succeed and the queue acknowledges
 shutdown within five seconds. Call `job_pool_drain` first to wait for accepted jobs to finish.
