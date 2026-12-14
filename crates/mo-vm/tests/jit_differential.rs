@@ -849,6 +849,10 @@ fn jit_helper_panic_unwinds_cleanly_without_abort() -> TestResult<()> {
     struct PanickingWriter;
 
     impl Write for PanickingWriter {
+        #[expect(
+            clippy::panic,
+            reason = "test writer intentionally panics inside JIT FFI helper"
+        )]
         fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
             panic!("host writer boom");
         }
@@ -937,7 +941,7 @@ fn jit_helper_panic_unwinds_cleanly_without_abort() -> TestResult<()> {
 
     let caught = catch_unwind(AssertUnwindSafe(|| process.call_main_counted(0, Some(100))));
     let Err(payload) = caught else {
-        panic!("panic in JIT FFI helper must unwind cleanly into Rust");
+        return Err("panic in JIT FFI helper must unwind cleanly into Rust".into());
     };
     let message = payload
         .downcast_ref::<&str>()
