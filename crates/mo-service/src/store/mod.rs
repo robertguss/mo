@@ -399,13 +399,41 @@ impl ServiceStore {
         let conn = match path {
             Some(p) => {
                 #[cfg(unix)]
-                let prev_mask = rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o077));
+                let created_here = if existed_before {
+                    false
+                } else {
+                    match rustix::fs::open(
+                        p,
+                        rustix::fs::OFlags::RDWR
+                            | rustix::fs::OFlags::CREATE
+                            | rustix::fs::OFlags::EXCL
+                            | rustix::fs::OFlags::CLOEXEC
+                            | rustix::fs::OFlags::NOFOLLOW,
+                        rustix::fs::Mode::from_bits_truncate(0o600),
+                    ) {
+                        Ok(fd) => {
+                            if rustix::fs::fchmod(&fd, rustix::fs::Mode::from_bits_truncate(0o600))
+                                .is_err()
+                            {
+                                drop(fd);
+                                let _ = std::fs::remove_file(p);
+                                release_store_slot();
+                                return Err(StoreStatus::Io);
+                            }
+                            drop(fd);
+                            true
+                        }
+                        Err(rustix::io::Errno::EXIST) => false,
+                        Err(_) => {
+                            release_store_slot();
+                            return Err(StoreStatus::Io);
+                        }
+                    }
+                };
                 let res = Connection::open_with_flags(p, flags);
                 #[cfg(unix)]
-                let _ = rustix::process::umask(prev_mask);
-                if res.is_ok() && !existed_before {
-                    #[cfg(unix)]
-                    let _ = rustix::fs::chmod(p, rustix::fs::Mode::from_bits_truncate(0o600));
+                if res.is_err() && created_here {
+                    let _ = std::fs::remove_file(p);
                 }
                 res
             }

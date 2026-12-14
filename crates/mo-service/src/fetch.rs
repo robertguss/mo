@@ -489,17 +489,19 @@ fn write_export_atomic_0600(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp_name = format!(".mo-fetch-{:016x}.tmp", u64::from_le_bytes(rnd));
     let tmp_path = parent.join(tmp_name);
 
-    let prev_mask = rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o077));
     let file_res = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(&tmp_path);
-    let _ = rustix::process::umask(prev_mask);
 
     let mut file = file_res.map_err(|e| format!("could not create temporary file: {e}"))?;
-    let _ = rustix::fs::fchmod(&file, rustix::fs::Mode::from_bits_truncate(0o600));
+    if let Err(e) = rustix::fs::fchmod(&file, rustix::fs::Mode::from_bits_truncate(0o600)) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("could not set permissions on export file: {e}"));
+    }
     if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = fs::remove_file(&tmp_path);

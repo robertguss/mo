@@ -208,11 +208,44 @@ pub fn bind_unix_socket(path: &Path) -> Result<UnixListener, ListenerStatus> {
         }
     }
 
-    let prev_mask = rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o177));
-    let bind_res = UnixListener::bind(path);
-    let _ = rustix::process::umask(prev_mask);
-    let unix = bind_res.map_err(|_| ListenerStatus::Io)?;
-    let _ = rustix::fs::chmod(path, rustix::fs::Mode::from_bits_truncate(0o600));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut rnd = [0u8; 4];
+    let _ = getrandom::fill(&mut rnd);
+    let tag = u32::from_le_bytes(rnd) & 0x00ff_ffff;
+    let stage_dir = parent.join(format!(".m{tag:06x}"));
+    let stage_sock = stage_dir.join("s");
+    if stage_sock.as_os_str().len() >= UNIX_PATH_LIMIT {
+        return Err(ListenerStatus::Config);
+    }
+
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(&stage_dir).map_err(|_| ListenerStatus::Io)?;
+    if rustix::fs::chmod(&stage_dir, rustix::fs::Mode::from_bits_truncate(0o700)).is_err() {
+        let _ = std::fs::remove_dir(&stage_dir);
+        return Err(ListenerStatus::Io);
+    }
+
+    let unix = match UnixListener::bind(&stage_sock) {
+        Ok(u) => u,
+        Err(_) => {
+            let _ = std::fs::remove_dir(&stage_dir);
+            return Err(ListenerStatus::Io);
+        }
+    };
+    if rustix::fs::chmod(&stage_sock, rustix::fs::Mode::from_bits_truncate(0o600)).is_err()
+        || std::fs::rename(&stage_sock, path).is_err()
+    {
+        drop(unix);
+        let _ = std::fs::remove_file(&stage_sock);
+        let _ = std::fs::remove_dir(&stage_dir);
+        return Err(ListenerStatus::Io);
+    }
+    let _ = std::fs::remove_dir(&stage_dir);
     unix.set_nonblocking(true).map_err(|_| ListenerStatus::Io)?;
     Ok(unix)
 }

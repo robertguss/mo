@@ -25,6 +25,40 @@ pub fn validate_actor_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn create_private_dir_all(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    loop {
+        match std::fs::symlink_metadata(cur) {
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
+                let Some(parent) = cur.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                    break;
+                };
+                cur = parent;
+            }
+            Err(err) => return Err(format!("could not inspect {}: {err}", cur.display())),
+        }
+    }
+    for path in missing.into_iter().rev() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&path) {
+            Ok(()) => {
+                rustix::fs::chmod(&path, rustix::fs::Mode::from_bits_truncate(0o700))
+                    .map_err(|e| format!("could not chmod {} to 0700: {e}", path.display()))?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(format!("could not create {}: {err}", path.display())),
+        }
+    }
+    Ok(())
+}
+
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     if let Ok(meta) = std::fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -35,17 +69,10 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
         }
     } else {
         #[cfg(unix)]
-        {
-            let prev = rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o077));
-            let res = std::fs::create_dir_all(dir);
-            let _ = rustix::process::umask(prev);
-            res.map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-        }
+        create_private_dir_all(dir)?;
         #[cfg(not(unix))]
-        {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-        }
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     }
 
     let meta = std::fs::symlink_metadata(dir)
