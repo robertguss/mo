@@ -2748,3 +2748,479 @@ fn process_swap_and_code_upgraded_verification_accepts_valid_and_rejects_malform
     );
     assert_reject(&b_bad, "host signature or capability");
 }
+
+#[test]
+fn linear_verifier_fixpoints_handle_large_reverse_chains_quickly() {
+    let mut b = BcBuilder::new();
+    let chain_len = 25_000u32;
+    for i in 0..chain_len {
+        b.add_list(i + 1);
+    }
+    let _console = b.add_cap(Capability::Console);
+    b.modules[0].types.push(crate::TypeExport {
+        ty: 0,
+        contents_exposed: false,
+    });
+    b.modules[0].capability_mask = 0;
+
+    let started = std::time::Instant::now();
+    assert_reject(&b, "module capability ceiling exceeded");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "reverse type chain took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn module_capability_mask_blocks_sim_escape_closure_escape_and_mutating_file_ops() {
+    {
+        let mut b = BcBuilder::new();
+        let unit = b.add_prim(TypeKind::Unit);
+        let int = b.add_prim(TypeKind::Int);
+        let time = b.add_prim(TypeKind::Time);
+        let clock = b.add_cap(Capability::Clock);
+        let sim = b.add_cap(Capability::Simulation);
+        let fn_clock = b.add_fn_type(vec![clock], time);
+        let dep_name = b.add_string("Dep");
+        b.modules.push(ModuleDef {
+            name: dep_name,
+            types: Vec::new(),
+            functions: Vec::new(),
+            globals: Vec::new(),
+            capability_mask: 0,
+        });
+
+        let env_clock = b.add_env_type(0);
+        let mut clock_code = Vec::new();
+        emit(
+            &mut clock_code,
+            Opcode::Host,
+            1,
+            &[2, HostOpId::ClockNow as u32, 0],
+        );
+        emit(&mut clock_code, Opcode::Drop, 0, &[0]);
+        emit(&mut clock_code, Opcode::Drop, 0, &[1]);
+        emit(&mut clock_code, Opcode::Ret, 0, &[2]);
+        let clock_fn = b.add_fn(
+            "use_clock",
+            FunctionKind::Closure,
+            false,
+            vec![(clock, ParamOwnership::Owned)],
+            time,
+            vec![],
+            vec![clock, env_clock, time],
+            clock_code,
+        );
+        b.add_layout(LayoutKind::Closure, fn_clock, NO_INDEX, clock_fn, vec![]);
+
+        let c_zero = b.add_const(int, ConstantValue::Immediate64(0i64.to_le_bytes()));
+        let mut start_code = Vec::new();
+        emit(&mut start_code, Opcode::MakeClosure, 0, &[0, clock_fn]);
+        emit(&mut start_code, Opcode::Drop, 0, &[0]);
+        emit(&mut start_code, Opcode::Const, 0, &[1, c_zero]);
+        emit(&mut start_code, Opcode::Ret, 0, &[1]);
+        let start_fn = b.add_fn(
+            "svc_start",
+            FunctionKind::Function,
+            false,
+            vec![],
+            int,
+            vec![],
+            vec![fn_clock, int],
+            start_code,
+        );
+
+        let c_unit = b.add_const(unit, ConstantValue::Immediate64([0u8; 8]));
+        let mut ping_code = Vec::new();
+        emit(&mut ping_code, Opcode::Const, 0, &[2, c_unit]);
+        emit(&mut ping_code, Opcode::Ret, 0, &[2]);
+        let ping_fn = b.add_fn(
+            "svc_ping",
+            FunctionKind::Function,
+            false,
+            vec![
+                (int, ParamOwnership::Owned),
+                (time, ParamOwnership::Owned),
+            ],
+            unit,
+            vec![],
+            vec![int, time, unit],
+            ping_code,
+        );
+
+        let c_t0 = b.add_const(time, ConstantValue::Immediate64(0i64.to_le_bytes()));
+        let mut dep_code = Vec::new();
+        emit(&mut dep_code, Opcode::Const, 0, &[1, c_t0]);
+        emit(
+            &mut dep_code,
+            Opcode::Sim,
+            1,
+            &[0, SimOpId::Start as u32, 0, 0, 1],
+        );
+        emit(&mut dep_code, Opcode::Drop, 0, &[0]);
+        emit(&mut dep_code, Opcode::Const, 0, &[2, c_unit]);
+        emit(&mut dep_code, Opcode::Ret, 0, &[2]);
+        let dep_fn = b.add_fn(
+            "dep_sim",
+            FunctionKind::Test,
+            true,
+            vec![],
+            unit,
+            vec![],
+            vec![sim, time, unit],
+            dep_code,
+        );
+        b.functions[dep_fn as usize].module = 1;
+        b.modules[0].functions.retain(|&f| f != dep_fn);
+        b.modules[1].functions.push(dep_fn);
+
+        let token_env = b.add_string("SVC_TOKEN");
+        let ping_name = b.add_string("ping");
+        let desc = b.add_string("");
+        let fn_count = b.functions.len();
+        let types = crate::types::TypeTable::finish(b.types, b.layouts).expect("type table");
+        let mut raw = crate::BytecodeFile {
+            header: crate::Header {
+                magic: BYTECODE_MAGIC,
+                major: BYTECODE_MAJOR,
+                minor: BYTECODE_MINOR,
+                flags: BYTECODE_FLAGS_NONE,
+                checksum: 0,
+            },
+            program_checksum: 0,
+            strings: b.strings,
+            types,
+            constants: b.constants,
+            globals: b.globals,
+            init: b.init,
+            functions: b.functions,
+            code_offsets: vec![0; fn_count],
+            modules: b.modules,
+            files: b.files,
+            debug: b.debug,
+            services: vec![crate::ServiceDef {
+                module: 0,
+                state_type: int,
+                start: start_fn,
+                token_env,
+                tools: vec![crate::ServiceTool {
+                    name: ping_name,
+                    function: ping_fn,
+                    read_only: true,
+                    argument_types: Vec::new(),
+                    result_type: unit,
+                    description: desc,
+                    argument_names: Vec::new(),
+                }],
+                timers: Vec::new(),
+                shapes: Vec::new(),
+            }],
+        };
+        let err = crate::verify_file(&raw)
+            .expect_err("Opcode::Sim into host-using actor must fail pure module ceiling");
+        assert!(
+            err.reason.contains("module capability ceiling exceeded"),
+            "unexpected error: {err}"
+        );
+        raw.modules[1].capability_mask = Capability::allow_list_to_mask(&["Clock"]);
+        crate::verify_file(&raw)
+            .expect("Opcode::Sim passes once Clock capability is allowed");
+    }
+
+    {
+        let mut b = BcBuilder::new();
+        let int = b.add_prim(TypeKind::Int);
+        let console = b.add_cap(Capability::Console);
+        let fn_ty = b.add_fn_type(vec![int], int);
+        let dep_name = b.add_string("Dep");
+        b.modules.push(ModuleDef {
+            name: dep_name,
+            types: Vec::new(),
+            functions: Vec::new(),
+            globals: Vec::new(),
+            capability_mask: 0,
+        });
+        let lib_name = b.add_string("Stdlib");
+        b.modules.push(ModuleDef {
+            name: lib_name,
+            types: Vec::new(),
+            functions: Vec::new(),
+            globals: Vec::new(),
+            capability_mask: crate::CAPABILITY_MASK_ALL,
+        });
+
+        let env_cap = b.add_env_type(0);
+        let mut cap_clos_code = Vec::new();
+        emit(&mut cap_clos_code, Opcode::Drop, 0, &[1]);
+        emit(&mut cap_clos_code, Opcode::Ret, 0, &[0]);
+        let cap_clos = b.add_fn(
+            "cap_clos",
+            FunctionKind::Closure,
+            false,
+            vec![(int, ParamOwnership::Owned)],
+            int,
+            vec![console],
+            vec![int, env_cap],
+            cap_clos_code,
+        );
+        b.add_layout(LayoutKind::Closure, fn_ty, NO_INDEX, cap_clos, vec![console]);
+
+        let env_pure = b.add_env_type(1);
+        let mut pure_clos_code = Vec::new();
+        emit(&mut pure_clos_code, Opcode::Drop, 0, &[1]);
+        emit(&mut pure_clos_code, Opcode::Ret, 0, &[0]);
+        let pure_clos = b.add_fn(
+            "pure_clos",
+            FunctionKind::Closure,
+            false,
+            vec![(int, ParamOwnership::Owned)],
+            int,
+            vec![],
+            vec![int, env_pure],
+            pure_clos_code,
+        );
+        b.add_layout(LayoutKind::Closure, fn_ty, NO_INDEX, pure_clos, vec![]);
+
+        let mut apply_lib_code = Vec::new();
+        emit(&mut apply_lib_code, Opcode::CallClosure, 1, &[2, 0, 1]);
+        emit(&mut apply_lib_code, Opcode::Ret, 0, &[2]);
+        let apply_lib = b.add_fn(
+            "apply_lib",
+            FunctionKind::Function,
+            false,
+            vec![
+                (fn_ty, ParamOwnership::Owned),
+                (int, ParamOwnership::Owned),
+            ],
+            int,
+            vec![],
+            vec![fn_ty, int, int],
+            apply_lib_code,
+        );
+        b.functions[apply_lib as usize].module = 2;
+        b.modules[0].functions.retain(|&f| f != apply_lib);
+        b.modules[2].functions.push(apply_lib);
+
+        let mut apply_dep_code = Vec::new();
+        emit(&mut apply_dep_code, Opcode::CallClosure, 1, &[2, 0, 1]);
+        emit(&mut apply_dep_code, Opcode::Ret, 0, &[2]);
+        let apply_dep = b.add_fn(
+            "apply_dep",
+            FunctionKind::Function,
+            false,
+            vec![
+                (fn_ty, ParamOwnership::Owned),
+                (int, ParamOwnership::Owned),
+            ],
+            int,
+            vec![],
+            vec![fn_ty, int, int],
+            apply_dep_code,
+        );
+        b.functions[apply_dep as usize].module = 1;
+        b.modules[0].functions.retain(|&f| f != apply_dep);
+        b.modules[1].functions.push(apply_dep);
+
+        let mut dep_uses_lib_code = Vec::new();
+        emit(&mut dep_uses_lib_code, Opcode::MakeClosure, 0, &[1, pure_clos]);
+        emit(
+            &mut dep_uses_lib_code,
+            Opcode::Call,
+            2,
+            &[2, apply_lib, 1, 0],
+        );
+        emit(&mut dep_uses_lib_code, Opcode::Ret, 0, &[2]);
+        let dep_uses_lib = b.add_fn(
+            "dep_uses_lib",
+            FunctionKind::Function,
+            false,
+            vec![(int, ParamOwnership::Owned)],
+            int,
+            vec![],
+            vec![int, fn_ty, int],
+            dep_uses_lib_code,
+        );
+        b.functions[dep_uses_lib as usize].module = 1;
+        b.modules[0].functions.retain(|&f| f != dep_uses_lib);
+        b.modules[1].functions.push(dep_uses_lib);
+
+        let mut root_lib_code = Vec::new();
+        emit(
+            &mut root_lib_code,
+            Opcode::MakeClosure,
+            1,
+            &[2, cap_clos, 0],
+        );
+        emit(
+            &mut root_lib_code,
+            Opcode::Call,
+            2,
+            &[3, apply_lib, 2, 1],
+        );
+        emit(&mut root_lib_code, Opcode::Ret, 0, &[3]);
+        b.add_fn(
+            "root_to_lib",
+            FunctionKind::Function,
+            false,
+            vec![
+                (console, ParamOwnership::Owned),
+                (int, ParamOwnership::Owned),
+            ],
+            int,
+            vec![],
+            vec![console, int, fn_ty, int],
+            root_lib_code,
+        );
+
+        b.load_checked()
+            .expect("shared stdlib apply with root capability closure and dep pure closure must pass");
+
+        let mut root_dep_code = Vec::new();
+        emit(
+            &mut root_dep_code,
+            Opcode::MakeClosure,
+            1,
+            &[2, cap_clos, 0],
+        );
+        emit(
+            &mut root_dep_code,
+            Opcode::Call,
+            2,
+            &[3, apply_dep, 2, 1],
+        );
+        emit(&mut root_dep_code, Opcode::Ret, 0, &[3]);
+        b.add_fn(
+            "root_to_dep",
+            FunctionKind::Function,
+            false,
+            vec![
+                (console, ParamOwnership::Owned),
+                (int, ParamOwnership::Owned),
+            ],
+            int,
+            vec![],
+            vec![console, int, fn_ty, int],
+            root_dep_code,
+        );
+        assert_reject(&b, "module capability ceiling exceeded");
+    }
+
+    {
+        let build_file_op = |op: HostOpId, allow: &[&str]| -> BcBuilder {
+            let mut b = BcBuilder::new();
+            let file_cap = b.add_cap(Capability::File);
+            let int = b.add_prim(TypeKind::Int);
+            let text = b.add_prim(TypeKind::Text);
+            let bytes = b.add_prim(TypeKind::Bytes);
+            let unit = b.add_prim(TypeKind::Unit);
+            let file_err = b.add_choice(
+                "FileError",
+                &[
+                    ("NotFound", vec![(Some("path"), text)]),
+                    ("NotAllowed", vec![(Some("path"), text)]),
+                    ("NotText", vec![(Some("path"), text)]),
+                    ("Failed", vec![(Some("path"), text), (Some("reason"), text)]),
+                ],
+            );
+            b.add_layout(LayoutKind::Case, file_err, 3, NO_INDEX, vec![text, text]);
+            let res_ok_ty = match op {
+                HostOpId::FilesReadAt => bytes,
+                _ => unit,
+            };
+            let res_ty = b.add_choice(
+                "Result",
+                &[
+                    ("Ok", vec![(None, res_ok_ty)]),
+                    ("Error", vec![(None, file_err)]),
+                ],
+            );
+            b.add_layout(LayoutKind::Case, res_ty, 1, NO_INDEX, vec![file_err]);
+
+            let (params, regs, code) = match op {
+                HostOpId::FilesReadAt => {
+                    let mut c = Vec::new();
+                    emit(&mut c, Opcode::Host, 3, &[3, op as u32, 0, 1, 2]);
+                    emit(&mut c, Opcode::Ret, 0, &[3]);
+                    (
+                        vec![
+                            (file_cap, ParamOwnership::Borrowed),
+                            (int, ParamOwnership::Owned),
+                            (int, ParamOwnership::Owned),
+                        ],
+                        vec![file_cap, int, int, res_ty],
+                        c,
+                    )
+                }
+                HostOpId::FilesWriteAt => {
+                    let mut c = Vec::new();
+                    emit(&mut c, Opcode::Host, 3, &[3, op as u32, 0, 1, 2]);
+                    emit(&mut c, Opcode::Ret, 0, &[3]);
+                    (
+                        vec![
+                            (file_cap, ParamOwnership::Borrowed),
+                            (int, ParamOwnership::Owned),
+                            (bytes, ParamOwnership::Borrowed),
+                        ],
+                        vec![file_cap, int, bytes, res_ty],
+                        c,
+                    )
+                }
+                HostOpId::FilesTruncate => {
+                    let mut c = Vec::new();
+                    emit(&mut c, Opcode::Host, 2, &[2, op as u32, 0, 1]);
+                    emit(&mut c, Opcode::Ret, 0, &[2]);
+                    (
+                        vec![
+                            (file_cap, ParamOwnership::Borrowed),
+                            (int, ParamOwnership::Owned),
+                        ],
+                        vec![file_cap, int, res_ty],
+                        c,
+                    )
+                }
+                HostOpId::FilesSync | HostOpId::FilesLockExclusive => {
+                    let mut c = Vec::new();
+                    emit(&mut c, Opcode::Host, 1, &[1, op as u32, 0]);
+                    emit(&mut c, Opcode::Ret, 0, &[1]);
+                    (
+                        vec![(file_cap, ParamOwnership::Borrowed)],
+                        vec![file_cap, res_ty],
+                        c,
+                    )
+                }
+                _ => unreachable!(),
+            };
+            b.add_fn(
+                "file_op",
+                FunctionKind::Function,
+                false,
+                params,
+                res_ty,
+                vec![],
+                regs,
+                code,
+            );
+            b.modules[0].capability_mask = Capability::allow_list_to_mask(allow);
+            b
+        };
+
+        build_file_op(HostOpId::FilesReadAt, &["ReadFiles"])
+            .load_checked()
+            .expect("FilesReadAt passes under ReadFiles");
+        for op in [
+            HostOpId::FilesWriteAt,
+            HostOpId::FilesTruncate,
+            HostOpId::FilesSync,
+            HostOpId::FilesLockExclusive,
+        ] {
+            assert_reject(
+                &build_file_op(op, &["ReadFiles"]),
+                "module capability ceiling exceeded",
+            );
+            build_file_op(op, &["Files"])
+                .load_checked()
+                .expect("mutating file op passes under Files");
+        }
+    }
+}

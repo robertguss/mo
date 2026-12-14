@@ -244,10 +244,12 @@ impl Capability {
         for cap in Self::ALL {
             let cap_name = cap.name();
             let opener = cap.opener_name();
-            if allow
-                .iter()
-                .any(|entry| entry.as_ref() == cap_name || entry.as_ref() == opener)
-            {
+            if allow.iter().any(|entry| {
+                let name = entry.as_ref();
+                name == cap_name
+                    || name == opener
+                    || (cap == Self::File && name == "ReadFiles")
+            }) {
                 mask |= cap.mask_bit();
             }
         }

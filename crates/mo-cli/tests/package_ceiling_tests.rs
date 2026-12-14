@@ -140,7 +140,7 @@ fn bundle_keeps_nested_package_ceilings_and_module_identities() -> Result<(), Bo
 
 #[test]
 fn a_listed_capability_covers_the_handles_only_it_can_open() -> Result<(), Box<dyn Error>> {
-    let keeper = "module Outer\nexpose name, keep\n\nfn name() : Text\n  \"outer\"\nend\n\nfn keep(_file: Files.File) : Int\n  0\nend\n";
+    let reader = "module Outer\nexpose name, read_one\n\nfn name() : Text\n  \"outer\"\nend\n\nfn read_one(rf: ReadFiles, path: Text) : Result(Bytes, FileError)\n  file = try rf.open(path)\n  _ = try file.size\n  _ = try file.lock_shared\n  bytes = try file.read_at(0, 16)\n  _ = try file.unlock\n  Ok(bytes)\nend\n";
     let manifest = |allow: &str| {
         format!(
             "[package]\nname = \"demo\"\n\n[dependencies]\nouter = {{ path = \"./outer\", allow = [{allow}] }}\n"
@@ -151,20 +151,63 @@ fn a_listed_capability_covers_the_handles_only_it_can_open() -> Result<(), Box<d
         &[
             ("mo.toml", &manifest("\"Files\"")),
             ("main.mo", MAIN),
-            ("outer/outer.mo", keeper),
+            ("outer/outer.mo", reader),
         ],
     )?;
     let (status, stderr) = check(&dir)?;
-    assert_eq!(status, Some(0), "Files covers Files.File: {stderr}");
+    assert_eq!(status, Some(0), "Files covers ReadFiles and Files.File: {stderr}");
 
     fs::write(dir.join("mo.toml"), manifest("\"Clock\", \"ReadFiles\""))?;
+    let (status, stderr) = check(&dir)?;
+    assert_eq!(status, Some(0), "ReadFiles covers ReadFiles.open + read_at: {stderr}");
+    let bc_path = dir.join("read_only.bc");
+    let emit_out = Command::new(env!("CARGO_BIN_EXE_mo"))
+        .args(["emit", "main.mo", "-o"])
+        .arg(&bc_path)
+        .current_dir(&dir)
+        .output()?;
+    assert!(
+        emit_out.status.success(),
+        "ReadFiles.open + read_at must pass bytecode verifier: {}",
+        String::from_utf8_lossy(&emit_out.stderr)
+    );
+
+    fs::write(dir.join("mo.toml"), manifest("\"Clock\""))?;
+    fs::write(
+        dir.join("outer/outer.mo"),
+        "module Outer\nexpose name, keep\n\nfn name() : Text\n  \"outer\"\nend\n\nfn keep(_file: Files.File) : Int\n  0\nend\n",
+    )?;
     let (status, stderr) = check(&dir)?;
     assert_eq!(status, Some(1), "{stderr}");
     assert!(
         stderr.contains("error E1111")
-            && stderr.contains("Files.File is not in allow = [\"Clock\", \"ReadFiles\"]"),
+            && stderr.contains("Files.File is not in allow = [\"Clock\"]"),
         "{stderr}"
     );
+
+    fs::write(dir.join("mo.toml"), manifest("\"ReadFiles\""))?;
+    for (label, stmt) in [
+        ("write_at", "file.write_at(0, \"x\".bytes)"),
+        ("truncate", "file.truncate(0)"),
+        ("sync", "file.sync"),
+        ("lock_exclusive", "file.lock_exclusive"),
+    ] {
+        let mutating = format!(
+            "module Outer\nexpose name, mutate\n\nfn name() : Text\n  \"outer\"\nend\n\nfn mutate(file: Files.File) : Result(Unit, FileError)\n  {stmt}\nend\n"
+        );
+        fs::write(dir.join("outer/outer.mo"), mutating)?;
+        let (status, stderr) = check(&dir)?;
+        assert_eq!(status, Some(1), "{label} must fail under ReadFiles: {stderr}");
+        assert!(
+            stderr.contains("error E1111")
+                && stderr.contains("Files is not in allow = [\"ReadFiles\"]"),
+            "{label}: {stderr}"
+        );
+    }
+
+    fs::write(dir.join("mo.toml"), manifest("\"Files\""))?;
+    let (status, stderr) = check(&dir)?;
+    assert_eq!(status, Some(0), "Files allows lock_exclusive: {stderr}");
     Ok(())
 }
 
@@ -608,6 +651,134 @@ fn generic_dependency_cannot_escape_ceiling_and_pure_dep_may_declare_actor()
         emit_out.status.success(),
         "pure dependency with actor must emit cleanly: {}",
         String::from_utf8_lossy(&emit_out.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn scoped_capability_closure_into_restricted_dep_fails_while_stdlib_passes()
+-> Result<(), Box<dyn Error>> {
+    let dir = project(
+        "scoped-closure-ceiling",
+        &[
+            (
+                "mo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\npure_dep = { path = \"./pure_dep\", allow = [] }\n",
+            ),
+            (
+                "pure_dep/mo.toml",
+                "[package]\nname = \"pure_dep\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "pure_dep/pure-dep.mo",
+                "module PureDep\nexpose run_cb, double_all\n\nfn run_cb(f: fn(Int) : Int) : Int\n  f(7)\nend\n\nfn double_all(xs: List(Int)) : List(Int)\n  xs.map(fn(x) x * 2 end)\nend\n",
+            ),
+            (
+                "main.mo",
+                "module Main\nuse PureDep\n\nfn main(console: Console)\n  doubled = PureDep.double_all([1, 2])\n  logged = doubled.map(fn(x)\n    console.print(\"#{x}\")\n    x + 1\n  end)\n  console.print(\"#{logged.size}\")\nend\n",
+            ),
+        ],
+    )?;
+    let (status, stdout, stderr) = run(&dir)?;
+    assert_eq!(
+        (status, stdout.as_str()),
+        (Some(0), "2\n4\n2\n"),
+        "shared List.map must allow Main's scoped Console closure alongside PureDep: {stderr}"
+    );
+
+    fs::write(
+        dir.join("main.mo"),
+        "module Main\nuse PureDep\n\nfn main(console: Console)\n  _ = PureDep.run_cb(fn(x)\n    console.print(\"#{x}\")\n    x\n  end)\nend\n",
+    )?;
+    let (status, stderr) = check(&dir)?;
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(
+        status,
+        Some(1),
+        "scoped capability closure passed into restricted dep must fail: {stderr}"
+    );
+    assert!(
+        stderr.contains("error E1111") && stderr.contains("Console is not in allow = []"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn uncalled_generic_type_and_transitive_forwarding_enforce_ceilings() -> Result<(), Box<dyn Error>>
+{
+    let dir1 = project(
+        "uncalled-generic-type",
+        &[
+            (
+                "mo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nboxer = { path = \"./boxer\", allow = [] }\n",
+            ),
+            (
+                "boxer/mo.toml",
+                "[package]\nname = \"boxer\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "boxer/boxer.mo",
+                "module Boxer\nexpose Box(..)\n\nstruct Box(T)\n  item: T\nend\n",
+            ),
+            (
+                "main.mo",
+                "module Main\nuse Boxer\n\nfn hold(_b: Boxer.Box(Network)) : Int\n  0\nend\n\nfn main(console: Console)\n  console.print(\"ok\")\nend\n",
+            ),
+        ],
+    )?;
+    let (status, stderr) = check(&dir1)?;
+    let _ = fs::remove_dir_all(&dir1);
+    assert_eq!(
+        status,
+        Some(1),
+        "uncalled generic nominal instantiation in signature must fail check: {stderr}"
+    );
+    assert!(
+        stderr.contains("error E1111") && stderr.contains("Network is not in allow = []"),
+        "{stderr}"
+    );
+
+    let dir2 = project(
+        "transitive-generic-forward",
+        &[
+            (
+                "mo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"./mid\", allow = [\"Network\"] }\nleaf = { path = \"./leaf\", allow = [] }\n",
+            ),
+            (
+                "mid/mo.toml",
+                "[package]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\nleaf = { path = \"../leaf\", allow = [] }\n",
+            ),
+            (
+                "mid/mid.mo",
+                "module Mid\nexpose relay\nuse Leaf\n\nfn relay[T](x: T) : Int\n  Leaf.sink(x)\nend\n",
+            ),
+            (
+                "leaf/mo.toml",
+                "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "leaf/leaf.mo",
+                "module Leaf\nexpose sink\n\nfn sink[U](_u: U) : Int\n  0\nend\n",
+            ),
+            (
+                "main.mo",
+                "module Main\nuse Mid\n\nfn main(net: Network, console: Console)\n  console.print(\"#{Mid.relay(net)}\")\nend\n",
+            ),
+        ],
+    )?;
+    let (status, stderr) = check(&dir2)?;
+    let _ = fs::remove_dir_all(&dir2);
+    assert_eq!(
+        status,
+        Some(1),
+        "transitive generic forwarding Dep1[T] -> Dep2[T] must fail check: {stderr}"
+    );
+    assert!(
+        stderr.contains("error E1111") && stderr.contains("Network is not in allow = []"),
+        "{stderr}"
     );
     Ok(())
 }

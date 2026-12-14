@@ -2529,51 +2529,351 @@ pub(crate) fn verify_module_with_site(file: &BytecodeFile) -> Result<(), (LoadEr
     Ok(())
 }
 
-fn compute_type_capability_masks(file: &BytecodeFile) -> Vec<u64> {
+fn compute_type_capability_masks(file: &BytecodeFile) -> Result<Vec<u64>, LoadError> {
     let n = file.types.items.len();
     let mut masks = vec![0u64; n];
+    let mut dependents = vec![Vec::<usize>::new(); n];
+    let mut edge_count = 0usize;
+    let mut add_dep = |dependents: &mut [Vec<usize>], dep: u32, parent: usize| {
+        if let Some(list) = dependents.get_mut(dep as usize) {
+            list.push(parent);
+            edge_count = edge_count.saturating_add(1);
+        }
+    };
+    let mut queue = std::collections::VecDeque::new();
+    let mut in_queue = vec![false; n];
     for (i, t) in file.types.items.iter().enumerate() {
         if t.kind == TypeKind::Capability
             && let Some(cap) = t.capability
             && cap != Capability::Simulation
         {
             masks[i] = cap.mask_bit();
+            in_queue[i] = true;
+            queue.push_back(i);
         }
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (i, t) in file.types.items.iter().enumerate() {
-            let mut m = masks[i];
-            for &p in &t.parameters {
-                m |= masks[p as usize];
+        for &p in &t.parameters {
+            add_dep(&mut dependents, p, i);
+        }
+        if t.kind == TypeKind::Function && t.result != NO_INDEX {
+            add_dep(&mut dependents, t.result, i);
+        }
+        if t.kind == TypeKind::Env
+            && t.function != NO_INDEX
+            && let Some(f) = file.functions.get(t.function as usize)
+        {
+            for &cty in &f.capture_types {
+                add_dep(&mut dependents, cty, i);
             }
-            if t.kind == TypeKind::Function && t.result != NO_INDEX {
-                m |= masks[t.result as usize];
-            }
-            if t.kind == TypeKind::Env
-                && t.function != NO_INDEX
-                && let Some(f) = file.functions.get(t.function as usize)
-            {
-                for &cty in &f.capture_types {
-                    m |= masks[cty as usize];
-                }
-            }
-            for f in &t.fields {
-                m |= masks[f.ty as usize];
-            }
-            for c in &t.cases {
-                for f in &c.fields {
-                    m |= masks[f.ty as usize];
-                }
-            }
-            if m != masks[i] {
-                masks[i] = m;
-                changed = true;
+        }
+        for f in &t.fields {
+            add_dep(&mut dependents, f.ty, i);
+        }
+        for c in &t.cases {
+            for f in &c.fields {
+                add_dep(&mut dependents, f.ty, i);
             }
         }
     }
-    masks
+    let mut budget = edge_count
+        .max(n)
+        .saturating_mul(MO_LIMIT_VERIFY_WORK_PER_WORD as usize)
+        .max(1);
+    while let Some(dep) = queue.pop_front() {
+        in_queue[dep] = false;
+        let dep_mask = masks[dep];
+        for &parent in &dependents[dep] {
+            budget = budget.checked_sub(1).ok_or_else(|| {
+                LoadError::limit(PAYLOAD_OFFSET, "verification work budget exceeded")
+            })?;
+            let updated = masks[parent] | dep_mask;
+            if updated != masks[parent] {
+                masks[parent] = updated;
+                if !in_queue[parent] {
+                    in_queue[parent] = true;
+                    queue.push_back(parent);
+                }
+            }
+        }
+    }
+    Ok(masks)
+}
+
+fn propagate_u64_masks(
+    masks: &mut [u64],
+    edges: &[Vec<usize>],
+    budget: usize,
+) -> Result<(), LoadError> {
+    let mut queue = std::collections::VecDeque::new();
+    let mut in_queue = vec![false; masks.len()];
+    for (i, &m) in masks.iter().enumerate() {
+        if m != 0 {
+            in_queue[i] = true;
+            queue.push_back(i);
+        }
+    }
+    let mut remaining = budget.max(1);
+    while let Some(src) = queue.pop_front() {
+        in_queue[src] = false;
+        let src_mask = masks[src];
+        for &dst in &edges[src] {
+            remaining = remaining.checked_sub(1).ok_or_else(|| {
+                LoadError::limit(PAYLOAD_OFFSET, "verification work budget exceeded")
+            })?;
+            let updated = masks[dst] | src_mask;
+            if updated != masks[dst] {
+                masks[dst] = updated;
+                if !in_queue[dst] {
+                    in_queue[dst] = true;
+                    queue.push_back(dst);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_closure_capability_flow(
+    file: &BytecodeFile,
+    type_masks: &[u64],
+    fn_masks: &[u64],
+) -> Result<(), (LoadError, Option<u32>)> {
+    let fn_count = file.functions.len();
+    let type_count = file.types.items.len();
+    let mut fn_offsets = Vec::with_capacity(fn_count + 1);
+    let mut total_regs = 0usize;
+    for f in &file.functions {
+        fn_offsets.push(total_regs);
+        total_regs = total_regs.saturating_add(f.register_types.len());
+    }
+    fn_offsets.push(total_regs);
+    let ret_base = total_regs.saturating_add(type_count);
+    let node_count = ret_base.saturating_add(fn_count);
+
+    let mut masks = vec![0u64; node_count];
+    let mut edges = vec![Vec::<usize>::new(); node_count];
+    let mut edge_count = 0usize;
+    let mut env_captures = std::collections::HashMap::<(usize, u32), Vec<usize>>::new();
+    let mut indirect_callees = vec![false; fn_count];
+
+    let is_fn_reg = |f: &FunctionDef, r: u32| -> bool {
+        f.register_types
+            .get(r as usize)
+            .is_some_and(|&ty| file.types.get(ty).kind == TypeKind::Function)
+    };
+
+    for (i, f) in file.functions.iter().enumerate() {
+        let base = fn_offsets[i];
+        let mut pc = 0u32;
+        while (pc as usize) < f.code.len() {
+            let (op, a, end) = instruction_at(f, pc).map_err(|e| (e, Some(i as u32)))?;
+            match op {
+                Opcode::MakeClosure => {
+                    let callee = a[1] as usize;
+                    if callee < fn_count {
+                        indirect_callees[callee] = true;
+                        let dst = base + a[0] as usize;
+                        masks[dst] |= fn_masks[callee];
+                        for (slot, &cap) in a[2..].iter().enumerate() {
+                            masks[dst] |= type_masks[f.register_types[cap as usize] as usize];
+                            if is_fn_reg(f, cap) {
+                                let cap_node = base + cap as usize;
+                                edges[cap_node].push(dst);
+                                edge_count = edge_count.saturating_add(1);
+                                env_captures
+                                    .entry((callee, slot as u32))
+                                    .or_default()
+                                    .push(cap_node);
+                            }
+                        }
+                    }
+                }
+                Opcode::Const => {
+                    if let Some(c) = file.constants.get(a[1] as usize)
+                        && file.types.get(c.ty).kind == TypeKind::Function
+                        && let ConstantValue::Closure(callee) = c.value
+                        && (callee as usize) < fn_count
+                    {
+                        indirect_callees[callee as usize] = true;
+                        masks[base + a[0] as usize] |= fn_masks[callee as usize];
+                    }
+                }
+                _ => {}
+            }
+            pc = end;
+        }
+    }
+
+    let mut add_edge = |edges: &mut [Vec<usize>], src: usize, dst: usize| {
+        edges[src].push(dst);
+        edge_count = edge_count.saturating_add(1);
+    };
+
+    for (i, f) in file.functions.iter().enumerate() {
+        let base = fn_offsets[i];
+        if indirect_callees[i] {
+            for (slot, &ty) in f.register_types.iter().enumerate().take(f.parameters.len()) {
+                if file.types.get(ty).kind == TypeKind::Function {
+                    add_edge(&mut edges, total_regs + ty as usize, base + slot);
+                }
+            }
+            if file.types.get(f.result_type).kind == TypeKind::Function {
+                add_edge(
+                    &mut edges,
+                    ret_base + i,
+                    total_regs + f.result_type as usize,
+                );
+            }
+        }
+        let mut pc = 0u32;
+        while (pc as usize) < f.code.len() {
+            let (op, a, end) = instruction_at(f, pc).map_err(|e| (e, Some(i as u32)))?;
+            match op {
+                Opcode::Move | Opcode::Dup if is_fn_reg(f, a[0]) && is_fn_reg(f, a[1]) => {
+                    add_edge(&mut edges, base + a[1] as usize, base + a[0] as usize);
+                }
+                Opcode::Call | Opcode::TailCall => {
+                    let pos = usize::from(op == Opcode::Call);
+                    let callee = a[pos] as usize;
+                    if callee < fn_count {
+                        let callee_base = fn_offsets[callee];
+                        let callee_regs = file.functions[callee].register_types.len();
+                        for (slot, &arg) in a[pos + 1..].iter().enumerate() {
+                            if is_fn_reg(f, arg) && slot < callee_regs {
+                                add_edge(&mut edges, base + arg as usize, callee_base + slot);
+                            }
+                        }
+                        if op == Opcode::Call && is_fn_reg(f, a[0]) {
+                            add_edge(&mut edges, ret_base + callee, base + a[0] as usize);
+                        } else if op == Opcode::TailCall
+                            && file.types.get(f.result_type).kind == TypeKind::Function
+                        {
+                            add_edge(&mut edges, ret_base + callee, ret_base + i);
+                        }
+                    }
+                }
+                Opcode::Ret if is_fn_reg(f, a[0]) => {
+                    add_edge(&mut edges, base + a[0] as usize, ret_base + i);
+                }
+                Opcode::Field if is_fn_reg(f, a[0]) => {
+                    let src_ty = file.types.get(f.register_types[a[1] as usize]);
+                    let dst = base + a[0] as usize;
+                    if src_ty.kind == TypeKind::Env && src_ty.function != NO_INDEX {
+                        if let Some(caps) = env_captures.get(&(src_ty.function as usize, a[2])) {
+                            for &cap_node in caps {
+                                add_edge(&mut edges, cap_node, dst);
+                            }
+                        } else {
+                            let ty = f.register_types[a[0] as usize] as usize;
+                            add_edge(&mut edges, total_regs + ty, dst);
+                        }
+                    } else {
+                        let ty = f.register_types[a[0] as usize] as usize;
+                        add_edge(&mut edges, total_regs + ty, dst);
+                    }
+                }
+                Opcode::CaseField | Opcode::Global | Opcode::Host if is_fn_reg(f, a[0]) => {
+                    let ty = f.register_types[a[0] as usize] as usize;
+                    add_edge(&mut edges, total_regs + ty, base + a[0] as usize);
+                }
+                Opcode::Prim => {
+                    if is_fn_reg(f, a[0]) {
+                        let ty = f.register_types[a[0] as usize] as usize;
+                        add_edge(&mut edges, total_regs + ty, base + a[0] as usize);
+                    }
+                    if PrimId::from_u32(a[1]) != Some(PrimId::TextStructural) {
+                        for &r in &a[3..] {
+                            if is_fn_reg(f, r) {
+                                let ty = f.register_types[r as usize] as usize;
+                                add_edge(&mut edges, base + r as usize, total_regs + ty);
+                            }
+                        }
+                    }
+                }
+                Opcode::CallClosure => {
+                    if is_fn_reg(f, a[0]) {
+                        let ty = f.register_types[a[0] as usize] as usize;
+                        add_edge(&mut edges, total_regs + ty, base + a[0] as usize);
+                    }
+                    for &r in &a[2..] {
+                        if is_fn_reg(f, r) {
+                            let ty = f.register_types[r as usize] as usize;
+                            add_edge(&mut edges, base + r as usize, total_regs + ty);
+                        }
+                    }
+                }
+                Opcode::TailCallClosure => {
+                    if file.types.get(f.result_type).kind == TypeKind::Function {
+                        add_edge(
+                            &mut edges,
+                            total_regs + f.result_type as usize,
+                            ret_base + i,
+                        );
+                    }
+                    for &r in &a[1..] {
+                        if is_fn_reg(f, r) {
+                            let ty = f.register_types[r as usize] as usize;
+                            add_edge(&mut edges, base + r as usize, total_regs + ty);
+                        }
+                    }
+                }
+                Opcode::Construct => {
+                    for &r in &a[2..] {
+                        if is_fn_reg(f, r) {
+                            let ty = f.register_types[r as usize] as usize;
+                            add_edge(&mut edges, base + r as usize, total_regs + ty);
+                        }
+                    }
+                }
+                Opcode::Reuse | Opcode::MakeCase => {
+                    for &r in &a[3..] {
+                        if is_fn_reg(f, r) {
+                            let ty = f.register_types[r as usize] as usize;
+                            add_edge(&mut edges, base + r as usize, total_regs + ty);
+                        }
+                    }
+                }
+                Opcode::SetField if is_fn_reg(f, a[3]) => {
+                    let ty = f.register_types[a[3] as usize] as usize;
+                    add_edge(&mut edges, base + a[3] as usize, total_regs + ty);
+                }
+                Opcode::SetGlobal if is_fn_reg(f, a[1]) => {
+                    let ty = f.register_types[a[1] as usize] as usize;
+                    add_edge(&mut edges, base + a[1] as usize, total_regs + ty);
+                }
+                _ => {}
+            }
+            pc = end;
+        }
+    }
+
+    let budget = edge_count
+        .max(node_count)
+        .saturating_mul(MO_LIMIT_VERIFY_WORK_PER_WORD as usize);
+    propagate_u64_masks(&mut masks, &edges, budget).map_err(|e| (e, None))?;
+
+    for (i, f) in file.functions.iter().enumerate() {
+        let cap_mask = file.modules[f.module as usize].capability_mask;
+        if cap_mask == CAPABILITY_MASK_ALL {
+            continue;
+        }
+        let base = fn_offsets[i];
+        let code_offset = file.code_offsets.get(i).copied().unwrap_or(PAYLOAD_OFFSET);
+        for r in 0..f.register_types.len() {
+            if (masks[base + r] & !cap_mask) != 0 {
+                return Err((
+                    LoadError::invalid(code_offset, "module capability ceiling exceeded"),
+                    Some(i as u32),
+                ));
+            }
+        }
+        if (masks[ret_base + i] & !cap_mask) != 0 {
+            return Err((
+                LoadError::invalid(code_offset, "module capability ceiling exceeded"),
+                Some(i as u32),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn verify_module_capabilities(file: &BytecodeFile) -> Result<(), (LoadError, Option<u32>)> {
@@ -2584,7 +2884,7 @@ fn verify_module_capabilities(file: &BytecodeFile) -> Result<(), (LoadError, Opt
     {
         return Ok(());
     }
-    let type_masks = compute_type_capability_masks(file);
+    let type_masks = compute_type_capability_masks(file).map_err(|e| (e, None))?;
     for m in &file.modules {
         if m.capability_mask == CAPABILITY_MASK_ALL {
             continue;
@@ -2611,6 +2911,13 @@ fn verify_module_capabilities(file: &BytecodeFile) -> Result<(), (LoadError, Opt
     let fn_count = file.functions.len();
     let mut fn_masks = vec![0u64; fn_count];
     let mut callers = vec![Vec::<usize>::new(); fn_count];
+    let mut caller_edges = 0usize;
+    let mut add_caller = |callers: &mut [Vec<usize>], callee: usize, caller: usize| {
+        if let Some(list) = callers.get_mut(callee) {
+            list.push(caller);
+            caller_edges = caller_edges.saturating_add(1);
+        }
+    };
 
     for (i, fn_def) in file.functions.iter().enumerate() {
         let mask = file.modules[fn_def.module as usize].capability_mask;
@@ -2620,6 +2927,9 @@ fn verify_module_capabilities(file: &BytecodeFile) -> Result<(), (LoadError, Opt
                 Some(i as u32),
             )
         };
+        for &cty in &fn_def.capture_types {
+            fn_masks[i] |= type_masks[cty as usize];
+        }
         if mask != CAPABILITY_MASK_ALL {
             for p in &fn_def.parameters {
                 if (type_masks[p.ty as usize] & !mask) != 0 {
@@ -2654,6 +2964,15 @@ fn verify_module_capabilities(file: &BytecodeFile) -> Result<(), (LoadError, Opt
                     for &r in &args[2..] {
                         req |= type_masks[fn_def.register_types[r as usize] as usize];
                     }
+                    if matches!(
+                        host_op,
+                        HostOpId::FilesWriteAt
+                            | HostOpId::FilesTruncate
+                            | HostOpId::FilesSync
+                            | HostOpId::FilesLockExclusive
+                    ) {
+                        req |= Capability::Files.mask_bit();
+                    }
                     if req == 0
                         && let Some(cap) = Capability::from_name(host_op.info().module)
                         && cap != Capability::Simulation
@@ -2665,21 +2984,54 @@ fn verify_module_capabilities(file: &BytecodeFile) -> Result<(), (LoadError, Opt
                         return Err(err_site(inst_offset));
                     }
                 }
+                Opcode::Sim => {
+                    let Some(sim_op) = SimOpId::from_u32(args[1]) else {
+                        return Err(err_site(inst_offset));
+                    };
+                    match sim_op {
+                        SimOpId::Start => {
+                            if let Some(svc) = file.services.get(args[2] as usize) {
+                                add_caller(&mut callers, svc.start as usize, i);
+                                for timer in &svc.timers {
+                                    add_caller(&mut callers, timer.function as usize, i);
+                                }
+                            }
+                        }
+                        SimOpId::Send => {
+                            if let Some(svc) = file.services.get(args[2] as usize) {
+                                if let Some(tool) = svc.tools.get(args[3] as usize) {
+                                    add_caller(&mut callers, tool.function as usize, i);
+                                }
+                                for timer in &svc.timers {
+                                    add_caller(&mut callers, timer.function as usize, i);
+                                }
+                            }
+                        }
+                        SimOpId::Advance | SimOpId::Crash | SimOpId::Restart => {
+                            for svc in &file.services {
+                                add_caller(&mut callers, svc.start as usize, i);
+                                for timer in &svc.timers {
+                                    add_caller(&mut callers, timer.function as usize, i);
+                                }
+                            }
+                        }
+                    }
+                }
                 Opcode::Call => {
-                    callers[args[1] as usize].push(i);
+                    add_caller(&mut callers, args[1] as usize, i);
                 }
                 Opcode::TailCall => {
-                    callers[args[0] as usize].push(i);
+                    add_caller(&mut callers, args[0] as usize, i);
                 }
                 Opcode::MakeClosure => {
-                    callers[args[1] as usize].push(i);
+                    add_caller(&mut callers, args[1] as usize, i);
                 }
                 Opcode::Const => {
                     if let Some(c) = file.constants.get(args[1] as usize)
                         && file.types.get(c.ty).kind == TypeKind::Function
                         && let ConstantValue::Closure(callee) = c.value
                     {
-                        callers[callee as usize].push(i);
+                        add_caller(&mut callers, callee as usize, i);
                     }
                 }
                 _ => {}
@@ -2688,21 +3040,10 @@ fn verify_module_capabilities(file: &BytecodeFile) -> Result<(), (LoadError, Opt
         }
     }
 
-    let mut pending: Vec<usize> = fn_masks
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &m)| (m != 0).then_some(i))
-        .collect();
-    while let Some(callee) = pending.pop() {
-        let needed = fn_masks[callee];
-        for &caller in &callers[callee] {
-            let updated = fn_masks[caller] | needed;
-            if updated != fn_masks[caller] {
-                fn_masks[caller] = updated;
-                pending.push(caller);
-            }
-        }
-    }
+    let budget = caller_edges
+        .max(fn_count)
+        .saturating_mul(MO_LIMIT_VERIFY_WORK_PER_WORD as usize);
+    propagate_u64_masks(&mut fn_masks, &callers, budget).map_err(|e| (e, None))?;
 
     for (i, fn_def) in file.functions.iter().enumerate() {
         let mask = file.modules[fn_def.module as usize].capability_mask;
@@ -2714,7 +3055,8 @@ fn verify_module_capabilities(file: &BytecodeFile) -> Result<(), (LoadError, Opt
             ));
         }
     }
-    Ok(())
+
+    verify_closure_capability_flow(file, &type_masks, &fn_masks)
 }
 
 type RegisterUse = (usize, u32, u32);
@@ -2874,49 +3216,71 @@ fn stored_closure_captures(
     file: &BytecodeFile,
 ) -> Result<std::collections::HashMap<u32, Vec<u32>>, LoadError> {
     let n = file.functions.len();
-    let mut reg_stored: Vec<Vec<bool>> = file
-        .functions
-        .iter()
-        .map(|f| vec![false; f.register_types.len()])
-        .collect();
+    let mut fn_offsets = Vec::with_capacity(n + 1);
+    let mut total_regs = 0usize;
+    let mut code_words = 0usize;
+    for f in &file.functions {
+        fn_offsets.push(total_regs);
+        total_regs = total_regs.saturating_add(f.register_types.len());
+        code_words = code_words.saturating_add(f.code.len());
+    }
+    fn_offsets.push(total_regs);
+
+    let mut reg_stored = vec![false; total_regs];
     let mut copy_edges = Vec::new();
     let mut closures = Vec::new();
     let mut has_make_closure = vec![false; n];
 
     for (i, f) in file.functions.iter().enumerate() {
+        let start = fn_offsets[i];
+        let end = fn_offsets[i + 1];
         scan_closure_storage_in_fn(
             file,
             i,
             f,
-            &mut reg_stored[i],
+            &mut reg_stored[start..end],
             &mut copy_edges,
             &mut closures,
             &mut has_make_closure,
         )?;
     }
 
-    loop {
-        let mut changed = false;
-        for &(dst_f, dst_r, src_f, src_r) in &copy_edges {
-            if reg_stored
-                .get(dst_f)
-                .and_then(|v| v.get(dst_r as usize))
-                .copied()
-                .unwrap_or(false)
-                && !reg_stored[src_f][src_r as usize]
-            {
-                reg_stored[src_f][src_r as usize] = true;
-                changed = true;
-            }
+    let mut reverse_edges = vec![Vec::<usize>::new(); total_regs];
+    for &(dst_f, dst_r, src_f, src_r) in &copy_edges {
+        if let Some(dst_base) = fn_offsets.get(dst_f).copied()
+            && (dst_r as usize) < file.functions[dst_f].register_types.len()
+            && let Some(src_base) = fn_offsets.get(src_f).copied()
+            && (src_r as usize) < file.functions[src_f].register_types.len()
+        {
+            reverse_edges[dst_base + dst_r as usize].push(src_base + src_r as usize);
         }
-        if !changed {
-            break;
+    }
+
+    let mut worklist: Vec<usize> = reg_stored
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &stored)| stored.then_some(idx))
+        .collect();
+    let mut budget = code_words
+        .max(copy_edges.len())
+        .max(total_regs)
+        .saturating_mul(MO_LIMIT_VERIFY_WORK_PER_WORD as usize)
+        .max(1);
+    while let Some(dst) = worklist.pop() {
+        for &src in &reverse_edges[dst] {
+            budget = budget.checked_sub(1).ok_or_else(|| {
+                LoadError::limit(PAYLOAD_OFFSET, "verification work budget exceeded")
+            })?;
+            if !reg_stored[src] {
+                reg_stored[src] = true;
+                worklist.push(src);
+            }
         }
     }
 
     let mut captures = std::collections::HashMap::<u32, Vec<u32>>::new();
     for (i, dst, callee) in closures {
-        if reg_stored[i][dst as usize] {
+        if reg_stored[fn_offsets[i] + dst as usize] {
             let fn_ty = file.functions[i].register_types[dst as usize];
             captures
                 .entry(fn_ty)

@@ -41,6 +41,11 @@ pub fn is_capability_name(name: &str) -> bool {
 
 #[must_use]
 pub fn capability_allowed<S: AsRef<str>>(allowed: &[S], capability: &str) -> bool {
+    if capability == "Files.File" {
+        return allowed
+            .iter()
+            .any(|name| matches!(name.as_ref(), "Files.File" | "Files" | "ReadFiles"));
+    }
     let opener = match capability {
         "Connection" => "Network",
         "Pid" | "Mailbox" | "MonitorRef" | "ProcessId" => "Processes",
