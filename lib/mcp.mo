@@ -8,10 +8,13 @@ tools_metadata,
 handle_json,
 handle,
 http_handler
-use Crypto
 use HttpServer
 use Json
 use Web
+
+enum InvokeError
+  InvalidArguments(reason: Text)
+end
 
 struct ToolSpec
   name: Text
@@ -22,7 +25,7 @@ end
 
 struct ToolEntry(C)
   spec: ToolSpec
-  invoke: fn(C, Json.Json) : Result((Json.Json, Bool), Text)
+  invoke: fn(C, Json.Json) : Result((Json.Json, Bool), InvokeError)
 end
 
 struct Server(C)
@@ -101,13 +104,15 @@ fn tool[C, In, Out, Err](
       spec: spec,
       invoke: fn(ctx, raw_args)
         case Json.from_json_strict[In](raw_args)
-          Error(Json.NotUtf8): Error("arguments are not valid UTF-8")
-          Error(Json.Syntax(e)): Error("invalid JSON at line #{e.line}, column #{e.column}")
+          Error(Json.NotUtf8): Error(InvalidArguments(reason: "arguments are not valid UTF-8"))
+          Error(Json.Syntax(e)): Error(
+            InvalidArguments(reason: "invalid JSON at line #{e.line}, column #{e.column}")
+          )
           Error(Json.Mismatch(path: path, message: message)):
             if path.empty?
-              Error(message)
+              Error(InvalidArguments(reason: message))
             else
-              Error("#{path}: #{message}")
+              Error(InvalidArguments(reason: "#{path}: #{message}"))
             end
           Ok(parsed):
             case handler(ctx, parsed)
@@ -147,13 +152,15 @@ fn tool_no_args[C, Out, Err](
       invoke: fn(ctx, raw_args)
         case raw_args
           Json.Object(entries):
-            return Error("unexpected arguments") if not entries.empty?
+            if not entries.empty?
+              return Error(InvalidArguments(reason: "unexpected arguments"))
+            end
             case handler(ctx)
               Ok(out): Ok((out.to_json, false))
               Error(err): Ok((err.to_json, true))
             end
           Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): Error(
-            "arguments must be an object"
+            InvalidArguments(reason: "arguments must be an object")
           )
         end
       end
@@ -232,33 +239,32 @@ fn find_tool[C](tools: List(ToolEntry(C)), name: Text) : Option(ToolEntry(C))
   tools.find(fn(t) t.spec.name == name end)
 end
 
-fn handle_json_with_meta[C](srv: Server(C), ctx: C, body_text: Text) : (Int, Text, Bool)
+fn handle_json[C](srv: Server(C), ctx: C, body_text: Text) : (Int, Text)
   doc = case Json.parse(body_text)
     Ok(v): v
-    Error(_): return (200, rpc_error(Json.Null, -32700, "Parse error").to_text, false)
+    Error(_): return (200, rpc_error(Json.Null, -32700, "Parse error").to_text)
   end
   obj = case doc
     Json.Object(entries): entries
     Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): return (
       200,
-      rpc_error(Json.Null, -32600, "Invalid Request").to_text,
-      false
+      rpc_error(Json.Null, -32600, "Invalid Request").to_text
     )
   end
   version_ok = obj.get("jsonrpc") == Some(Json.String("2.0"))
   method = case obj.get("method")
     Some(Json.String(m)): m
-    None | Some(_): return (200, rpc_error(Json.Null, -32600, "Invalid Request").to_text, false)
+    None | Some(_): return (200, rpc_error(Json.Null, -32600, "Invalid Request").to_text)
   end
   if not version_ok
-    return (200, rpc_error(Json.Null, -32600, "Invalid Request").to_text, false)
+    return (200, rpc_error(Json.Null, -32600, "Invalid Request").to_text)
   end
   id_opt = obj.get("id")
   if id_opt is Some(id_val) and not valid_id?(id_val)
-    return (200, rpc_error(Json.Null, -32600, "Invalid Request").to_text, false)
+    return (200, rpc_error(Json.Null, -32600, "Invalid Request").to_text)
   end
   if id_opt == None
-    return (202, "", false)
+    return (202, "")
   end
   id = id_opt or Json.Null
 
@@ -272,57 +278,42 @@ fn handle_json_with_meta[C](srv: Server(C), ctx: C, body_text: Text) : (Int, Tex
           "version": Json.String(srv.version)
         })
       })
-      (200, rpc_result(id, res).to_text, true)
-    "ping": (200, rpc_result(id, Json.Object({})).to_text, false)
+      (200, rpc_result(id, res).to_text)
+    "ping": (200, rpc_result(id, Json.Object({})).to_text)
     "tools/list":
       list_items = srv.tools.map(fn(t) format_tool_entry(t.spec) end)
-      (200, rpc_result(id, Json.Object({"tools": Json.Array(list_items)})).to_text, false)
+      (200, rpc_result(id, Json.Object({"tools": Json.Array(list_items)})).to_text)
     "tools/call":
       params = case obj.get("params")
         Some(Json.Object(p)): p
-        None | Some(_): return (
-          200,
-          rpc_error(id, -32602, "params must be an object").to_text,
-          false
-        )
+        None | Some(_): return (200, rpc_error(id, -32602, "params must be an object").to_text)
       end
       tool_name = case params.get("name")
         Some(Json.String(n)): n
-        None | Some(_): return (200, rpc_error(id, -32602, "missing tool name").to_text, false)
+        None | Some(_): return (200, rpc_error(id, -32602, "missing tool name").to_text)
       end
       raw_args = case params.get("arguments")
         None: Json.Object({})
         Some(v): v
       end
       case find_tool(srv.tools, tool_name)
-        None: (200, rpc_error(id, -32602, "unknown tool '#{tool_name}'").to_text, false)
+        None: (200, rpc_error(id, -32602, "unknown tool '#{tool_name}'").to_text)
         Some(entry):
           case entry.invoke(ctx, raw_args)
-            Error(msg): (200, rpc_error(id, -32602, msg).to_text, false)
+            Error(InvalidArguments(reason: msg)): (200, rpc_error(id, -32602, msg).to_text)
             Ok((payload, is_err)): (
               200,
-              rpc_result(id, format_call_result(payload, is_err)).to_text,
-              false
+              rpc_result(id, format_call_result(payload, is_err)).to_text
             )
           end
       end
-    _: (200, rpc_error(id, -32601, "Method not found").to_text, false)
+    _: (200, rpc_error(id, -32601, "Method not found").to_text)
   end
-end
-
-fn handle_json[C](srv: Server(C), ctx: C, body_text: Text) : (Int, Text)
-  (status, out_body, _is_init) = handle_json_with_meta(srv, ctx, body_text)
-  (status, out_body)
 end
 
 fn supported_protocol_version?(ver: Text) : Bool
   v = ver.trim
   v.empty? or v == "2025-06-18" or v == "2025-03-26" or v == "2024-11-05" or v == "2025-11-25"
-end
-
-fn server_session_id[C](srv: Server(C)) : Text
-  digest = Crypto.sha256("#{srv.name}:#{srv.version}".bytes).to_hex
-  "mcp-#{digest.slice(0, 24)}"
 end
 
 fn handle[C](srv: Server(C), ctx: C, req: HttpServer.Request) : HttpServer.Response
@@ -346,23 +337,11 @@ fn handle[C](srv: Server(C), ctx: C, req: HttpServer.Request) : HttpServer.Respo
       rpc_error(Json.Null, -32700, "Parse error").to_text.bytes
     )
   end
-  expected_sid = server_session_id(srv)
-  (status, out_body, is_init) = handle_json_with_meta(srv, ctx, body_txt)
-  if not is_init and req.header("Mcp-Session-Id") is Some(got_sid)
-    trimmed_sid = got_sid.trim
-    if not trimmed_sid.empty? and
-      not Crypto.constant_time_eq?(trimmed_sid.bytes, expected_sid.bytes)
-      return HttpServer.encoded_json_response(
-        404,
-        Json.Object({"error": Json.String("unknown_session")})
-      )
-    end
-  end
+  (status, out_body) = handle_json(srv, ctx, body_txt)
   if status == 202
     return HttpServer.response(202, [], "".bytes)
   end
-  resp = HttpServer.bytes(status, "application/json; charset=utf-8", out_body.bytes)
-  if is_init: resp.with_header("Mcp-Session-Id", expected_sid) else: resp
+  HttpServer.bytes(status, "application/json; charset=utf-8", out_body.bytes)
 end
 
 fn http_handler[C](srv: Server(C)) : fn(C, Web.Context) : HttpServer.Response
@@ -382,6 +361,14 @@ end
 
 enum MathErr
   NegativeOperand(val: Int)
+end
+
+enum NoteErr
+  Db(detail: Text)
+end
+
+enum NoErr
+  Impossible
 end
 
 struct CounterState
@@ -437,22 +424,22 @@ test "Mcp handles initialize, ping, tools/list, and tools/call over pure, Sqlite
       return Error(NegativeOperand(val: args.b)) if args.b < 0
       Ok(AddOut(sum: args.a + args.b))
     end
-  ).tool[McpTestCtx, NoteIn, NoteOut, Text](
+  ).tool[McpTestCtx, NoteIn, NoteOut, NoteErr](
     "add_note",
     "Insert a note into SQLite and bump counter",
     fn(c, args)
       conn = case c.sql.open("mcp.sqlite")
         Ok(d): d
-        Error(e): return Error("#{e}")
+        Error(e): return Error(Db(detail: "#{e}"))
       end
       case conn.run("INSERT INTO notes (title) VALUES (?)", [Sqlite.String(args.title)])
         Ok(_): Unit
-        Error(e): return Error("#{e}")
+        Error(e): return Error(Db(detail: "#{e}"))
       end
       total = c.counter.bump(1)
       Ok(NoteOut(count: total))
     end
-  ).tool_no_args[McpTestCtx, NoteOut, Text](
+  ).tool_no_args[McpTestCtx, NoteOut, NoErr](
     "count",
     "Read current counter value",
     fn(c)
@@ -538,7 +525,7 @@ test "Mcp handles initialize, ping, tools/list, and tools/call over pure, Sqlite
   )
   assert via_router.status == 200
 
-  map_srv = server[Unit]("map-mcp", "0.1.0").tool[Unit, Map(Text, Int), Int, Text](
+  map_srv = server[Unit]("map-mcp", "0.1.0").tool[Unit, Map(Text, Int), Int, NoErr](
     "sum_map",
     "Sum map values",
     fn(_c, m)
@@ -548,7 +535,7 @@ test "Mcp handles initialize, ping, tools/list, and tools/call over pure, Sqlite
       end
       Ok(acc)
     end
-  ).tool_no_args[Unit, Unit, Text]("noop", "Returns unit", fn(_c) Ok(Unit) end)
+  ).tool_no_args[Unit, Unit, NoErr]("noop", "Returns unit", fn(_c) Ok(Unit) end)
   (_, list_txt) = handle_json(
     map_srv,
     Unit,
@@ -590,15 +577,15 @@ test "Mcp handles initialize, ping, tools/list, and tools/call over pure, Sqlite
       "application/json"
     )
   )
-  sid = init_http.header("Mcp-Session-Id") or ""
-  assert sid.starts_with?("mcp-") and sid != "mcp-session-1"
-  bad_sid_http = handle(
+  assert init_http.status == 200
+  assert init_http.header("Mcp-Session-Id") == None
+  stateless_ping = handle(
     map_srv,
     Unit,
-    HttpServer.post("/mcp").with_header("Mcp-Session-Id", "mcp-forged").with_bytes(
+    HttpServer.post("/mcp").with_bytes(
       "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}".bytes,
       "application/json"
     )
   )
-  assert bad_sid_http.status == 404
+  assert stateless_ping.status == 200
 end

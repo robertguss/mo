@@ -196,7 +196,7 @@ def restart_fault(binary):
 def catalog(queue):
     init = queue.rpc('initialize', INITIALIZE['params'])
     assert init['result']['protocolVersion'] == '2025-06-18', init
-    assert queue.session_id, 'expected Mcp-Session-Id header on initialize'
+    assert queue.session_id is None, f'stateless Mcp server should not emit Mcp-Session-Id: {queue.session_id!r}'
     assert queue.post('{"jsonrpc":"2.0","method":"notifications/initialized"}')[0] == 202
     page = queue.rpc('tools/list', None)['result']
     tools = page['tools']

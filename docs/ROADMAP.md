@@ -17,7 +17,7 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 ## Current Position
 
 - **Active Phase:** Phase 0 — Security, Soundness & Truth Stop-Bleed
-- **Next Required Action:** Deep-dive `/plan` for Phase 0 before writing code.
+- **Next Required Action:** Merge PR 0.1 (`0.1` complete) and execute PR 0.2 (Bytecode, JIT & Live-Upgrade Soundness Holes).
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -45,7 +45,7 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 Close every confirmed sandbox escape, safe-API UB/abort hazard, and verification blind spot before
 any feature or DX work resumes.
 
-- [ ] **0.1 Close Sandbox & Host Capability Escapes `[GATE]`**
+- [x] **0.1 Close Sandbox & Host Capability Escapes `[GATE]`**
   - **Fix P8 durable-store isolation (`mo serve --data DIR`):** Separate durable actor stores from
     the application's `Command`/`Files` root (or refuse `Command` at `DIR` root, since Landlock and
     Seatbelt cannot express negative exclusions). Make `is_reserved_service_store_path`
