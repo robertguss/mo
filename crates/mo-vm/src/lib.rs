@@ -242,6 +242,8 @@ pub struct Image {
     trace: Option<RefCell<VmTrace>>,
 }
 
+type InitBudgetResult = Result<(Image, Option<u64>), Box<(BytecodeFile, bool, Defect)>>;
+
 struct MaterializedConstants {
     image_heap: Heap,
     captureless_closures: HashMap<u32, Value>,
@@ -251,6 +253,7 @@ struct MaterializedConstants {
 impl Image {
     pub fn init(file: BytecodeFile, limits: Limits) -> Result<Self, Box<(BytecodeFile, Defect)>> {
         Self::init_with_budget(file, limits, None, None)
+            .map(|(img, _)| img)
             .map_err(|boxed| Box::new((boxed.0, boxed.2)))
     }
 
@@ -260,6 +263,17 @@ impl Image {
         max_steps: u64,
     ) -> Result<Self, Box<(BytecodeFile, Defect)>> {
         Self::init_with_budget(file, limits, Some(max_steps), None)
+            .map(|(img, _)| img)
+            .map_err(|boxed| Box::new((boxed.0, boxed.2)))
+    }
+
+    pub fn init_bounded_remaining(
+        file: BytecodeFile,
+        limits: Limits,
+        max_steps: u64,
+    ) -> Result<(Self, u64), Box<(BytecodeFile, Defect)>> {
+        Self::init_with_budget(file, limits, Some(max_steps), None)
+            .map(|(img, remaining)| (img, remaining.unwrap_or(0)))
             .map_err(|boxed| Box::new((boxed.0, boxed.2)))
     }
 
@@ -268,7 +282,7 @@ impl Image {
         limits: Limits,
         max_steps: u64,
     ) -> Result<Self, Box<(BytecodeFile, bool, Defect)>> {
-        Self::init_with_budget(file, limits, Some(max_steps), None)
+        Self::init_with_budget(file, limits, Some(max_steps), None).map(|(img, _)| img)
     }
 
     pub fn init_traced(
@@ -277,6 +291,7 @@ impl Image {
         trace: VmTrace,
     ) -> Result<Self, Box<(BytecodeFile, Defect)>> {
         Self::init_with_budget(file, limits, None, Some(trace))
+            .map(|(img, _)| img)
             .map_err(|boxed| Box::new((boxed.0, boxed.2)))
     }
 
@@ -396,7 +411,7 @@ impl Image {
         limits: Limits,
         mut budget: Option<u64>,
         trace: Option<VmTrace>,
-    ) -> Result<Self, Box<(BytecodeFile, bool, Defect)>> {
+    ) -> InitBudgetResult {
         let MaterializedConstants {
             image_heap,
             captureless_closures,
@@ -439,7 +454,7 @@ impl Image {
             }
         }
 
-        Ok(image)
+        Ok((image, budget))
     }
 
     pub(crate) fn init_worker(

@@ -1192,7 +1192,7 @@ mod linux {
             ruleset = allow_path(ruleset, lib_dir, AccessFs::ReadFile | AccessFs::ReadDir)?;
         }
         for &rf in read_files {
-            ruleset = allow_path(ruleset, rf, BitFlags::from(AccessFs::ReadFile))?;
+            ruleset = allow_path(ruleset, rf, AccessFs::ReadFile | AccessFs::ReadDir)?;
         }
         ruleset = allow_path(ruleset, work_dir, COMPILE_OWN)?;
         allow_path(

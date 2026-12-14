@@ -41,6 +41,9 @@ mod unix_confinement {
 
     #[test]
     fn command_child_enforces_rlimits_env_scrub_landlock_seccomp_and_pgrp_kill() {
+        if !mo_host::confine::can_confine() {
+            return;
+        }
         let dir = unique_temp_dir("cmd").expect("temp dir");
         fs::write(dir.join("inside.txt"), "hello-inside\n").expect("write inside.txt");
 
@@ -467,6 +470,156 @@ end
             stdout.contains("\"refused_reason\":\"sandbox execution timed out\""),
             "{stdout}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandbox_bounds_global_init_work_output_capture_and_compile_confinement() {
+        let dir = unique_temp_dir("sandbox-bounds").expect("temp dir");
+
+        let init_prog = dir.join("init-loop.mo");
+        fs::write(
+            &init_prog,
+            "module InitLoop\n\n\
+             boom = spin(0)\n\n\
+             fn spin(n: Int) : Int\n\
+               var i = n\n\
+               while i >= 0\n\
+                 i += 1\n\
+               end\n\
+               i\n\
+             end\n\n\
+             fn main() : Int\n\
+               boom\n\
+             end\n",
+        )
+        .expect("write init_loop.mo");
+        let start = Instant::now();
+        let init_out = Command::new(mo_bin())
+            .args([
+                "run",
+                "--sandbox",
+                "--max-work",
+                "200",
+                "--timeout",
+                "10",
+                "--json",
+            ])
+            .arg(&init_prog)
+            .output()
+            .expect("run init_loop");
+        let elapsed = start.elapsed();
+        let init_stdout = String::from_utf8_lossy(&init_out.stdout);
+        assert_eq!(
+            init_out.status.code(),
+            Some(70),
+            "expected defect exit 70 for global init budget: stdout={init_stdout} stderr={}",
+            String::from_utf8_lossy(&init_out.stderr)
+        );
+        assert!(init_stdout.contains("\"timed_out\":false"), "{init_stdout}");
+        assert!(init_stdout.contains("out of work"), "{init_stdout}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "global init budget took too long ({elapsed:?}), likely hit timeout instead of --max-work"
+        );
+
+        let flood_prog = dir.join("flood.mo");
+        fs::write(
+            &flood_prog,
+            "module Flood\n\n\
+             fn main(console: Console) : Int\n\
+               var chunk = \"aaaaaaaaaaaaaaaa\"\n\
+               var k = 0\n\
+               while k < 10\n\
+                 chunk = \"#{chunk}#{chunk}\"\n\
+                 k += 1\n\
+               end\n\
+               var n = 0\n\
+               while n < 400\n\
+                 console.write(chunk)\n\
+                 n += 1\n\
+               end\n\
+               0\n\
+             end\n",
+        )
+        .expect("write flood.mo");
+        let flood_out = Command::new(mo_bin())
+            .args(["run", "--sandbox", "--timeout", "10", "--json"])
+            .arg(&flood_prog)
+            .output()
+            .expect("run flood");
+        let flood_stdout = String::from_utf8_lossy(&flood_out.stdout);
+        assert_eq!(
+            flood_out.status.code(),
+            Some(70),
+            "expected exit 70 on stdout overflow: stdout={flood_stdout} stderr={}",
+            String::from_utf8_lossy(&flood_out.stderr)
+        );
+        assert!(
+            flood_stdout.contains("sandbox output exceeded limit"),
+            "{flood_stdout}"
+        );
+
+        let proj_dir = dir.join("multi");
+        let outside_dir = dir.join("outside_dep");
+        fs::create_dir_all(&proj_dir).expect("mkdir multi");
+        fs::create_dir_all(&outside_dir).expect("mkdir outside_dep");
+        fs::write(
+            proj_dir.join("helper.mo"),
+            "module Helper\nexpose answer\n\nfn answer() : Int\n  42\nend\n",
+        )
+        .expect("write helper.mo");
+        let multi_main = proj_dir.join("main.mo");
+        fs::write(
+            &multi_main,
+            "module Main\nuse Helper\n\nfn main(console: Console) : Int\n  console.print(\"#{Helper.answer()}\")\n  0\nend\n",
+        )
+        .expect("write multi main.mo");
+        let multi_out = Command::new(mo_bin())
+            .args(["run", "--sandbox", "--read-only", "--root"])
+            .arg(&proj_dir)
+            .arg(&multi_main)
+            .output()
+            .expect("run multi-file sandbox");
+        assert!(
+            multi_out.status.success(),
+            "multi-file confined compile failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&multi_out.stdout),
+            String::from_utf8_lossy(&multi_out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&multi_out.stdout).trim(), "42");
+
+        if mo_host::confine::can_confine() {
+            fs::write(
+                outside_dir.join("secret.mo"),
+                "module Secret\nexpose leak\n\nfn leak() : Int\n  99\nend\n",
+            )
+            .expect("write outside secret.mo");
+            let escape_dir = dir.join("escape_proj");
+            fs::create_dir_all(&escape_dir).expect("mkdir escape_proj");
+            fs::write(
+                escape_dir.join("mo.toml"),
+                "[package]\nname = \"escape\"\n[dependencies]\nsecret = { path = \"../outside_dep\" }\n",
+            )
+            .expect("write escape mo.toml");
+            let escape_main = escape_dir.join("main.mo");
+            fs::write(
+                &escape_main,
+                "module Main\nuse Secret\n\nfn main() : Int\n  Secret.leak()\nend\n",
+            )
+            .expect("write escape main.mo");
+            let escape_out = Command::new(mo_bin())
+                .args(["run", "--sandbox", "--read-only", "--root"])
+                .arg(&escape_dir)
+                .arg(&escape_main)
+                .output()
+                .expect("run escape sandbox");
+            assert!(
+                !escape_out.status.success(),
+                "confined Stage 1 compile must reject reading path dependency outside source root"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 

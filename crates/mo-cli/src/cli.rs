@@ -172,6 +172,8 @@ pub struct Cli {
     pub unconfined: bool,
     pub confine_child: bool,
     pub rlimit_child: bool,
+    pub sandbox_compile_out: Option<Vec<u8>>,
+    pub sandbox_exec_bc: bool,
     pub compile_context: Option<Vec<u8>>,
     pub candidate: Option<Vec<u8>>,
     pub strength: Option<Vec<u8>>,
@@ -277,6 +279,8 @@ impl Default for Cli {
             unconfined: false,
             confine_child: false,
             rlimit_child: false,
+            sandbox_compile_out: None,
+            sandbox_exec_bc: false,
             compile_context: None,
             candidate: None,
             strength: None,
@@ -638,6 +642,8 @@ enum FlagId {
     Tests,
     ConfineChild,
     RlimitChild,
+    SandboxCompileOut,
+    SandboxExecBc,
     Jobs,
     Sandbox,
     ReadOnly,
@@ -1136,6 +1142,24 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Run, Command::Emit, Command::Test]),
+    },
+    FlagSpec {
+        id: FlagId::SandboxCompileOut,
+        name: b"--sandbox-compile-out",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Run]),
+    },
+    FlagSpec {
+        id: FlagId::SandboxExecBc,
+        name: b"--sandbox-exec-bc",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Run]),
     },
     FlagSpec {
         id: FlagId::UpgradeFrom,
@@ -1671,6 +1695,8 @@ fn set_flag(
         FlagId::Unconfined => out.unconfined = true,
         FlagId::ConfineChild => out.confine_child = true,
         FlagId::RlimitChild => out.rlimit_child = true,
+        FlagId::SandboxCompileOut => out.sandbox_compile_out = op_bytes(),
+        FlagId::SandboxExecBc => out.sandbox_exec_bc = true,
         FlagId::Json => out.json = true,
         FlagId::List => out.list = true,
         FlagId::DryRun => out.dry_run = true,
@@ -2436,6 +2462,41 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
                 None,
             ));
         }
+        if out.sandbox_compile_out.is_some() {
+            return Err(refuse(
+                "--sandbox-compile-out requires --sandbox",
+                Some(b"--sandbox-compile-out"),
+                None,
+            ));
+        }
+        if out.sandbox_exec_bc {
+            return Err(refuse(
+                "--sandbox-exec-bc requires --sandbox",
+                Some(b"--sandbox-exec-bc"),
+                None,
+            ));
+        }
+    }
+    if out.sandbox && out.sandbox_compile_out.is_some() && !out.rlimit_child {
+        return Err(refuse(
+            "--sandbox-compile-out requires --rlimit-child",
+            Some(b"--sandbox-compile-out"),
+            None,
+        ));
+    }
+    if out.sandbox && out.sandbox_exec_bc && !out.rlimit_child {
+        return Err(refuse(
+            "--sandbox-exec-bc requires --rlimit-child",
+            Some(b"--sandbox-exec-bc"),
+            None,
+        ));
+    }
+    if out.sandbox_compile_out.is_some() && out.sandbox_exec_bc {
+        return Err(refuse(
+            "--sandbox-compile-out and --sandbox-exec-bc cannot be combined",
+            Some(b"--sandbox-compile-out"),
+            Some(b"--sandbox-exec-bc"),
+        ));
     }
     if out.sandbox && out.record.is_some() {
         return Err(refuse(
@@ -2458,7 +2519,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             Some(b"--sandbox"),
         ));
     }
-    if out.sandbox && out.file(0).ends_with(b".bc") {
+    if out.sandbox && !out.sandbox_exec_bc && out.file(0).ends_with(b".bc") {
         return Err(refuse(
             "mo run --sandbox requires a source file, not .bc bytecode",
             Some(out.file(0)),
@@ -2693,6 +2754,14 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::RlimitChild => (
             "",
             "apply resource limits to internal compile child process",
+        ),
+        FlagId::SandboxCompileOut => (
+            "PATH",
+            "write compiled sandbox bytecode for internal compile child",
+        ),
+        FlagId::SandboxExecBc => (
+            "",
+            "execute verified sandbox bytecode in internal run child",
         ),
         FlagId::Sandbox => ("", "run under fail-closed capability and OS sandbox bounds"),
         FlagId::ReadOnly => (
@@ -2931,7 +3000,9 @@ pub fn format_help(command: Option<Command>) -> String {
             let _ = writeln!(out, "{usage}\n\n{desc}\n\nFlags:");
             let bit = cmd.bit();
             for spec in FLAGS_TABLE {
-                if (spec.commands & bit) == 0 {
+                if (spec.commands & bit) == 0
+                    || matches!(spec.id, FlagId::SandboxCompileOut | FlagId::SandboxExecBc)
+                {
                     continue;
                 }
                 let name = std::str::from_utf8(spec.name).unwrap_or("");
