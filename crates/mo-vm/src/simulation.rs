@@ -3341,16 +3341,17 @@ mod tests {
         tup.parameters = vec![0, 0];
 
         let mut sim_err = base_type(TypeKind::Choice);
+        sim_err.name_idx = Some(9);
         sim_err.name = Some("SimulationError".into());
         sim_err.cases = vec![
             TypeCase {
-                name_idx: 0,
+                name_idx: 10,
                 name: "ServiceDown".into(),
                 fields: vec![],
                 unnamed: false,
             },
             TypeCase {
-                name_idx: 1,
+                name_idx: 11,
                 name: "ToolFailed".into(),
                 fields: vec![],
                 unnamed: false,
@@ -3359,11 +3360,12 @@ mod tests {
 
         let make_res = |ok_ty: u32| {
             let mut r = base_type(TypeKind::Choice);
+            r.name_idx = Some(12);
             r.name = Some("Result".into());
             r.has_fields = true;
             r.cases = vec![
                 TypeCase {
-                    name_idx: 0,
+                    name_idx: 13,
                     name: "Ok".into(),
                     fields: vec![TypeField {
                         name_idx: None,
@@ -3373,7 +3375,7 @@ mod tests {
                     unnamed: true,
                 },
                 TypeCase {
-                    name_idx: 1,
+                    name_idx: 14,
                     name: "Error".into(),
                     fields: vec![TypeField {
                         name_idx: None,
@@ -3389,6 +3391,17 @@ mod tests {
         let mut sim_cap = base_type(TypeKind::Capability);
         sim_cap.capability = Some(Capability::Simulation);
 
+        let mut get_reply = base_type(TypeKind::Record);
+        get_reply.name_idx = Some(15);
+        get_reply.name = Some("GetReply".into());
+        get_reply.fields = vec![TypeField {
+            name_idx: Some(16),
+            name: Some("val".into()),
+            ty: 0,
+        }];
+        get_reply.is_reference = true;
+        get_reply.has_fields = true;
+
         let types = TypeTable::finish(
             vec![
                 base_type(TypeKind::Int),
@@ -3399,16 +3412,26 @@ mod tests {
                 tup,
                 sim_err,
                 make_res(5),
-                make_res(0),
+                make_res(10),
                 sim_cap,
+                get_reply,
             ],
-            vec![LayoutDef {
-                kind: LayoutKind::Tuple,
-                ty: 5,
-                case_index: 0,
-                function: NO_INDEX,
-                fields: vec![0, 0],
-            }],
+            vec![
+                LayoutDef {
+                    kind: LayoutKind::Tuple,
+                    ty: 5,
+                    case_index: NO_INDEX,
+                    function: NO_INDEX,
+                    fields: vec![0, 0],
+                },
+                LayoutDef {
+                    kind: LayoutKind::Record,
+                    ty: 10,
+                    case_index: NO_INDEX,
+                    function: NO_INDEX,
+                    fields: vec![0],
+                },
+            ],
         )
         .unwrap();
 
@@ -3476,7 +3499,8 @@ mod tests {
         };
 
         let mut c2 = Vec::new();
-        c2.extend(insn(Opcode::Ret, 0, &[0]));
+        c2.extend(insn(Opcode::Construct, 1, &[2, 1, 0]));
+        c2.extend(insn(Opcode::Ret, 0, &[2]));
         let f_get = FunctionDef {
             name: 3,
             module: 0,
@@ -3492,9 +3516,9 @@ mod tests {
                     ownership: ParamOwnership::Owned,
                 },
             ],
-            result_type: 0,
+            result_type: 10,
             capture_types: vec![],
-            register_types: vec![0, 1],
+            register_types: vec![0, 1, 10],
             code: c2,
         };
 
@@ -3598,7 +3622,7 @@ mod tests {
                     function: 2,
                     read_only: true,
                     argument_types: vec![],
-                    result_type: 0,
+                    result_type: 10,
                     description: 0,
                     argument_names: vec![],
                 },
@@ -3616,7 +3640,11 @@ mod tests {
                 function: 5,
                 interval: 4,
             }],
-            shapes: vec![],
+            shapes: vec![mo_bytecode::ServiceShape {
+                ty: 10,
+                is_struct: true,
+                unnamed: Vec::new(),
+            }],
         };
 
         let file = BytecodeFile {
@@ -3636,8 +3664,16 @@ mod tests {
                 "boom".into(),
                 "tick".into(),
                 "kaboom".into(),
-                "".into(),
+                "COUNTER_TOKEN".into(),
                 "delta".into(),
+                "SimulationError".into(),
+                "ServiceDown".into(),
+                "ToolFailed".into(),
+                "Result".into(),
+                "Ok".into(),
+                "Error".into(),
+                "GetReply".into(),
+                "val".into(),
             ],
             types,
             constants,
@@ -3677,11 +3713,8 @@ mod tests {
             std::slice::from_ref(&sim),
         )
         .unwrap();
-        assert_eq!(
-            heap.extract_case_field(&image.file.types, 8, &g0, 0, 0)
-                .as_int(),
-            11
-        );
+        let g0_rec = heap.extract_case_field(&image.file.types, 8, &g0, 0, 0);
+        assert_eq!(heap.extract_field(&g0_rec, 0).as_int(), 11);
 
         let a1 = exec_sim(
             &prog,
@@ -3716,11 +3749,8 @@ mod tests {
             std::slice::from_ref(&sim),
         )
         .unwrap();
-        assert_eq!(
-            heap.extract_case_field(&image.file.types, 8, &g1, 0, 0)
-                .as_int(),
-            19
-        );
+        let g1_rec = heap.extract_case_field(&image.file.types, 8, &g1, 0, 0);
+        assert_eq!(heap.extract_field(&g1_rec, 0).as_int(), 19);
 
         assert!(
             exec_sim(
@@ -3793,11 +3823,8 @@ mod tests {
             std::slice::from_ref(&sim),
         )
         .unwrap();
-        assert_eq!(
-            heap.extract_case_field(&image.file.types, 8, &g2, 0, 0)
-                .as_int(),
-            20
-        );
+        let g2_rec = heap.extract_case_field(&image.file.types, 8, &g2, 0, 0);
+        assert_eq!(heap.extract_field(&g2_rec, 0).as_int(), 20);
 
         for _ in 0..15 {
             let r = exec_sim(

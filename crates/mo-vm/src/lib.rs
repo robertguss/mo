@@ -3689,11 +3689,11 @@ mod tests {
                     result: NO_INDEX,
                     function: NO_INDEX,
                     capability: None,
-                    name_idx: None,
+                    name_idx: Some(3),
                     name: Some("Pair".into()),
                     fields: vec![
                         TypeField {
-                            name_idx: Some(1),
+                            name_idx: Some(4),
                             name: Some("a".into()),
                             ty: 0,
                         },
@@ -3711,7 +3711,7 @@ mod tests {
             vec![LayoutDef {
                 kind: LayoutKind::Record,
                 ty: 1,
-                case_index: 0,
+                case_index: NO_INDEX,
                 function: NO_INDEX,
                 fields: vec![0, 0],
             }],
@@ -3753,7 +3753,13 @@ mod tests {
                 checksum: 0,
             },
             program_checksum: 0,
-            strings: vec!["Main".into(), "reuse_pair".into(), "b".into()],
+            strings: vec![
+                "Main".into(),
+                "reuse_pair".into(),
+                "b".into(),
+                "Pair".into(),
+                "a".into(),
+            ],
             types,
             constants: Vec::new(),
             globals: Vec::new(),
