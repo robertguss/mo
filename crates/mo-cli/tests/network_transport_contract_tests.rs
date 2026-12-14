@@ -94,7 +94,8 @@ end
 fn main(network: Network, args: Args, console: Console) : Unit
   port_text = args.list.first or stop "missing port"
   port = port_text.to_int or stop "invalid port"
-  assert network.connect_secure("127.0.0.1", port, 5.seconds) is Ok(first)
+  local = network.allow_hosts(["127.0.0.1"])
+  assert local.connect_secure("127.0.0.1", port, 5.seconds) is Ok(first)
   assert first.set_timeouts(5.seconds, Some(-1.millisecond)) == Error(Network.TimedOut)
   assert first.set_timeouts(0.milliseconds, None) == Error(Network.TimedOut)
   assert first.set_timeouts(100.milliseconds, None) == Ok(Unit)
@@ -103,7 +104,7 @@ fn main(network: Network, args: Args, console: Console) : Unit
   exchange(first)
   assert first.receive(1) == Ok(Bytes.empty)
 
-  assert network.connect_secure("127.0.0.1", port, 5.seconds) is Ok(second)
+  assert local.connect_secure("127.0.0.1", port, 5.seconds) is Ok(second)
   exchange(second)
   assert second.receive(1) == Error(Network.Closed)
   console.print("TLS stream lifecycle ok")

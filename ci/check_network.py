@@ -29,9 +29,11 @@ use Http
 
 fn main(args: Args, console: Console, network: Network) : Result(Unit, Http.HttpError)
   url = args.list.first or ""
+  raw_flag = args.list.get(1) or ""
+  target_net = if raw_flag != "--unnarrowed" and (url.starts_with?("http://127.0.0.1") or url.starts_with?("https://127.0.0.1") or url.starts_with?("https://localhost")): network.allow_hosts(["127.0.0.1", "localhost"]) else: network
   asked = Http.request("PUT", url).query("q", "a b").header("X-Two", "2")
     .header("Accept", "text/plain").text("héllo").within({TIMEOUT}.seconds)
-  response = try asked.send(network)
+  response = try asked.send(target_net)
   console.print("#{{response.status}}")
   console.print(response.header("x-reply") or "none")
   console.print(response.text or "not text")
@@ -278,10 +280,10 @@ def main():
         not_tls_peer = RawReplyPeer(b"HTTP/1.1 400 Bad Request\r\n\r\n")
         secure_here = f"https://127.0.0.1:{valid_tls.port}"
 
-        def run(url, env=None):
+        def run(url, env=None, extra_args=()):
             start = time.monotonic()
             done = subprocess.run(
-                [str(binary), "run", str(program), url],
+                [str(binary), "run", str(program), url, *extra_args],
                 cwd=root,
                 env=env,
                 capture_output=True,
@@ -326,6 +328,13 @@ def main():
         succeeds("/ok", b"yes")
         succeeds("/chunked", b"chunked")
         succeeds("/close", b"close")
+
+        ssrf_result, _ = run(here + "/ok", extra_args=("--unnarrowed",))
+        assert ssrf_result == (
+            1,
+            b"",
+            f'Unreachable(Refused(host: "127.0.0.1", port: {peer.port}))\n'.encode(),
+        ), ssrf_result
 
         elapsed, usual = refused(here + "/silent", "Unreachable(TimedOut)")
         assert TIMEOUT <= elapsed <= TIMEOUT + usual + 10, (elapsed, usual)

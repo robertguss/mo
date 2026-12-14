@@ -609,6 +609,102 @@ fn push_unique_rule(rules: &mut Vec<TargetRule>, rule: TargetRule) {
     }
 }
 
+fn is_global_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(o[0] == 0
+        || o[0] == 10
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        || o[0] == 127
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 172 && (o[1] & 0xf0) == 16)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        || o[0] >= 224)
+}
+
+fn is_global_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let s = ip.segments();
+    if s[0..6] == [0, 0, 0, 0, 0, 0] {
+        return false;
+    }
+    if s[0..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0 {
+        return false;
+    }
+    if (s[0] & 0xfe00) == 0xfc00
+        || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] & 0xff00) == 0xff00
+        || (s[0] == 0x2001 && s[1] == 0x0db8)
+        || s[0] == 0x2002
+        || (s[0] == 0x2001 && s[1] == 0x0000)
+    {
+        return false;
+    }
+    if s[0] == 0x0064 && s[1] == 0xff9b {
+        if s[2] == 0x0001 {
+            return false;
+        }
+        if s[2..6] == [0, 0, 0, 0] {
+            let embedded = std::net::Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7]));
+            return is_global_ipv4(embedded);
+        }
+    }
+    true
+}
+
+fn is_global_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => is_global_ipv4(v4),
+        std::net::IpAddr::V6(v6) => is_global_ipv6(v6),
+    }
+}
+
+fn is_resolved_ip_allowed(
+    host: &str,
+    port: u16,
+    ip: std::net::IpAddr,
+    allowed: &Option<Vec<TargetRule>>,
+) -> bool {
+    let canonical = ip.to_canonical();
+    if is_global_ip(canonical) {
+        return true;
+    }
+    let Some(rules) = allowed else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    rules.iter().any(|rule| {
+        if rule.host != lower || (rule.port != 0 && rule.port != port) {
+            return false;
+        }
+        if rule.host == "localhost" && canonical.is_loopback() {
+            return true;
+        }
+        rule.host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|literal| literal.to_canonical() == canonical)
+    })
+}
+
+fn filter_allowed_addresses(
+    host: &str,
+    port: u16,
+    addresses: Vec<SocketAddr>,
+    allowed: &Option<Vec<TargetRule>>,
+) -> Result<Vec<SocketAddr>, NetErr> {
+    let filtered: Vec<SocketAddr> = addresses
+        .into_iter()
+        .filter(|addr| is_resolved_ip_allowed(host, port, addr.ip(), allowed))
+        .collect();
+    if filtered.is_empty() {
+        return Err(NetErr::Refused);
+    }
+    Ok(filtered)
+}
+
 fn is_host_allowed(allowed: &Option<Vec<TargetRule>>, host: &str, port: u16) -> bool {
     let Some(rules) = allowed else {
         return true;
@@ -2140,9 +2236,9 @@ pub(crate) fn call_network(
                 }
             }
             let new_cap = match net {
-                NetworkCap::Real { pool, .. } => NetworkCap::Real {
+                NetworkCap::Real { .. } => NetworkCap::Real {
                     allowed: Some(next_rules),
-                    pool: Rc::clone(pool),
+                    pool: Rc::new(RefCell::new(ConnectionPool::default())),
                 },
                 NetworkCap::Fake {
                     peers, recorded, ..
@@ -2299,6 +2395,8 @@ pub(crate) fn call_network(
                         let opened = (|| {
                             let addresses =
                                 resolve_host_with_deadline(host_str, port_u16, deadline, cancel)?;
+                            let addresses =
+                                filter_allowed_addresses(host_str, port_u16, addresses, allowed)?;
                             #[cfg(unix)]
                             let stream = match cancel {
                                 Some(cancel) => {
@@ -2737,6 +2835,7 @@ pub(crate) struct AsyncNetConnect {
     host: String,
     port: u16,
     secure: bool,
+    allowed: Option<Vec<TargetRule>>,
     started: Instant,
     idle_timeout: Duration,
     deadline: Instant,
@@ -2765,6 +2864,8 @@ impl AsyncNetConnect {
             .map_err(|_| NetErr::Broken("too many connections open at once".to_string()))?;
             let addresses =
                 resolve_host_with_deadline(&self.host, self.port, self.deadline, cancel)?;
+            let addresses =
+                filter_allowed_addresses(&self.host, self.port, addresses, &self.allowed)?;
             #[cfg(unix)]
             let stream = open_tcp_interruptible(&addresses, self.deadline, self.cancel.as_ref())?;
             #[cfg(not(unix))]
@@ -2834,6 +2935,7 @@ pub(crate) fn prepare_async_connect(
         host: host_str.to_owned(),
         port: port_u16,
         secure,
+        allowed: allowed.clone(),
         started: now,
         idle_timeout: dur,
         deadline,
@@ -3435,5 +3537,218 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(find_scripted_reply_type(&table), Some(5));
+    }
+
+    #[test]
+    fn ssrf_ip_classification_and_allowlist_rules() {
+        use std::net::IpAddr;
+
+        for non_global in [
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.1.1",
+            "192.0.2.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "2002:7f00:0001::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+        ] {
+            let ip: IpAddr = non_global.parse().expect("valid ip literal");
+            assert!(!is_global_ip(ip), "{non_global} must be non-global");
+        }
+        for global in ["93.184.216.34", "1.1.1.1", "2606:2800:220:1::1"] {
+            let ip: IpAddr = global.parse().expect("valid ip literal");
+            assert!(is_global_ip(ip), "{global} must be global");
+        }
+
+        let loopback4: IpAddr = "127.0.0.1".parse().unwrap();
+        let loopback6: IpAddr = "::1".parse().unwrap();
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let metadata: IpAddr = "169.254.169.254".parse().unwrap();
+        let public4: IpAddr = "93.184.216.34".parse().unwrap();
+
+        assert!(!is_resolved_ip_allowed("127.0.0.1", 80, loopback4, &None));
+        assert!(!is_resolved_ip_allowed("localhost", 80, loopback4, &None));
+        assert!(!is_resolved_ip_allowed(
+            "169.254.169.254",
+            80,
+            metadata,
+            &None
+        ));
+        assert!(is_resolved_ip_allowed("example.com", 443, public4, &None));
+
+        let evil_rules = Some(vec![TargetRule {
+            host: "evil.example".to_string(),
+            port: 0,
+        }]);
+        assert!(!is_resolved_ip_allowed(
+            "evil.example",
+            80,
+            loopback4,
+            &evil_rules
+        ));
+        assert!(!is_resolved_ip_allowed(
+            "evil.example",
+            80,
+            mapped_loopback,
+            &evil_rules
+        ));
+        assert!(!is_resolved_ip_allowed(
+            "evil.example",
+            80,
+            metadata,
+            &evil_rules
+        ));
+        assert!(is_resolved_ip_allowed(
+            "evil.example",
+            80,
+            public4,
+            &evil_rules
+        ));
+
+        let local_ip_rules = Some(vec![TargetRule {
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+        }]);
+        assert!(is_resolved_ip_allowed(
+            "127.0.0.1",
+            8080,
+            loopback4,
+            &local_ip_rules
+        ));
+        assert!(!is_resolved_ip_allowed(
+            "127.0.0.1",
+            8081,
+            loopback4,
+            &local_ip_rules
+        ));
+        assert!(is_resolved_ip_allowed(
+            "127.0.0.1",
+            8080,
+            mapped_loopback,
+            &local_ip_rules
+        ));
+        assert!(!is_resolved_ip_allowed(
+            "127.0.0.1",
+            8080,
+            metadata,
+            &local_ip_rules
+        ));
+
+        let localhost_rules = Some(vec![TargetRule {
+            host: "localhost".to_string(),
+            port: 0,
+        }]);
+        assert!(is_resolved_ip_allowed(
+            "localhost",
+            80,
+            loopback4,
+            &localhost_rules
+        ));
+        assert!(is_resolved_ip_allowed(
+            "localhost",
+            80,
+            loopback6,
+            &localhost_rules
+        ));
+        assert!(!is_resolved_ip_allowed(
+            "localhost",
+            80,
+            metadata,
+            &localhost_rules
+        ));
+    }
+
+    #[test]
+    fn allow_hosts_isolates_connection_pool() {
+        use mo_bytecode::{NO_INDEX, TypeDef, TypeKind};
+
+        let types = TypeTable::from_raw(
+            vec![
+                TypeDef {
+                    kind: TypeKind::Capability,
+                    parameters: Vec::new(),
+                    result: NO_INDEX,
+                    function: NO_INDEX,
+                    capability: Some(mo_bytecode::Capability::Network),
+                    name_idx: None,
+                    name: Some("Network".to_string()),
+                    fields: Vec::new(),
+                    cases: Vec::new(),
+                    is_reference: true,
+                    has_fields: false,
+                },
+                TypeDef {
+                    kind: TypeKind::Text,
+                    parameters: Vec::new(),
+                    result: NO_INDEX,
+                    function: NO_INDEX,
+                    capability: None,
+                    name_idx: None,
+                    name: Some("Text".to_string()),
+                    fields: Vec::new(),
+                    cases: Vec::new(),
+                    is_reference: true,
+                    has_fields: false,
+                },
+                TypeDef {
+                    kind: TypeKind::List,
+                    parameters: vec![1],
+                    result: NO_INDEX,
+                    function: NO_INDEX,
+                    capability: None,
+                    name_idx: None,
+                    name: None,
+                    fields: Vec::new(),
+                    cases: Vec::new(),
+                    is_reference: true,
+                    has_fields: false,
+                },
+            ],
+            Vec::new(),
+        );
+        let heap = Heap::new(1 << 20);
+        let mut ctx = crate::HostContext::stdio(Vec::new(), Vec::new());
+        let parent = ctx.make_real_capability(&heap, &types, 0).expect("net cap");
+        let mut host_list = std::collections::VecDeque::new();
+        host_list.push_back(heap.alloc_text("example.com".into()).expect("host"));
+        let hosts = heap.alloc_list(host_list).expect("host list");
+        let child = ctx
+            .call(
+                &heap,
+                &types,
+                HostOpId::NetworkAllowHosts,
+                0,
+                &[parent.clone(), hosts],
+            )
+            .expect("allow_hosts");
+        let parent_cap = crate::downcast_cap::<NetworkCap>(&parent, "parent");
+        let child_cap = crate::downcast_cap::<NetworkCap>(&child, "child");
+        let isolated = matches!(
+            (parent_cap, child_cap),
+            (
+                NetworkCap::Real { pool: p1, .. },
+                NetworkCap::Real {
+                    pool: p2,
+                    allowed: Some(rules),
+                },
+            ) if !Rc::ptr_eq(p1, p2) && rules.len() == 1 && rules[0].host == "example.com"
+        );
+        assert!(isolated, "narrowed Network must isolate connection pool");
     }
 }

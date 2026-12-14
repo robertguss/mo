@@ -541,8 +541,8 @@ fn main(console: Console, cmd: Command, files: Files, clock: Clock, net: Network
   assert data_path.ends_with?("/data")
   assert started_at.ends_with?("Z")
 
-  # Send a real live HTTP request to the bound ephemeral URL.
-  res = case Http.get("#{url}/health").send(net)
+  local_net = net.allow_hosts(["127.0.0.1"])
+  res = case Http.get("#{url}/health").send(local_net)
     Ok(r): r
     Error(e):
       console.error("live HTTP request failed: #{e}")

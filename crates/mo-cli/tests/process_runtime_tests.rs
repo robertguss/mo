@@ -296,8 +296,9 @@ fn main(processes: Processes, clock: Clock, net: Network, console: Console) : In
   end) or stop "spawn sleeper"
 
   (tcp_tx, tcp_rx) = Processes.open_mailbox[Int](processes, 1) or stop "open tcp"
+  local_net = net.allow_hosts(["127.0.0.1"])
   _ = Process.spawn[Unit](processes, fn(_in)
-    conn = net.connect("127.0.0.1", {port}, 5.seconds) or stop "connect"
+    conn = local_net.connect("127.0.0.1", {port}, 5.seconds) or stop "connect"
     data = conn.receive(1) or stop "recv"
     case tcp_tx.send(data.size)
       Ok(_): Unit
