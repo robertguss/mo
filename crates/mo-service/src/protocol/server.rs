@@ -62,10 +62,11 @@ pub trait UpgradeSync: Send + Sync {
     fn begin_quiesce(&self, force_purge: bool) -> Result<(), String>;
     fn poll_quiesce(&self) -> Option<Result<(), String>>;
     fn prepare_activation(&self) -> Result<(), String>;
-    fn commit(&self);
+    fn commit(&self) -> Result<(), String>;
     fn poll_commit(&self) -> Option<Result<(), String>> {
         Some(Ok(()))
     }
+    fn record_fail_closed(&self, _reason: &str) {}
     fn abort(&self);
 }
 
@@ -169,6 +170,7 @@ pub struct ProtocolServer {
     upgrade: Option<UpgradeState>,
     staged_peer_upgrade: Option<StagedPeerUpgrade>,
     closing: bool,
+    split_brain_shutdown: bool,
     event_sink: Box<dyn FnMut(&ServiceEvent)>,
 }
 
@@ -273,6 +275,7 @@ impl ProtocolServer {
             upgrade,
             staged_peer_upgrade: None,
             closing: false,
+            split_brain_shutdown: false,
             event_sink,
         })
     }
@@ -519,6 +522,11 @@ impl ProtocolServer {
     #[must_use]
     pub fn store_unsafe(&self) -> bool {
         self.service.store().is_unsafe()
+    }
+
+    #[must_use]
+    pub fn split_brain_shutdown(&self) -> bool {
+        self.split_brain_shutdown
     }
 
     #[must_use]
@@ -2652,9 +2660,9 @@ impl ProtocolServer {
                 Ok(Self { sync, active: true })
             }
 
-            fn commit(mut self) {
-                self.sync.commit();
+            fn commit(mut self) -> Result<(), String> {
                 self.active = false;
+                self.sync.commit()
             }
         }
 
@@ -2860,40 +2868,88 @@ impl ProtocolServer {
                                                     self.catalog_json_primary = cp;
                                                     self.catalog_json_admin = ca;
                                                 }
-                                                activated_prog = Some(cand_img.program.clone());
-                                                if let Some(guard) = quiesce_guard {
-                                                    guard.commit();
-                                                }
-                                                if let Some(ref sync) = upgrade_sync {
-                                                    let deadline = std::time::Instant::now()
-                                                        + std::time::Duration::from_micros(
-                                                            MO_LIMIT_UPGRADE_QUIESCE_US,
+                                                let commit_result: Result<
+                                                    (),
+                                                    (u16, &'static str, String),
+                                                > = match quiesce_guard {
+                                                    Some(guard) => match guard.commit() {
+                                                        Err(msg) => Err((
+                                                            ErrorCode::UpgradeSourceMismatch as u16,
+                                                            "store",
+                                                            msg,
+                                                        )),
+                                                        Ok(()) => match upgrade_sync.as_ref() {
+                                                            Some(sync) => {
+                                                                let deadline =
+                                                                    std::time::Instant::now()
+                                                                        + std::time::Duration::from_micros(
+                                                                            MO_LIMIT_UPGRADE_QUIESCE_US,
+                                                                        );
+                                                                loop {
+                                                                    match sync.poll_commit() {
+                                                                        Some(Ok(())) => {
+                                                                            break Ok(());
+                                                                        }
+                                                                        Some(Err(msg)) => {
+                                                                            break Err((
+                                                                                ErrorCode::UpgradeSourceMismatch as u16,
+                                                                                "program",
+                                                                                msg,
+                                                                            ));
+                                                                        }
+                                                                        None => {
+                                                                            if std::time::Instant::now()
+                                                                                >= deadline
+                                                                            {
+                                                                                let msg = "timed out waiting for new code generation to activate; shutting down fail-closed to prevent split-brain; re-run `mo serve <source> --data <dir> --upgrade` to converge".to_string();
+                                                                                sync.record_fail_closed(&msg);
+                                                                                break Err((
+                                                                                    ErrorCode::UpgradeBusy as u16,
+                                                                                    "program",
+                                                                                    msg,
+                                                                                ));
+                                                                            }
+                                                                            drain_external(self);
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            None => Ok(()),
+                                                        },
+                                                    },
+                                                    None => Ok(()),
+                                                };
+                                                match commit_result {
+                                                    Ok(()) => {
+                                                        activated_prog =
+                                                            Some(cand_img.program.clone());
+                                                        let elapsed =
+                                                            now_us.saturating_sub(self.started_us);
+                                                        self.service.push_event_summary(
+                                                            ServiceEventSummary {
+                                                                number: 0,
+                                                                kind: "upgrade",
+                                                                reason: format!(
+                                                                    "accepted ordinal {} from {} to {}; answered 0; dropped 0",
+                                                                    report.ordinal,
+                                                                    hex_encode(&active.source),
+                                                                    hex_encode(&candidate_digest)
+                                                                ),
+                                                                handler_name: String::new(),
+                                                                wall_us: self.now.wall_us,
+                                                                elapsed_us: elapsed,
+                                                                record_id: 0,
+                                                                record_unavailable: String::new(),
+                                                            },
                                                         );
-                                                    while sync.poll_commit().is_none() {
-                                                        if std::time::Instant::now() >= deadline {
-                                                            break;
-                                                        }
-                                                        drain_external(self);
+                                                        self.broadcast_list_changed();
+                                                    }
+                                                    Err((code, class, msg)) => {
+                                                        report.activated = false;
+                                                        report.refuse(code, class, msg);
+                                                        self.split_brain_shutdown = true;
                                                     }
                                                 }
-                                                let elapsed =
-                                                    now_us.saturating_sub(self.started_us);
-                                                self.service.push_event_summary(ServiceEventSummary {
-                                            number: 0,
-                                            kind: "upgrade",
-                                            reason: format!(
-                                                "accepted ordinal {} from {} to {}; answered 0; dropped 0",
-                                                report.ordinal,
-                                                hex_encode(&active.source),
-                                                hex_encode(&candidate_digest)
-                                            ),
-                                            handler_name: String::new(),
-                                            wall_us: self.now.wall_us,
-                                            elapsed_us: elapsed,
-                                            record_id: 0,
-                                            record_unavailable: String::new(),
-                                        });
-                                                self.broadcast_list_changed();
                                             }
                                             ActivationStatus::Refused => {
                                                 report.activated = false;

@@ -1157,7 +1157,11 @@ pub fn run_serve_service(
     }
 
     loop {
-        if is_signalled() || server.service_stopped() || server.store_unsafe() {
+        if is_signalled()
+            || server.service_stopped()
+            || server.store_unsafe()
+            || server.split_brain_shutdown()
+        {
             server.stop_accepting();
             if !server.has_connections() {
                 break;
@@ -1172,6 +1176,14 @@ pub fn run_serve_service(
         }
     }
 
+    if server.split_brain_shutdown() {
+        let _ = writeln!(
+            errors,
+            "mo serve: stop: upgrade activation failed; shutting down fail-closed"
+        );
+        let _ = errors.flush();
+        return 70;
+    }
     if server.store_unsafe() {
         let _ = writeln!(
             errors,

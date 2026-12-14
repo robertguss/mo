@@ -434,10 +434,9 @@ impl State<'_, '_, '_, '_> {
                 s.record_internal_stop("native constant index out of bounds");
                 return;
             };
-            let (Some(reg_slot), Some(state_slot)) = (
-                s.exec.stack.regs.get_mut(d),
-                s.exec.stack.states.get_mut(d),
-            ) else {
+            let (Some(reg_slot), Some(state_slot)) =
+                (s.exec.stack.regs.get_mut(d), s.exec.stack.states.get_mut(d))
+            else {
                 s.record_internal_stop("native const_ref register out of bounds");
                 return;
             };
@@ -497,10 +496,9 @@ impl State<'_, '_, '_, '_> {
                 }
             };
             let d = s.base + dst as usize;
-            let (Some(reg_slot), Some(state_slot)) = (
-                s.exec.stack.regs.get_mut(d),
-                s.exec.stack.states.get_mut(d),
-            ) else {
+            let (Some(reg_slot), Some(state_slot)) =
+                (s.exec.stack.regs.get_mut(d), s.exec.stack.states.get_mut(d))
+            else {
                 s.record_internal_stop("native case_field_ref dst out of bounds");
                 return;
             };
@@ -577,10 +575,9 @@ impl State<'_, '_, '_, '_> {
                 }
             };
             let d = s.base + dst as usize;
-            let (Some(reg_slot), Some(state_slot)) = (
-                s.exec.stack.regs.get_mut(d),
-                s.exec.stack.states.get_mut(d),
-            ) else {
+            let (Some(reg_slot), Some(state_slot)) =
+                (s.exec.stack.regs.get_mut(d), s.exec.stack.states.get_mut(d))
+            else {
                 s.record_internal_stop("native field_ref dst out of bounds");
                 return;
             };
@@ -598,10 +595,9 @@ impl State<'_, '_, '_, '_> {
             let tag = packed & 0xffff;
             let dst_is_ref = (packed >> 16) != 0;
             let d = s.base + dst as usize;
-            let (Some(reg_slot), Some(state_slot)) = (
-                s.exec.stack.regs.get_mut(d),
-                s.exec.stack.states.get_mut(d),
-            ) else {
+            let (Some(reg_slot), Some(state_slot)) =
+                (s.exec.stack.regs.get_mut(d), s.exec.stack.states.get_mut(d))
+            else {
                 s.record_internal_stop("native make_case_empty_ref dst out of bounds");
                 return;
             };
@@ -624,10 +620,9 @@ impl State<'_, '_, '_, '_> {
                 return;
             };
             let d = s.base + dst as usize;
-            let (Some(reg_slot), Some(state_slot)) = (
-                s.exec.stack.regs.get_mut(d),
-                s.exec.stack.states.get_mut(d),
-            ) else {
+            let (Some(reg_slot), Some(state_slot)) =
+                (s.exec.stack.regs.get_mut(d), s.exec.stack.states.get_mut(d))
+            else {
                 s.record_internal_stop("native make_case_inline dst out of bounds");
                 return;
             };
@@ -672,10 +667,9 @@ impl State<'_, '_, '_, '_> {
             {
                 Ok(val) => {
                     let d = s.base + dst as usize;
-                    let (Some(reg_slot), Some(state_slot)) = (
-                        s.exec.stack.regs.get_mut(d),
-                        s.exec.stack.states.get_mut(d),
-                    ) else {
+                    let (Some(reg_slot), Some(state_slot)) =
+                        (s.exec.stack.regs.get_mut(d), s.exec.stack.states.get_mut(d))
+                    else {
                         s.record_internal_stop("native make_case_boxed_scalars dst out of bounds");
                         return 1;
                     };
@@ -747,7 +741,11 @@ impl State<'_, '_, '_, '_> {
                 return 1;
             }
             let mut list_val = std::mem::replace(&mut s.exec.stack.regs[li], Value::Unit);
-            match s.exec.heap.list_append_copy(&mut list_val, Value::Int(elem)) {
+            match s
+                .exec
+                .heap
+                .list_append_copy(&mut list_val, Value::Int(elem))
+            {
                 Ok(out) => {
                     s.exec.stack.states[li] = RegState::Moved;
                     s.exec.stack.regs[d] = out;
@@ -845,12 +843,8 @@ impl State<'_, '_, '_, '_> {
             }
             let found = {
                 let map = s.exec.stack.regs[mi].as_map();
-                map.get(
-                    &s.exec.file.types,
-                    s.exec.heap.hash_key(),
-                    &Value::Int(key),
-                )
-                .map(Value::as_int)
+                map.get(&s.exec.file.types, s.exec.heap.hash_key(), &Value::Int(key))
+                    .map(Value::as_int)
             };
             if let Some(n) = found {
                 s.exec.stack.regs[d] = Value::inline_choice(1, InlinePayload::Int(n));
@@ -1183,10 +1177,7 @@ impl State<'_, '_, '_, '_> {
                 };
                 let reg_count = fn_def.register_types.len();
                 let new_base = s.exec.stack.regs.len();
-                s.exec
-                    .stack
-                    .regs
-                    .resize(new_base + reg_count, Value::Unit);
+                s.exec.stack.regs.resize(new_base + reg_count, Value::Unit);
                 s.exec
                     .stack
                     .states

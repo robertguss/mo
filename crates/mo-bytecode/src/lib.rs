@@ -246,9 +246,7 @@ impl Capability {
             let opener = cap.opener_name();
             if allow.iter().any(|entry| {
                 let name = entry.as_ref();
-                name == cap_name
-                    || name == opener
-                    || (cap == Self::File && name == "ReadFiles")
+                name == cap_name || name == opener || (cap == Self::File && name == "ReadFiles")
             }) {
                 mask |= cap.mask_bit();
             }

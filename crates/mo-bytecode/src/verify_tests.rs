@@ -2839,10 +2839,7 @@ fn module_capability_mask_blocks_sim_escape_closure_escape_and_mutating_file_ops
             "svc_ping",
             FunctionKind::Function,
             false,
-            vec![
-                (int, ParamOwnership::Owned),
-                (time, ParamOwnership::Owned),
-            ],
+            vec![(int, ParamOwnership::Owned), (time, ParamOwnership::Owned)],
             unit,
             vec![],
             vec![int, time, unit],
@@ -2924,8 +2921,7 @@ fn module_capability_mask_blocks_sim_escape_closure_escape_and_mutating_file_ops
             "unexpected error: {err}"
         );
         raw.modules[1].capability_mask = Capability::allow_list_to_mask(&["Clock"]);
-        crate::verify_file(&raw)
-            .expect("Opcode::Sim passes once Clock capability is allowed");
+        crate::verify_file(&raw).expect("Opcode::Sim passes once Clock capability is allowed");
     }
 
     {
@@ -2964,7 +2960,13 @@ fn module_capability_mask_blocks_sim_escape_closure_escape_and_mutating_file_ops
             vec![int, env_cap],
             cap_clos_code,
         );
-        b.add_layout(LayoutKind::Closure, fn_ty, NO_INDEX, cap_clos, vec![console]);
+        b.add_layout(
+            LayoutKind::Closure,
+            fn_ty,
+            NO_INDEX,
+            cap_clos,
+            vec![console],
+        );
 
         let env_pure = b.add_env_type(1);
         let mut pure_clos_code = Vec::new();
@@ -2989,10 +2991,7 @@ fn module_capability_mask_blocks_sim_escape_closure_escape_and_mutating_file_ops
             "apply_lib",
             FunctionKind::Function,
             false,
-            vec![
-                (fn_ty, ParamOwnership::Owned),
-                (int, ParamOwnership::Owned),
-            ],
+            vec![(fn_ty, ParamOwnership::Owned), (int, ParamOwnership::Owned)],
             int,
             vec![],
             vec![fn_ty, int, int],
@@ -3009,10 +3008,7 @@ fn module_capability_mask_blocks_sim_escape_closure_escape_and_mutating_file_ops
             "apply_dep",
             FunctionKind::Function,
             false,
-            vec![
-                (fn_ty, ParamOwnership::Owned),
-                (int, ParamOwnership::Owned),
-            ],
+            vec![(fn_ty, ParamOwnership::Owned), (int, ParamOwnership::Owned)],
             int,
             vec![],
             vec![fn_ty, int, int],
@@ -3023,7 +3019,12 @@ fn module_capability_mask_blocks_sim_escape_closure_escape_and_mutating_file_ops
         b.modules[1].functions.push(apply_dep);
 
         let mut dep_uses_lib_code = Vec::new();
-        emit(&mut dep_uses_lib_code, Opcode::MakeClosure, 0, &[1, pure_clos]);
+        emit(
+            &mut dep_uses_lib_code,
+            Opcode::MakeClosure,
+            0,
+            &[1, pure_clos],
+        );
         emit(
             &mut dep_uses_lib_code,
             Opcode::Call,
@@ -3052,12 +3053,7 @@ fn module_capability_mask_blocks_sim_escape_closure_escape_and_mutating_file_ops
             1,
             &[2, cap_clos, 0],
         );
-        emit(
-            &mut root_lib_code,
-            Opcode::Call,
-            2,
-            &[3, apply_lib, 2, 1],
-        );
+        emit(&mut root_lib_code, Opcode::Call, 2, &[3, apply_lib, 2, 1]);
         emit(&mut root_lib_code, Opcode::Ret, 0, &[3]);
         b.add_fn(
             "root_to_lib",
@@ -3073,8 +3069,9 @@ fn module_capability_mask_blocks_sim_escape_closure_escape_and_mutating_file_ops
             root_lib_code,
         );
 
-        b.load_checked()
-            .expect("shared stdlib apply with root capability closure and dep pure closure must pass");
+        b.load_checked().expect(
+            "shared stdlib apply with root capability closure and dep pure closure must pass",
+        );
 
         let mut root_dep_code = Vec::new();
         emit(
@@ -3083,12 +3080,7 @@ fn module_capability_mask_blocks_sim_escape_closure_escape_and_mutating_file_ops
             1,
             &[2, cap_clos, 0],
         );
-        emit(
-            &mut root_dep_code,
-            Opcode::Call,
-            2,
-            &[3, apply_dep, 2, 1],
-        );
+        emit(&mut root_dep_code, Opcode::Call, 2, &[3, apply_dep, 2, 1]);
         emit(&mut root_dep_code, Opcode::Ret, 0, &[3]);
         b.add_fn(
             "root_to_dep",

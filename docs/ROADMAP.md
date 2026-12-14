@@ -17,7 +17,7 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 ## Current Position
 
 - **Active Phase:** Phase 0 — Security, Soundness & Truth Stop-Bleed
-- **Next Required Action:** Merge PR 0.1 (`0.1` complete) and execute PR 0.2 (Bytecode, JIT & Live-Upgrade Soundness Holes).
+- **Next Required Action:** Review and merge PR 0.2 (`0.2` complete), then execute PR 0.3 (PR CI & Honest Verification Gates).
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -65,18 +65,24 @@ any feature or DX work resumes.
     `lib/mcp.mo`'s static zero-entropy `Mcp-Session-Id` with real `SecureRandom` sessions (or
     remove the fake header check) and typed error enums.
 
-- [ ] **0.2 Close Bytecode, JIT & Live-Upgrade Soundness Holes**
-  - **Verified bytecode typestate:** Wrap `BytecodeFile` so `mo-vm` and `mo-jit` accept only
-    verified immutable bytecode (no safe-API UB from mutated `pub` fields).
-  - **Eliminate JIT `SIGABRT` on helper panic:** Switch `mo-jit` entry and `JitHelperTable` ABI
-    to `extern "C-unwind"` or remove panicking `expect`/`assert!`/indexing in `jit_runtime.rs`.
+- [x] **0.2 Close Bytecode, JIT & Live-Upgrade Soundness Holes**
+  - **Verified bytecode typestate:** Wrap `BytecodeFile` in opaque `VerifiedBytecode` so `mo-vm`
+    and `mo-jit` accept only verified immutable bytecode (no safe-API UB from mutated `pub`
+    fields).
+  - **Eliminate JIT `SIGABRT` on helper panic:** Remove panicking `expect`/`assert!`/indexing in
+    `jit_runtime.rs`, wrap all 39 `extern "C"` helpers in `catch_unwind` with post-`enter`
+    `resume_unwind`, and map unknown `JitExit` codes cleanly to `Trap`.
   - **Verifier DoS & Layer 4 fixes:** Replace unbounded $O(N^2)$ fixpoints in
     `crates/mo-bytecode/src/verify.rs` (`compute_type_capability_masks`, `stored_closure_captures`)
-    with work-budgeted worklists; check `Opcode::Sim` in `verify_module_capabilities`; resolve
-    scoped capability-capturing closures and `allow = ["ReadFiles"]` with `ReadFiles.open`
-    explicitly; check uncalled generic instantiations in `mo-check/src/ceilings.rs`.
-  - **Fix multi-actor upgrade split-brain:** Stop ignoring `peer.commit_staged_upgrade()` and
-    `start_prepared()` errors in `crates/mo-service/src/hybrid_serve.rs`.
+    with work-budgeted worklists; check `Opcode::Sim` and per-register closure capability flow in
+    `verify_module_capabilities`; support `allow = ["ReadFiles"]` with `ReadFiles.open` while
+    requiring `"Files"` for mutating `Files.File` operations; check scoped capability-capturing
+    closures, uncalled generic instantiations, and transitive generic forwarding in
+    `mo-check/src/ceilings.rs`.
+  - **Fix multi-actor upgrade split-brain:** Propagate `peer.commit_staged_upgrade()` and
+    `start_prepared()` errors fail-closed (refusing the admin reply and exiting code `70` without
+    promoting active generation) and verify all actor stores match on folder-only `mo serve --data`
+    startup in `crates/mo-service/src/{hybrid_serve.rs,protocol/server.rs}`.
 
 - [ ] **0.3 PR CI & Honest Verification Gates**
   - **Add PR CI:** Create `.github/workflows/ci.yml` running `bash ci/check.sh rust static` plus

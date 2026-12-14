@@ -345,7 +345,11 @@ impl DurableActorHost {
                         None,
                     );
 
-                    if stop_requested || server.service_stopped() || server.store_unsafe() {
+                    if stop_requested
+                        || server.service_stopped()
+                        || server.store_unsafe()
+                        || server.split_brain_shutdown()
+                    {
                         server.stop_accepting();
                         if !server.has_connections() {
                             break;
@@ -374,7 +378,7 @@ impl DurableActorHost {
                     }
                 }
 
-                if server.store_unsafe() {
+                if server.store_unsafe() || server.split_brain_shutdown() {
                     thread_exit_code
                         .compare_exchange(0, 70, Ordering::Relaxed, Ordering::Relaxed)
                         .ok();

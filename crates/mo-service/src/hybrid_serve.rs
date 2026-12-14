@@ -136,6 +136,8 @@ struct CoordinatorState {
     pending: Option<PendingUpgrade>,
     pending_drain: Option<PendingDrainHandle>,
     pending_activate: Option<PendingActivateHandle>,
+    pending_active_generation: Option<Generation>,
+    split_brain_error: Option<String>,
 }
 
 struct HybridRuntimeEnv {
@@ -173,6 +175,8 @@ impl HybridCoordinator {
                 pending: None,
                 pending_drain: None,
                 pending_activate: None,
+                pending_active_generation: None,
+                split_brain_error: None,
             }),
             upgrade_handle,
             listener_pool,
@@ -206,6 +210,14 @@ impl HybridCoordinator {
             .unwrap_or_else(PoisonError::into_inner)
             .active
             .wire
+            .clone()
+    }
+
+    fn split_brain_error(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .split_brain_error
             .clone()
     }
 
@@ -466,47 +478,92 @@ impl UpgradeSync for HybridCoordinator {
         Ok(())
     }
 
-    fn commit(&self) {
+    fn commit(&self) -> Result<(), String> {
         let pending = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.pending_drain = None;
             guard.pending.take()
         };
-        if let Some(next_up) = pending {
-            for peer in &next_up.staged_peers {
-                let _ = peer.commit_staged_upgrade();
+        let Some(next_up) = pending else {
+            return Err("no staged candidate generation to commit".to_string());
+        };
+        for (idx, peer) in next_up.staged_peers.iter().enumerate() {
+            if let Err(err) = peer.commit_staged_upgrade() {
+                for remaining in &next_up.staged_peers[idx + 1..] {
+                    remaining.abort_staged_upgrade();
+                }
+                for (host, db_path) in next_up.new_hosts {
+                    host.shutdown();
+                    let _ = std::fs::remove_file(&db_path);
+                }
+                let msg = format!(
+                    "multi-actor upgrade commit failed on durable actor `{}` ({err}); shutting down fail-closed to prevent split-brain; re-run `mo serve <source> --data {} --upgrade` to converge all actor stores",
+                    peer.actor_name(),
+                    self.runtime.data_dir.display()
+                );
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.split_brain_error = Some(msg.clone());
+                return Err(msg);
             }
-            let external_actors: HashMap<u32, Arc<dyn ActorBackend>> = {
-                let mut hosts = self
-                    .actor_hosts
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                for (h, _) in next_up.new_hosts {
-                    hosts.push(h);
-                }
-                let mut map = HashMap::new();
-                for host in hosts.iter() {
-                    if let Some(&idx) = next_up.generation.actors_by_name.get(host.actor_name()) {
-                        host.set_descriptor(idx);
-                        map.insert(idx, Arc::clone(host) as Arc<dyn ActorBackend>);
-                    }
-                }
-                map
-            };
-            self.listener_pool.begin_generation();
-            let pending_activate = self
-                .upgrade_handle
-                .start_prepared(
-                    next_up.prepared,
-                    next_up.generation.main_fn,
-                    next_up.generation.actors_by_name.clone(),
-                    external_actors,
-                )
-                .ok();
-            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.active = next_up.generation;
-            guard.pending_activate = pending_activate;
         }
+        let external_actors: HashMap<u32, Arc<dyn ActorBackend>> = {
+            let hosts = self
+                .actor_hosts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut map = HashMap::new();
+            for host in hosts.iter() {
+                if let Some(&idx) = next_up.generation.actors_by_name.get(host.actor_name()) {
+                    map.insert(idx, Arc::clone(host) as Arc<dyn ActorBackend>);
+                }
+            }
+            for (host, _) in &next_up.new_hosts {
+                if let Some(&idx) = next_up.generation.actors_by_name.get(host.actor_name()) {
+                    map.insert(idx, Arc::clone(host) as Arc<dyn ActorBackend>);
+                }
+            }
+            map
+        };
+        self.listener_pool.begin_generation();
+        let pending_activate = match self.upgrade_handle.start_prepared(
+            next_up.prepared,
+            next_up.generation.main_fn,
+            next_up.generation.actors_by_name.clone(),
+            external_actors,
+        ) {
+            Ok(handle) => handle,
+            Err(err) => {
+                for (host, db_path) in next_up.new_hosts {
+                    host.shutdown();
+                    let _ = std::fs::remove_file(&db_path);
+                }
+                let msg = format!(
+                    "multi-actor upgrade scheduler activation failed ({err}); shutting down fail-closed to prevent split-brain; re-run `mo serve <source> --data {} --upgrade` to converge",
+                    self.runtime.data_dir.display()
+                );
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.split_brain_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+        {
+            let mut hosts = self
+                .actor_hosts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (host, _) in next_up.new_hosts {
+                hosts.push(host);
+            }
+            for host in hosts.iter() {
+                if let Some(&idx) = next_up.generation.actors_by_name.get(host.actor_name()) {
+                    host.set_descriptor(idx);
+                }
+            }
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.pending_active_generation = Some(next_up.generation);
+        guard.pending_activate = Some(pending_activate);
+        Ok(())
     }
 
     fn poll_commit(&self) -> Option<Result<(), String>> {
@@ -516,7 +573,32 @@ impl UpgradeSync for HybridCoordinator {
         };
         let res = handle.try_poll()?;
         guard.pending_activate = None;
-        Some(res.map(|_| ()))
+        match res {
+            Ok(_) => {
+                if let Some(generation) = guard.pending_active_generation.take() {
+                    guard.active = generation;
+                }
+                Some(Ok(()))
+            }
+            Err(err) => {
+                guard.pending_active_generation = None;
+                let msg = format!(
+                    "new code generation failed to activate ({err}); shutting down fail-closed to prevent split-brain; re-run `mo serve <source> --data {} --upgrade` to converge",
+                    self.runtime.data_dir.display()
+                );
+                guard.split_brain_error = Some(msg.clone());
+                Some(Err(msg))
+            }
+        }
+    }
+
+    fn record_fail_closed(&self, reason: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.pending_active_generation = None;
+        guard.pending_activate = None;
+        if guard.split_brain_error.is_none() {
+            guard.split_brain_error = Some(reason.to_string());
+        }
     }
 
     fn abort(&self) {
@@ -645,13 +727,19 @@ fn load_initial_bundle(
         let mut context = None;
         match discover_durable_actor_stores_wait(opts.data_dir) {
             Ok(stores) => {
-                if let Some((_, first_path)) = stores.first() {
-                    match read_store_identity_wait(first_path, true) {
+                let mut fallback_old_bundle = None;
+                for (_, store_path) in &stores {
+                    match read_store_identity_wait(store_path, true) {
                         Ok((_, Some(prog))) => {
                             if opts.upgrade && opts.migration.is_some() {
-                                old_bundle = Some(prog.bundle);
+                                if prog.source != digest && old_bundle.is_none() {
+                                    old_bundle = Some(prog.bundle.clone());
+                                }
+                                if fallback_old_bundle.is_none() {
+                                    fallback_old_bundle = Some(prog.bundle);
+                                }
                             }
-                            if !prog.context.is_empty() {
+                            if context.is_none() && !prog.context.is_empty() {
                                 context = Some(prog.context);
                             }
                         }
@@ -660,7 +748,7 @@ fn load_initial_bundle(
                             let _ = writeln!(
                                 errors,
                                 "mo serve: could not open saved state at {}: {}; stopped waiting",
-                                first_path.display(),
+                                store_path.display(),
                                 StoreStatus::Busy.text().unwrap_or("store busy")
                             );
                             let _ = errors.flush();
@@ -668,6 +756,9 @@ fn load_initial_bundle(
                         }
                         Err(_) => {}
                     }
+                }
+                if old_bundle.is_none() {
+                    old_bundle = fallback_old_bundle;
                 }
             }
             Err((rc, msg)) => {
@@ -691,47 +782,74 @@ fn load_initial_bundle(
             return Err(rc);
         }
     };
-    let Some((_, first_path)) = stores.first() else {
+    if stores.is_empty() {
         let _ = writeln!(
             errors,
             "mo serve: {} has no recorded program; provide a source file",
             opts.data_dir.display()
         );
         return Err(1);
-    };
-    match read_store_identity_wait(first_path, true) {
-        Ok((_, Some(prog))) => Ok(InitialBundle {
-            candidate: None,
-            bundle: prog.bundle,
-            old_bundle: None,
-            context: (!prog.context.is_empty()).then_some(prog.context),
-        }),
-        Ok((_, None)) => {
-            let _ = writeln!(
-                errors,
-                "mo serve: {} has no recorded program; provide a source file",
-                first_path.display()
-            );
-            Err(1)
-        }
-        Err(FolderStatus::Owned) => {
-            let _ = writeln!(
-                errors,
-                "mo serve: could not open saved state at {}: {}; stopped waiting",
-                first_path.display(),
-                StoreStatus::Busy.text().unwrap_or("store busy")
-            );
-            Err(MO_EXIT_STORE_BUSY)
-        }
-        Err(err) => {
-            let _ = writeln!(
-                errors,
-                "mo serve: could not read {}: {err:?}",
-                first_path.display()
-            );
-            Err(1)
+    }
+    let mut reference: Option<(String, crate::store::programs::StoredProgram)> = None;
+    for (actor_name, store_path) in &stores {
+        let prog = match read_store_identity_wait(store_path, true) {
+            Ok((_, Some(prog))) => prog,
+            Ok((_, None)) => {
+                let _ = writeln!(
+                    errors,
+                    "mo serve: {} has no recorded program; provide a source file",
+                    store_path.display()
+                );
+                let _ = errors.flush();
+                return Err(1);
+            }
+            Err(FolderStatus::Owned) => {
+                let _ = writeln!(
+                    errors,
+                    "mo serve: could not open saved state at {}: {}; stopped waiting",
+                    store_path.display(),
+                    StoreStatus::Busy.text().unwrap_or("store busy")
+                );
+                let _ = errors.flush();
+                return Err(MO_EXIT_STORE_BUSY);
+            }
+            Err(err) => {
+                let _ = writeln!(
+                    errors,
+                    "mo serve: could not read {}: {err:?}",
+                    store_path.display()
+                );
+                let _ = errors.flush();
+                return Err(1);
+            }
+        };
+        let label = actor_name
+            .clone()
+            .unwrap_or_else(|| store_path.display().to_string());
+        if let Some((ref first_name, ref first_prog)) = reference {
+            if prog.source != first_prog.source || prog.bundle != first_prog.bundle {
+                let _ = writeln!(
+                    errors,
+                    "mo serve: durable actor stores in {} are on divergent program generations (`{first_name}` ordinal {} vs `{label}` ordinal {}); refusing folder-only startup; run `mo serve <source> --data {} --upgrade` to converge all actor stores",
+                    opts.data_dir.display(),
+                    first_prog.ordinal,
+                    prog.ordinal,
+                    opts.data_dir.display()
+                );
+                let _ = errors.flush();
+                return Err(1);
+            }
+        } else {
+            reference = Some((label, prog));
         }
     }
+    let (_, first_prog) = reference.ok_or(1)?;
+    Ok(InitialBundle {
+        candidate: None,
+        bundle: first_prog.bundle,
+        old_bundle: None,
+        context: (!first_prog.context.is_empty()).then_some(first_prog.context),
+    })
 }
 
 struct MultiAdminMux {
@@ -1285,9 +1403,236 @@ pub fn run_serve_hybrid(
         }
         actor.shutdown();
     }
+    if let Some(err) = coord.split_brain_error() {
+        let _ = writeln!(errors, "mo serve: stop: {err}");
+        let _ = errors.flush();
+        exit_code = 70;
+    }
     if exit_code == 0 && is_signalled() {
         let _ = writeln!(errors, "mo serve: stop: a signal asked the service to stop");
         let _ = errors.flush();
     }
     exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::bundle::{BundleFile, write_bundle};
+
+    const ALPHA_SRC: &str = r##"module AlphaMod
+expose Alpha
+
+durable actor Alpha
+  state Int = 1
+  calls val_a
+end
+
+fn val_a(s: Int, _t: Time) : Text
+  "#{s}"
+end
+"##;
+
+    const BETA_SRC: &str = r##"module BetaMod
+expose Beta
+
+durable actor Beta
+  state Int = 10
+  calls val_b
+end
+
+fn val_b(s: Int, _t: Time) : Text
+  "#{s}"
+end
+"##;
+
+    const TWO_ACTOR_MAIN_V1: &str = r##"module Main
+use AlphaMod
+use BetaMod
+
+fn main(alpha: AlphaMod.Alpha, beta: BetaMod.Beta, console: Console)
+  console.print("v1:#{alpha.val_a}:#{beta.val_b}")
+end
+"##;
+
+    const TWO_ACTOR_MAIN_V2: &str = r##"module Main
+use AlphaMod
+use BetaMod
+
+fn main(alpha: AlphaMod.Alpha, beta: BetaMod.Beta, console: Console)
+  console.print("v2:#{alpha.val_a}:#{beta.val_b}")
+end
+"##;
+
+    fn make_two_actor_bundle(main_src: &str) -> (Vec<u8>, [u8; 32]) {
+        write_bundle(
+            "main.mo",
+            &[
+                BundleFile {
+                    path: "alpha-mod.mo".to_string(),
+                    content: ALPHA_SRC.as_bytes().to_vec(),
+                },
+                BundleFile {
+                    path: "beta-mod.mo".to_string(),
+                    content: BETA_SRC.as_bytes().to_vec(),
+                },
+                BundleFile {
+                    path: "main.mo".to_string(),
+                    content: main_src.as_bytes().to_vec(),
+                },
+            ],
+        )
+        .expect("bundle write")
+    }
+
+    fn setup_two_actor_coordinator(
+        tag: &str,
+    ) -> (
+        PathBuf,
+        Arc<HybridCoordinator>,
+        mo_vm::CodeUpgradeReceiver,
+        Vec<u8>,
+        Vec<u8>,
+    ) {
+        let dir =
+            std::env::temp_dir().join(format!("mo-hybrid-coord-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("actors")).expect("mkdir actors");
+
+        let (v1_bundle, v1_digest) = make_two_actor_bundle(TWO_ACTOR_MAIN_V1);
+        let (v2_bundle, _) = make_two_actor_bundle(TWO_ACTOR_MAIN_V2);
+        let mut sources = SourceMap::new();
+        let mut diags = DiagBag::new();
+        let compiled = compile_bundle_for(
+            &v1_bundle,
+            None,
+            None,
+            None,
+            None,
+            [0u8; 32],
+            Some("Alpha"),
+            &mut diags,
+            &mut sources,
+        )
+        .expect("compile v1");
+        let v1_wire = compiled.wire.clone();
+        let initial_gen = extract_generation(&v1_bundle, compiled.wire, compiled.image.file())
+            .expect("initial generation");
+        let actors = extract_durable_actors(&v1_bundle, compiled.image.file());
+        assert_eq!(actors.len(), 2);
+
+        let (upgrade_handle, upgrade_rx) = code_upgrade_channel();
+        let listener_pool = Arc::new(HttpListenerPool::new());
+        let coord = HybridCoordinator::new(
+            initial_gen,
+            HybridRuntimeEnv {
+                engine: mo_vm::Engine::Vm,
+                data_dir: dir.clone(),
+                library: None,
+                unconfined: true,
+                limits: Limits::default(),
+                executable: PathBuf::from("/bin/false"),
+                build_digest: [0u8; 32],
+            },
+            upgrade_handle,
+            listener_pool,
+        );
+
+        let mut hosts = Vec::new();
+        for (svc_idx, name, module_name) in actors {
+            let call_abi = actor_call_abi(compiled.image.file(), svc_idx).expect("abi");
+            let db_path = dir.join("actors").join(format!("{name}.sqlite"));
+            let cfg = DurableActorStartConfig {
+                bundle_spec: OwnedDurableBundleSpec {
+                    engine: mo_vm::Engine::Vm,
+                    candidate: Some((v1_bundle.clone(), v1_digest)),
+                    initial_context: None,
+                    actor: Some(name.clone()),
+                    db_path,
+                    library: None,
+                    upgrade: false,
+                    adopt: false,
+                    migration: None,
+                    unconfined: true,
+                    limits: Limits::default(),
+                    executable: PathBuf::from("/bin/false"),
+                    build_digest: [0u8; 32],
+                    now_monotonic_us: 0,
+                },
+                actor_name: name.clone(),
+                module_name,
+                upgrade_actor_selector: Some(name),
+                descriptor: svc_idx,
+                actor_call_abi: call_abi,
+                authorities: Vec::new(),
+                admin_listener: None,
+                upgrade_sync: Some(Arc::clone(&coord) as Arc<dyn UpgradeSync>),
+                on_stop_wake: None,
+            };
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let host = DurableActorHost::start(cfg, &mut out, &mut err).expect("start actor");
+            hosts.push(host);
+        }
+        coord.set_actor_hosts(hosts);
+        (dir, coord, upgrade_rx, v1_wire, v2_bundle)
+    }
+
+    #[test]
+    fn peer_commit_failure_records_split_brain_and_does_not_promote_active() {
+        let (dir, coord, _upgrade_rx, v1_wire, v2_bundle) =
+            setup_two_actor_coordinator("peer-fail");
+        coord
+            .prepare(&v2_bundle, None, &[], Some("Alpha"), None)
+            .expect("prepare v2");
+        coord.prepare_activation().expect("stage peer Beta");
+
+        let beta = coord
+            .actor_hosts()
+            .into_iter()
+            .find(|h| h.actor_name() == "Beta")
+            .expect("Beta host");
+        beta.shutdown();
+
+        let err = coord
+            .commit()
+            .expect_err("peer commit failure must return Err instead of silent split-brain");
+        assert!(
+            err.contains("Beta") && err.contains("--upgrade"),
+            "unexpected error: {err}"
+        );
+        assert!(coord.split_brain_error().is_some());
+        assert_eq!(coord.active_wire(), v1_wire);
+
+        for host in coord.actor_hosts() {
+            host.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduler_activation_failure_records_split_brain_and_does_not_promote_active() {
+        let (dir, coord, upgrade_rx, v1_wire, v2_bundle) =
+            setup_two_actor_coordinator("sched-fail");
+        coord
+            .prepare(&v2_bundle, None, &[], Some("Alpha"), None)
+            .expect("prepare v2");
+        coord.prepare_activation().expect("stage peer Beta");
+        drop(upgrade_rx);
+
+        let err = coord
+            .commit()
+            .expect_err("scheduler activation failure must return Err");
+        assert!(
+            err.contains("scheduler activation failed") && err.contains("--upgrade"),
+            "unexpected error: {err}"
+        );
+        assert!(coord.split_brain_error().is_some());
+        assert_eq!(coord.active_wire(), v1_wire);
+
+        for host in coord.actor_hosts() {
+            host.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

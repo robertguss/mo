@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use mo_bytecode::{BytecodeFile, FunctionKind, OPCODE_MASK, OPCODE_VARIABLE_SHIFT, VerifiedBytecode};
+use mo_bytecode::{
+    BytecodeFile, FunctionKind, OPCODE_MASK, OPCODE_VARIABLE_SHIFT, VerifiedBytecode,
+};
 use mo_def::Opcode;
 use mo_heap::{HeapObj, Value};
 

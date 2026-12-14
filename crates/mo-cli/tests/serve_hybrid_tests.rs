@@ -1044,3 +1044,224 @@ end
     assert!(exit2.success(), "serve2 failed to stop cleanly: {exit2}");
     Ok(())
 }
+
+#[test]
+fn folder_only_startup_refuses_divergent_actor_generations_and_upgrade_converges() -> TestResult<()>
+{
+    let dir = TempDir::new("hybrid-divergent")?;
+    let v1_dir = dir.path().join("v1");
+    let v2_dir = dir.path().join("v2");
+    let data_v1 = dir.path().join("data-v1");
+    let data_v2 = dir.path().join("data-v2");
+    let divergent = dir.path().join("divergent");
+    fs::create_dir_all(&v1_dir)?;
+    fs::create_dir_all(&v2_dir)?;
+    fs::create_dir_all(&data_v1)?;
+    fs::create_dir_all(&data_v2)?;
+    fs::create_dir_all(divergent.join("actors"))?;
+
+    let alpha_src = r##"module AlphaMod
+expose Alpha
+
+durable actor Alpha
+  state Int = 1
+  calls val_a
+end
+
+fn val_a(s: Int, _t: Time) : Text
+  "#{s}"
+end
+"##;
+    let beta_src = r##"module BetaMod
+expose Beta
+
+durable actor Beta
+  state Int = 10
+  calls val_b
+end
+
+fn val_b(s: Int, _t: Time) : Text
+  "#{s}"
+end
+"##;
+    let main_program = |tag: &str| {
+        format!(
+            r##"module Main
+use AlphaMod
+use BetaMod
+use HttpServer
+use Web
+
+struct Ctx
+  alpha: AlphaMod.Alpha
+  beta: BetaMod.Beta
+end
+
+fn ver_route(c: Ctx, _w: Web.Context) : HttpServer.Response
+  HttpServer.text(200, "{tag}:#{{c.alpha.val_a}}:#{{c.beta.val_b}}")
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, alpha: AlphaMod.Alpha, beta: BetaMod.Beta)
+  port = (env.get("MO_PORT") or "0").to_int or 0
+  router = Web.new[Ctx]().get("/ver", ver_route)
+  listener = HttpServer.listen(http, HttpServer.config("127.0.0.1", port)) or stop "listen"
+  case Web.serve(router, Ctx(alpha: alpha, beta: beta), listener, procs)
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+"##
+        )
+    };
+
+    let main_v1 = v1_dir.join("main.mo");
+    let main_v2 = v2_dir.join("main.mo");
+    fs::write(v1_dir.join("alpha-mod.mo"), alpha_src)?;
+    fs::write(v1_dir.join("beta-mod.mo"), beta_src)?;
+    fs::write(&main_v1, main_program("v1"))?;
+    fs::write(v2_dir.join("alpha-mod.mo"), alpha_src)?;
+    fs::write(v2_dir.join("beta-mod.mo"), beta_src)?;
+    fs::write(&main_v2, main_program("v2"))?;
+
+    let ready_v1 = dir.path().join("ready-v1.json");
+    let mut serve_v1 = ChildGuard::new(
+        Command::new(mo_bin())
+            .args([
+                "serve",
+                main_v1.to_str().ok_or("v1 path")?,
+                "--data",
+                data_v1.to_str().ok_or("data v1")?,
+                "--port",
+                "0",
+                "--bind",
+                "127.0.0.1",
+                "--ready-file",
+                ready_v1.to_str().ok_or("ready v1")?,
+                "--unconfined",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let port_v1 = wait_for_ready_port(&ready_v1, &mut serve_v1)?;
+    assert_eq!(
+        http_get_text(port_v1, "/ver")?,
+        (200, "v1:1:10".to_string())
+    );
+    assert!(serve_v1.terminate_and_wait()?.success());
+
+    let ready_v2 = dir.path().join("ready-v2.json");
+    let mut serve_v2 = ChildGuard::new(
+        Command::new(mo_bin())
+            .args([
+                "serve",
+                main_v2.to_str().ok_or("v2 path")?,
+                "--data",
+                data_v2.to_str().ok_or("data v2")?,
+                "--port",
+                "0",
+                "--bind",
+                "127.0.0.1",
+                "--ready-file",
+                ready_v2.to_str().ok_or("ready v2")?,
+                "--unconfined",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let port_v2 = wait_for_ready_port(&ready_v2, &mut serve_v2)?;
+    assert_eq!(
+        http_get_text(port_v2, "/ver")?,
+        (200, "v2:1:10".to_string())
+    );
+    assert!(serve_v2.terminate_and_wait()?.success());
+
+    fs::copy(
+        data_v2.join("actors/Alpha.sqlite"),
+        divergent.join("actors/Alpha.sqlite"),
+    )?;
+    fs::copy(
+        data_v1.join("actors/Beta.sqlite"),
+        divergent.join("actors/Beta.sqlite"),
+    )?;
+
+    let refused = Command::new(mo_bin())
+        .args([
+            "serve",
+            "--data",
+            divergent.to_str().ok_or("divergent")?,
+            "--port",
+            "0",
+            "--bind",
+            "127.0.0.1",
+            "--unconfined",
+        ])
+        .output()?;
+    assert_eq!(
+        refused.status.code(),
+        Some(1),
+        "divergent actor stores must fail folder-only startup: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_err.contains("divergent program generations") && refused_err.contains("--upgrade"),
+        "expected actionable --upgrade convergence refusal, got: {refused_err}"
+    );
+
+    let ready_conv = dir.path().join("ready-conv.json");
+    let mut serve_conv = ChildGuard::new(
+        Command::new(mo_bin())
+            .args([
+                "serve",
+                main_v2.to_str().ok_or("v2 path")?,
+                "--data",
+                divergent.to_str().ok_or("divergent")?,
+                "--upgrade",
+                "--port",
+                "0",
+                "--bind",
+                "127.0.0.1",
+                "--ready-file",
+                ready_conv.to_str().ok_or("ready conv")?,
+                "--unconfined",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let port_conv = wait_for_ready_port(&ready_conv, &mut serve_conv)?;
+    assert_eq!(
+        http_get_text(port_conv, "/ver")?,
+        (200, "v2:1:10".to_string())
+    );
+    assert!(serve_conv.terminate_and_wait()?.success());
+
+    let ready_reopen = dir.path().join("ready-reopen.json");
+    let mut serve_reopen = ChildGuard::new(
+        Command::new(mo_bin())
+            .args([
+                "serve",
+                "--data",
+                divergent.to_str().ok_or("divergent")?,
+                "--port",
+                "0",
+                "--bind",
+                "127.0.0.1",
+                "--ready-file",
+                ready_reopen.to_str().ok_or("ready reopen")?,
+                "--unconfined",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let port_reopen = wait_for_ready_port(&ready_reopen, &mut serve_reopen)?;
+    assert_eq!(
+        http_get_text(port_reopen, "/ver")?,
+        (200, "v2:1:10".to_string())
+    );
+    assert!(serve_reopen.terminate_and_wait()?.success());
+    Ok(())
+}

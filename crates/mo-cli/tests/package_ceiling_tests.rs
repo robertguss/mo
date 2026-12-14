@@ -155,11 +155,19 @@ fn a_listed_capability_covers_the_handles_only_it_can_open() -> Result<(), Box<d
         ],
     )?;
     let (status, stderr) = check(&dir)?;
-    assert_eq!(status, Some(0), "Files covers ReadFiles and Files.File: {stderr}");
+    assert_eq!(
+        status,
+        Some(0),
+        "Files covers ReadFiles and Files.File: {stderr}"
+    );
 
     fs::write(dir.join("mo.toml"), manifest("\"Clock\", \"ReadFiles\""))?;
     let (status, stderr) = check(&dir)?;
-    assert_eq!(status, Some(0), "ReadFiles covers ReadFiles.open + read_at: {stderr}");
+    assert_eq!(
+        status,
+        Some(0),
+        "ReadFiles covers ReadFiles.open + read_at: {stderr}"
+    );
     let bc_path = dir.join("read_only.bc");
     let emit_out = Command::new(env!("CARGO_BIN_EXE_mo"))
         .args(["emit", "main.mo", "-o"])
@@ -197,7 +205,11 @@ fn a_listed_capability_covers_the_handles_only_it_can_open() -> Result<(), Box<d
         );
         fs::write(dir.join("outer/outer.mo"), mutating)?;
         let (status, stderr) = check(&dir)?;
-        assert_eq!(status, Some(1), "{label} must fail under ReadFiles: {stderr}");
+        assert_eq!(
+            status,
+            Some(1),
+            "{label} must fail under ReadFiles: {stderr}"
+        );
         assert!(
             stderr.contains("error E1111")
                 && stderr.contains("Files is not in allow = [\"ReadFiles\"]"),

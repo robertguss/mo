@@ -5,9 +5,7 @@ use mo_def::ErrorCode;
 use mo_def::limits::MO_LIMIT_PROGRAM_CHECK_WORK;
 
 use crate::abilities::TypeArgument;
-use crate::checked::{
-    CheckedAbilityUse, CheckedBody, CheckedProgram, CheckedSpec, ConstructorRef,
-};
+use crate::checked::{CheckedAbilityUse, CheckedBody, CheckedProgram, CheckedSpec, ConstructorRef};
 use crate::ids::{ModuleId, ProofId, SymRef, TypeId};
 use crate::types::{SourceTypeKind, capability_allowed, is_capability_name};
 
@@ -129,7 +127,10 @@ impl ParamGraph {
         );
         for src in params {
             if src != target_param {
-                self.reverse_edges.entry(target_param).or_default().push(src);
+                self.reverse_edges
+                    .entry(target_param)
+                    .or_default()
+                    .push(src);
             }
             if module_allow(program, target_module).is_some() {
                 self.modules.entry(src).or_default().insert(target_module);
@@ -225,7 +226,14 @@ impl ParamGraph {
         for method in &proof.user_methods {
             self.record_type_args(program, fields, &method.arguments, method.function.module);
             for &part in &method.parts {
-                self.record_proof(program, fields, nominal_params, part, seen_proofs, seen_types);
+                self.record_proof(
+                    program,
+                    fields,
+                    nominal_params,
+                    part,
+                    seen_proofs,
+                    seen_types,
+                );
             }
         }
         for &part in proof
@@ -234,7 +242,14 @@ impl ParamGraph {
             .chain(&proof.encode_parts)
             .chain(&proof.decode_parts)
         {
-            self.record_proof(program, fields, nominal_params, part, seen_proofs, seen_types);
+            self.record_proof(
+                program,
+                fields,
+                nominal_params,
+                part,
+                seen_proofs,
+                seen_types,
+            );
         }
     }
 
@@ -275,9 +290,7 @@ impl ParamGraph {
                     try_info.result,
                     seen_types,
                 );
-                if let Some(ConstructorRef::Source(sym)) =
-                    try_info.failure.or(try_info.wrapper)
-                {
+                if let Some(ConstructorRef::Source(sym)) = try_info.failure.or(try_info.wrapper) {
                     self.record_type_args(program, fields, &try_info.arguments, sym.module);
                 }
                 for ab in &try_info.abilities {
@@ -342,9 +355,9 @@ impl ParamGraph {
         seen_proofs: &mut BTreeSet<ProofId>,
         seen_types: &mut BTreeSet<TypeId>,
     ) {
-        let target_mod = spec
-            .subject
-            .map_or(spec.module, |id| program.functions[id.index()].symbol.module);
+        let target_mod = spec.subject.map_or(spec.module, |id| {
+            program.functions[id.index()].symbol.module
+        });
         self.record_type_args(program, fields, &spec.arguments, target_mod);
         for ab in &spec.abilities {
             self.record_proof(
@@ -443,7 +456,13 @@ fn build_param_modules(
         );
     }
     for constant in &program.constants {
-        graph.record_named_in_type(program, fields, nominal_params, constant.ty, &mut seen_types);
+        graph.record_named_in_type(
+            program,
+            fields,
+            nominal_params,
+            constant.ty,
+            &mut seen_types,
+        );
         graph.record_body(
             program,
             fields,
@@ -454,7 +473,13 @@ fn build_param_modules(
         );
     }
     for service in &program.services {
-        graph.record_named_in_type(program, fields, nominal_params, service.state, &mut seen_types);
+        graph.record_named_in_type(
+            program,
+            fields,
+            nominal_params,
+            service.state,
+            &mut seen_types,
+        );
         graph.record_body(
             program,
             fields,
@@ -506,13 +531,7 @@ struct CeilingContext<'a> {
 }
 
 impl<'a> CeilingContext<'a> {
-    fn check_single_use(
-        &mut self,
-        module: ModuleId,
-        span: Span,
-        ty: TypeId,
-        diags: &mut DiagBag,
-    ) {
+    fn check_single_use(&mut self, module: ModuleId, span: Span, ty: TypeId, diags: &mut DiagBag) {
         let Some(allow) = module_allow(self.program, module) else {
             return;
         };
@@ -678,7 +697,10 @@ impl<'a> CeilingContext<'a> {
             let span = tree.node(expression.syntax).span;
             self.check_nominal_type(span, expression.ty, &mut BTreeSet::new(), diags);
             if let Some(allow) = own_allow
-                && expression.native.as_deref().is_some_and(is_mutating_file_op)
+                && expression
+                    .native
+                    .as_deref()
+                    .is_some_and(is_mutating_file_op)
                 && !capability_allowed(allow, "Files")
                 && self
                     .reported_sites
@@ -695,9 +717,7 @@ impl<'a> CeilingContext<'a> {
             if let Some(try_info) = &expression.try_info {
                 self.check_single_use(module, span, try_info.result, diags);
                 self.check_nominal_type(span, try_info.result, &mut BTreeSet::new(), diags);
-                if let Some(ConstructorRef::Source(sym)) =
-                    try_info.failure.or(try_info.wrapper)
-                {
+                if let Some(ConstructorRef::Source(sym)) = try_info.failure.or(try_info.wrapper) {
                     self.check_type_arguments(sym.module, span, &try_info.arguments, diags);
                 }
                 self.check_abilities(span, &try_info.abilities, diags);
@@ -734,9 +754,9 @@ impl<'a> CeilingContext<'a> {
             .tree
             .node(spec.syntax)
             .span;
-        let target_mod = spec
-            .subject
-            .map_or(spec.module, |id| self.program.functions[id.index()].symbol.module);
+        let target_mod = spec.subject.map_or(spec.module, |id| {
+            self.program.functions[id.index()].symbol.module
+        });
         self.check_type_arguments(target_mod, span, &spec.arguments, diags);
         self.check_abilities(span, &spec.abilities, diags);
         self.check_body_with_extra(spec.module, &spec.body, None, diags);
