@@ -132,19 +132,23 @@ pub(crate) fn plain_relative(bytes: &[u8]) -> bool {
     true
 }
 
+pub(crate) const RESERVED_SERVICE_STORE_NAMES: [&str; 9] = [
+    "service.sqlite",
+    "service.sqlite-wal",
+    "service.sqlite-shm",
+    "service.sqlite-journal",
+    "actors.sqlite",
+    "actors.sqlite-wal",
+    "actors.sqlite-shm",
+    "actors.sqlite-journal",
+    "actors",
+];
+
 pub(crate) fn is_reserved_service_store_path(norm: &str) -> bool {
-    matches!(
-        norm,
-        "service.sqlite"
-            | "service.sqlite-wal"
-            | "service.sqlite-shm"
-            | "service.sqlite-journal"
-            | "actors.sqlite"
-            | "actors.sqlite-wal"
-            | "actors.sqlite-shm"
-            | "actors.sqlite-journal"
-            | "actors"
-    ) || norm.starts_with("actors/")
+    let first = norm.split('/').next().unwrap_or("");
+    RESERVED_SERVICE_STORE_NAMES
+        .iter()
+        .any(|reserved| first.eq_ignore_ascii_case(reserved))
 }
 
 pub(crate) fn join_path(prefix: &str, path: &str) -> String {

@@ -757,6 +757,10 @@ fn mo_serve_unifies_data_root_protects_actor_stores_and_creates_0600_sqlite() ->
 
     fs::write(src_dir.join("src-only.txt"), "source-tree")?;
     fs::write(data_dir.join("data-only.txt"), "data-tree")?;
+    fs::create_dir_all(data_dir.join("work"))?;
+    std::os::unix::fs::symlink("service.sqlite", data_dir.join("link_store"))?;
+    std::os::unix::fs::symlink("actors", data_dir.join("link_actors"))?;
+    std::os::unix::fs::symlink(".", data_dir.join("link_root"))?;
 
     let main_mo = src_dir.join("main.mo");
     fs::write(
@@ -802,12 +806,24 @@ fn check_route(c: Ctx, _w: Web.Context) : HttpServer.Response
   rf_sees_db = c.rfiles.exists?("app.sqlite")
   f_sees_data = c.files.exists?("data-only.txt")
   f_sees_src = c.files.exists?("src-only.txt")
-  f_sees_store = c.files.exists?("service.sqlite") or c.files.exists?("actors")
+  f_sees_store = c.files.exists?("service.sqlite") or c.files.exists?("Service.sqlite") or c.files.exists?("actors") or c.files.exists?("link_store") or c.files.exists?("link_actors")
   rf_blocked = case c.rfiles.read_bytes("service.sqlite")
     Error(_): true
     Ok(_): false
   end
-  f_list = case c.files.list(".")
+  symlink_write_blocked = case c.files.write_text("link_actors/evil.txt", "owned")
+    Error(_): true
+    Ok(_): false
+  end
+  sql_store_blocked = case c.sql.open("Service.sqlite")
+    Error(_):
+      case c.sql.open("link_actors/evil.sqlite")
+        Error(_): true
+        Ok(_): false
+      end
+    Ok(_): false
+  end
+  f_list = case c.files.list("link_root")
     Ok(names): names.join(",")
     Error(_): "ERR"
   end
@@ -842,13 +858,31 @@ fn check_route(c: Ctx, _w: Web.Context) : HttpServer.Response
       inbox.close
       val
   end
-  pwd_out = case c.cmd.allow_programs(["pwd"]).run("pwd", [], 5.seconds)
+  cmd_root_blocked = case c.cmd.allow_programs(["pwd"]).run("pwd", [], 5.seconds)
+    Error(Command.OutsideFolder(path: _)): true
+    Error(_): false
+    Ok(_): false
+  end
+  cmd_actors_blocked = case c.cmd.within("link_actors").allow_programs(["pwd"]).run("pwd", [], 5.seconds)
+    Error(Command.OutsideFolder(path: _)): true
+    Error(_): false
+    Ok(_): false
+  end
+  cmd_read_root_blocked = case c.cmd.allow_read_path(c.rfiles, ".")
+    Error(_):
+      case c.cmd.allow_read_path(c.rfiles, "link_store")
+        Error(_): true
+        Ok(_): false
+      end
+    Ok(_): false
+  end
+  pwd_out = case c.cmd.within("work").allow_programs(["pwd"]).run("pwd", [], 5.seconds)
     Ok(o): o.stdout.trim
     Error(e): "CMD_ERR:#{e}"
   end
   HttpServer.text(
     200,
-    "#{f_sees_db}|#{rf_sees_db}|#{f_sees_data}|#{f_sees_src}|#{f_sees_store}|#{rf_blocked}|#{worker_blocked}|#{f_list}|#{pwd_out}"
+    "#{f_sees_db}|#{rf_sees_db}|#{f_sees_data}|#{f_sees_src}|#{f_sees_store}|#{rf_blocked}|#{worker_blocked}|#{f_list}|#{pwd_out}|#{symlink_write_blocked}|#{sql_store_blocked}|#{cmd_root_blocked}|#{cmd_actors_blocked}|#{cmd_read_root_blocked}"
   )
 end
 
@@ -904,9 +938,9 @@ end
     let port1 = wait_for_ready_port(&ready1, &mut serve1)?;
     let (st1, body1) = http_get_text(port1, "/check")?;
     assert_eq!(st1, 200, "serve1 /check failed: {body1}");
-    let canon_data = fs::canonicalize(&data_dir)?;
+    let canon_work = fs::canonicalize(data_dir.join("work"))?;
     let parts1: Vec<&str> = body1.split('|').collect();
-    assert_eq!(parts1.len(), 9, "unexpected response: {body1}");
+    assert_eq!(parts1.len(), 14, "unexpected response: {body1}");
     assert_eq!(parts1[0], "true", "Files must see app.sqlite: {body1}");
     assert_eq!(parts1[1], "true", "ReadFiles must see app.sqlite: {body1}");
     assert_eq!(parts1[2], "true", "Files must see data-only.txt: {body1}");
@@ -927,11 +961,38 @@ end
         "spawned worker must reject service.sqlite: {body1}"
     );
     assert!(
-        !parts1[7].contains("service.sqlite") && !parts1[7].contains("actors"),
-        "list(.) must omit reserved stores: {body1}"
+        !parts1[7]
+            .split(',')
+            .any(|name| name == "service.sqlite" || name == "actors"),
+        "list(link_root) must omit reserved stores: {body1}"
     );
     let cmd_pwd1 = fs::canonicalize(parts1[8])?;
-    assert_eq!(cmd_pwd1, canon_data, "Command pwd must equal --data DIR");
+    assert_eq!(
+        cmd_pwd1, canon_work,
+        "Command.within(work) pwd must equal --data DIR/work"
+    );
+    assert_eq!(
+        parts1[9], "true",
+        "symlink write to actors/ must be blocked: {body1}"
+    );
+    assert_eq!(
+        parts1[10], "true",
+        "Sqlite open of case/symlink store must be blocked: {body1}"
+    );
+    assert_eq!(
+        parts1[11], "true",
+        "unnarrowed Command at --data DIR root must fail closed: {body1}"
+    );
+    assert_eq!(
+        parts1[12], "true",
+        "Command.within(link_actors) must fail closed: {body1}"
+    );
+    assert_eq!(
+        parts1[13], "true",
+        "Command.allow_read_path(., link_store) must fail closed: {body1}"
+    );
+    assert!(!data_dir.join("actors/evil.txt").exists());
+    assert!(!data_dir.join("actors/evil.sqlite").exists());
 
     let db_mode = fs::metadata(data_dir.join("app.sqlite"))?
         .permissions()
@@ -976,7 +1037,8 @@ end
     assert_eq!(parts2[0], "true");
     assert_eq!(parts2[2], "true");
     assert_eq!(parts2[3], "false");
-    assert_eq!(fs::canonicalize(parts2[8])?, canon_data);
+    assert_eq!(fs::canonicalize(parts2[8])?, canon_work);
+    assert_eq!(parts2[11], "true");
 
     let exit2 = serve2.terminate_and_wait()?;
     assert!(exit2.success(), "serve2 failed to stop cleanly: {exit2}");

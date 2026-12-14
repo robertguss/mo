@@ -36,15 +36,23 @@ use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 use crate::HostError;
 #[cfg(unix)]
 use crate::confine::ExecDeadline;
-use crate::files_common::{FileStatus, find_case_tag, join_path, normalize_path};
+use crate::files_common::{
+    FileStatus, find_case_tag, is_reserved_service_store_path, join_path, normalize_path,
+};
 #[cfg(unix)]
-use crate::real_files::{PathMode, ResolverState, dir_fd_path, resolve};
+use crate::real_files::{
+    PathMode, ProtectedStoreIds, ResolverState, dir_fd_path, resolve_checked, stat_identity,
+};
 
 #[cfg(unix)]
 struct RealCommandCap {
     fd: OwnedFd,
     pending: bool,
     forbidden: bool,
+    protect_service_stores: bool,
+    at_protected_root: bool,
+    #[cfg(test)]
+    allow_unconfined: bool,
     prefix: Option<String>,
     allowed: Option<Vec<String>>,
     loopback: crate::network::LoopbackAccess,
@@ -762,6 +770,12 @@ fn spawn_confined_child(
         let esc = root.prefix.as_deref().unwrap_or("");
         return Err(("outside_folder:", esc.to_string()));
     }
+    if root.at_protected_root && !root.pending {
+        return Err((
+            "outside_folder:",
+            "narrow Command with within(...) before running under --data".to_string(),
+        ));
+    }
     if !program_allowed(&root.allowed, prog) {
         return Err(("not_permitted:", prog.to_string()));
     }
@@ -771,8 +785,29 @@ fn spawn_confined_child(
         if rel.len() >= MO_LIMIT_HOST_PATH_SIZE as usize {
             return Err(("spawn_failed:path too long", String::new()));
         }
-        match resolve(resolver, root.fd.as_fd(), rel, PathMode::Folder) {
-            Ok(r) => Some(r.fd),
+        if root.protect_service_stores && is_reserved_service_store_path(rel) {
+            return Err(("outside_folder:", rel.to_string()));
+        }
+        match resolve_checked(
+            resolver,
+            root.fd.as_fd(),
+            rel,
+            PathMode::Folder,
+            root.protect_service_stores,
+        ) {
+            Ok(r) => {
+                if root.at_protected_root
+                    && fstat(root.fd.as_fd())
+                        .ok()
+                        .is_some_and(|root_st| stat_identity(&root_st) == stat_identity(&r.stat))
+                {
+                    return Err((
+                        "outside_folder:",
+                        "narrow Command with within(...) before running under --data".to_string(),
+                    ));
+                }
+                Some(r.fd)
+            }
             Err(rerr) if rerr.containment || rerr.status == FileStatus::NotAllowed => {
                 return Err(("outside_folder:", rel.to_string()));
             }
@@ -1050,6 +1085,8 @@ pub(crate) fn make_real_command(
     heap: &Heap,
     open_folders: &std::sync::Arc<crate::HandleCounter>,
     folder_fd: BorrowedFd<'_>,
+    protect_service_stores: bool,
+    #[cfg(test)] allow_unconfined: bool,
     ty: u32,
 ) -> Result<Value, HostError> {
     if u64::from(open_folders.get()) >= MO_LIMIT_OPEN_FOLDERS {
@@ -1070,6 +1107,10 @@ pub(crate) fn make_real_command(
         fd,
         pending: false,
         forbidden: false,
+        protect_service_stores,
+        at_protected_root: protect_service_stores,
+        #[cfg(test)]
+        allow_unconfined,
         prefix: None,
         allowed: None,
         loopback: crate::network::LoopbackAccess::Denied,
@@ -1084,6 +1125,10 @@ pub(crate) struct WorkerCommand {
     fd: OwnedFd,
     pending: bool,
     forbidden: bool,
+    protect_service_stores: bool,
+    at_protected_root: bool,
+    #[cfg(test)]
+    allow_unconfined: bool,
     prefix: Option<String>,
     allowed: Option<Vec<String>>,
     loopback: crate::network::LoopbackAccess,
@@ -1100,6 +1145,10 @@ pub(crate) fn worker_seed(cap: &Value) -> Option<WorkerCommand> {
         fd: fcntl_dupfd_cloexec(&real.fd, 0).ok()?,
         pending: real.pending,
         forbidden: real.forbidden,
+        protect_service_stores: real.protect_service_stores,
+        at_protected_root: real.at_protected_root,
+        #[cfg(test)]
+        allow_unconfined: real.allow_unconfined,
         prefix: real.prefix.clone(),
         allowed: real.allowed.clone(),
         loopback: real.loopback.clone(),
@@ -1122,6 +1171,10 @@ pub(crate) fn restore_worker(
         fd,
         pending: seed.pending,
         forbidden: seed.forbidden,
+        protect_service_stores: seed.protect_service_stores,
+        at_protected_root: seed.at_protected_root,
+        #[cfg(test)]
+        allow_unconfined: seed.allow_unconfined,
         prefix: seed.prefix.clone(),
         allowed: seed.allowed.clone(),
         loopback: seed.loopback.clone(),
@@ -1218,6 +1271,10 @@ fn command_allow_loopback(
                 fd,
                 pending: r.pending,
                 forbidden: r.forbidden,
+                protect_service_stores: r.protect_service_stores,
+                at_protected_root: r.at_protected_root,
+                #[cfg(test)]
+                allow_unconfined: r.allow_unconfined,
                 prefix: r.prefix.clone(),
                 allowed: r.allowed.clone(),
                 loopback,
@@ -1290,6 +1347,10 @@ fn command_allow_programs(
                 fd,
                 pending: r.pending,
                 forbidden: r.forbidden,
+                protect_service_stores: r.protect_service_stores,
+                at_protected_root: r.at_protected_root,
+                #[cfg(test)]
+                allow_unconfined: r.allow_unconfined,
                 prefix: r.prefix.clone(),
                 allowed: Some(next_allowed),
                 loopback: r.loopback.clone(),
@@ -1373,6 +1434,8 @@ fn command_within_real(
     let make_cap = |fd: OwnedFd,
                     pending: bool,
                     forbidden: bool,
+                    protect_service_stores: bool,
+                    at_protected_root: bool,
                     prefix: Option<String>|
      -> Result<Value, HostError> {
         open_folders.reserve(
@@ -1383,6 +1446,10 @@ fn command_within_real(
             fd,
             pending,
             forbidden,
+            protect_service_stores,
+            at_protected_root,
+            #[cfg(test)]
+            allow_unconfined: orig.allow_unconfined,
             prefix,
             allowed: orig.allowed.clone(),
             loopback: orig.loopback.clone(),
@@ -1393,11 +1460,25 @@ fn command_within_real(
     };
 
     if orig.forbidden {
-        return make_cap(dup_orig()?, false, true, orig.prefix.clone());
+        return make_cap(
+            dup_orig()?,
+            false,
+            true,
+            orig.protect_service_stores,
+            orig.at_protected_root,
+            orig.prefix.clone(),
+        );
     }
 
     let Ok(norm) = normalize_path(raw.as_bytes()) else {
-        return make_cap(dup_orig()?, false, true, Some(raw.to_string()));
+        return make_cap(
+            dup_orig()?,
+            false,
+            true,
+            orig.protect_service_stores,
+            orig.at_protected_root,
+            Some(raw.to_string()),
+        );
     };
     let joined = if orig.pending {
         match &orig.prefix {
@@ -1409,20 +1490,71 @@ fn command_within_real(
     };
 
     if joined.is_empty() {
-        return make_cap(dup_orig()?, false, false, None);
+        return make_cap(
+            dup_orig()?,
+            false,
+            false,
+            orig.protect_service_stores,
+            orig.at_protected_root,
+            None,
+        );
+    }
+
+    if orig.protect_service_stores && is_reserved_service_store_path(&joined) {
+        return make_cap(
+            dup_orig()?,
+            false,
+            true,
+            orig.protect_service_stores,
+            orig.at_protected_root,
+            Some(raw.to_string()),
+        );
     }
 
     if joined.len() < MO_LIMIT_HOST_PATH_SIZE as usize {
-        match resolve(resolver, orig.fd.as_fd(), &joined, PathMode::Folder) {
-            Ok(resolved) => return make_cap(resolved.fd, false, false, None),
+        match resolve_checked(
+            resolver,
+            orig.fd.as_fd(),
+            &joined,
+            PathMode::Folder,
+            orig.protect_service_stores,
+        ) {
+            Ok(resolved) => {
+                let stayed_at_root = orig.at_protected_root
+                    && fstat(orig.fd.as_fd()).ok().is_some_and(|root_st| {
+                        stat_identity(&root_st) == stat_identity(&resolved.stat)
+                    });
+                return make_cap(
+                    resolved.fd,
+                    false,
+                    false,
+                    stayed_at_root,
+                    stayed_at_root,
+                    None,
+                );
+            }
             Err(rerr) if rerr.containment => {
-                return make_cap(dup_orig()?, false, true, Some(raw.to_string()));
+                return make_cap(
+                    dup_orig()?,
+                    false,
+                    true,
+                    orig.protect_service_stores,
+                    orig.at_protected_root,
+                    Some(raw.to_string()),
+                );
             }
             Err(_) => {}
         }
     }
 
-    make_cap(dup_orig()?, true, false, Some(joined))
+    make_cap(
+        dup_orig()?,
+        true,
+        false,
+        orig.protect_service_stores,
+        orig.at_protected_root,
+        Some(joined),
+    )
 }
 
 fn command_run_fake(
@@ -1616,12 +1748,16 @@ fn command_run_real(
     )?;
     let cpu_seconds = ((timeout_us as u64).saturating_add(999_999) / 1_000_000).saturating_add(1);
 
+    #[cfg(test)]
+    let require_confinement = !root.allow_unconfined;
+    #[cfg(not(test))]
+    let require_confinement = true;
     let (mut child, tmp_guard) = match spawn_confined_child(
         resolver,
         root,
         (prog, &args[2]),
         cpu_seconds,
-        false,
+        require_confinement,
         (Some(deadline), cancel),
         stdin.is_some(),
     ) {
@@ -2101,11 +2237,37 @@ fn extra_command_path(
     root: BorrowedFd<'_>,
     input: &str,
     writable: bool,
+    protect_service_stores: bool,
 ) -> Option<crate::confine::CommandPath> {
     let relative = normalize_path(input.as_bytes()).ok()?;
-    let resolved = resolve(resolver, root, &relative, PathMode::Folder)
-        .or_else(|_| resolve(resolver, root, &relative, PathMode::Read))
-        .ok()?;
+    if protect_service_stores && (relative.is_empty() || is_reserved_service_store_path(&relative))
+    {
+        return None;
+    }
+    let resolved = resolve_checked(
+        resolver,
+        root,
+        &relative,
+        PathMode::Folder,
+        protect_service_stores,
+    )
+    .or_else(|_| {
+        resolve_checked(
+            resolver,
+            root,
+            &relative,
+            PathMode::Read,
+            protect_service_stores,
+        )
+    })
+    .ok()?;
+    if protect_service_stores {
+        let protected = ProtectedStoreIds::collect(root);
+        if protected.is_root_stat(&resolved.stat) || protected.fd_is_protected(resolved.fd.as_fd())
+        {
+            return None;
+        }
+    }
     let path = dir_fd_path(resolved.fd.as_fd(), true)?;
     Some(crate::confine::CommandPath {
         path: PathBuf::from(path),
@@ -2178,6 +2340,10 @@ fn set_command_profile(
         fd,
         pending: root.pending,
         forbidden: root.forbidden,
+        protect_service_stores: root.protect_service_stores,
+        at_protected_root: root.at_protected_root,
+        #[cfg(test)]
+        allow_unconfined: root.allow_unconfined,
         prefix: root.prefix.clone(),
         allowed: root.allowed.clone(),
         loopback: root.loopback.clone(),
@@ -2240,15 +2406,39 @@ pub(crate) fn call_command(
                         profile.env = env;
                     } else {
                         let paths = if op == HostOpId::CommandAllowWorkspacePaths {
+                            if root.at_protected_root && !root.pending {
+                                return command_error_tag(
+                                    heap,
+                                    types,
+                                    result_ty,
+                                    "outside_folder:",
+                                    "narrow Command with within(...) before granting workspace paths under --data",
+                                );
+                            }
                             let inside = if root.pending {
-                                resolve(
-                                    resolver,
-                                    root.fd.as_fd(),
-                                    root.prefix.as_deref().unwrap_or_default(),
-                                    PathMode::Folder,
-                                )
-                                .ok()
-                                .map(|resolved| resolved.fd)
+                                let rel = root.prefix.as_deref().unwrap_or_default();
+                                if root.protect_service_stores
+                                    && is_reserved_service_store_path(rel)
+                                {
+                                    None
+                                } else {
+                                    resolve_checked(
+                                        resolver,
+                                        root.fd.as_fd(),
+                                        rel,
+                                        PathMode::Folder,
+                                        root.protect_service_stores,
+                                    )
+                                    .ok()
+                                    .filter(|resolved| {
+                                        !root.at_protected_root
+                                            || fstat(root.fd.as_fd()).ok().is_none_or(|root_st| {
+                                                stat_identity(&root_st)
+                                                    != stat_identity(&resolved.stat)
+                                            })
+                                    })
+                                    .map(|resolved| resolved.fd)
+                                }
                             } else {
                                 fcntl_dupfd_cloexec(&root.fd, 0).ok()
                             };
@@ -2281,6 +2471,7 @@ pub(crate) fn call_command(
                                         inside.as_fd(),
                                         value.as_text(),
                                         true,
+                                        root.protect_service_stores && !root.pending,
                                     )
                                 })
                                 .collect::<Option<Vec<_>>>()
@@ -2298,22 +2489,9 @@ pub(crate) fn call_command(
                                     args[2].as_text(),
                                 );
                             };
-                            if crate::real_files::protects_service_stores(read)
-                                && crate::files_common::normalize_path(args[2].as_text().as_bytes())
-                                    .is_ok_and(|norm| {
-                                        crate::files_common::is_reserved_service_store_path(&norm)
-                                    })
-                            {
-                                return command_error_tag(
-                                    heap,
-                                    types,
-                                    result_ty,
-                                    "outside_folder:",
-                                    args[2].as_text(),
-                                );
-                            }
                             let folder =
                                 crate::real_files::resolve_folder_root(resolver, read).ok();
+                            let protect_read = crate::real_files::protects_service_stores(read);
                             folder
                                 .and_then(|fd| {
                                     extra_command_path(
@@ -2321,6 +2499,7 @@ pub(crate) fn call_command(
                                         fd.as_fd(),
                                         args[2].as_text(),
                                         false,
+                                        protect_read,
                                     )
                                 })
                                 .map(|path| vec![path])

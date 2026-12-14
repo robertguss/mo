@@ -26,9 +26,176 @@ use rustix::io::{Errno, fcntl_dupfd_cloexec, pread, pwrite, read, write};
 use crate::HostError;
 use crate::files_common::make_stat;
 use crate::files_common::{
-    EntryKind, FileProblem, errno_to_problem, find_case_tag, is_reserved_service_store_path,
-    make_file_error, make_file_ok, make_names_or_entries, normalize_path,
+    EntryKind, FileProblem, RESERVED_SERVICE_STORE_NAMES, errno_to_problem, find_case_tag,
+    is_reserved_service_store_path, make_file_error, make_file_ok, make_names_or_entries,
+    normalize_path,
 };
+
+pub(crate) struct ProtectedStoreIds {
+    root_id: Option<(i128, i128)>,
+    actors_dir_id: Option<(i128, i128)>,
+    store_ids: Vec<(i128, i128)>,
+    root_path: Option<String>,
+}
+
+pub(crate) fn stat_identity(st: &Stat) -> (i128, i128) {
+    (i128::from(st.st_dev), i128::from(st.st_ino))
+}
+
+fn path_matches_protected_prefix(root_path: &str, candidate: &str) -> bool {
+    let rel = if root_path == "/" {
+        candidate.strip_prefix('/')
+    } else {
+        candidate
+            .strip_prefix(root_path)
+            .and_then(|rest| rest.strip_prefix('/'))
+    };
+    rel.is_some_and(is_reserved_service_store_path)
+}
+
+impl ProtectedStoreIds {
+    pub(crate) fn collect(root_fd: BorrowedFd<'_>) -> Self {
+        let root_id = fstat(root_fd).ok().map(|st| stat_identity(&st));
+        let mut actors_dir_id = None;
+        let mut store_ids = Vec::new();
+        for name in RESERVED_SERVICE_STORE_NAMES {
+            if let Ok(st) = statat(root_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                let id = stat_identity(&st);
+                if name == "actors" {
+                    actors_dir_id = Some(id);
+                }
+                if !store_ids.contains(&id) {
+                    store_ids.push(id);
+                }
+            }
+        }
+        if let Ok(actors_fd) = openat(
+            root_fd,
+            "actors",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ) {
+            if let Ok(st) = fstat(&actors_fd) {
+                let id = stat_identity(&st);
+                actors_dir_id = Some(id);
+                if !store_ids.contains(&id) {
+                    store_ids.push(id);
+                }
+            }
+            if let Ok(mut entries) = rustix::fs::Dir::read_from(&actors_fd) {
+                let mut count = 0u64;
+                while let Some(Ok(entry)) = entries.read() {
+                    let raw = entry.file_name();
+                    if matches!(raw.to_bytes(), b"." | b"..") {
+                        continue;
+                    }
+                    count += 1;
+                    if count > MO_LIMIT_OPEN_FOLDERS {
+                        break;
+                    }
+                    if let Ok(st) = statat(&actors_fd, raw, AtFlags::SYMLINK_NOFOLLOW) {
+                        let id = stat_identity(&st);
+                        if !store_ids.contains(&id) {
+                            store_ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        let root_path = dir_fd_path(root_fd, false);
+        Self {
+            root_id,
+            actors_dir_id,
+            store_ids,
+            root_path,
+        }
+    }
+
+    pub(crate) fn is_root_stat(&self, st: &Stat) -> bool {
+        self.root_id == Some(stat_identity(st))
+    }
+
+    pub(crate) fn matches_stat(&self, st: &Stat) -> bool {
+        self.store_ids.contains(&stat_identity(st))
+    }
+
+    pub(crate) fn fd_is_protected(&self, fd: BorrowedFd<'_>) -> bool {
+        if let Ok(st) = fstat(fd) {
+            let id = stat_identity(&st);
+            if self.actors_dir_id == Some(id) || self.store_ids.contains(&id) {
+                return true;
+            }
+        }
+        if let (Some(root_path), Some(fd_path)) = (&self.root_path, dir_fd_path(fd, false))
+            && path_matches_protected_prefix(root_path, &fd_path)
+        {
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn target_is_protected(
+        &self,
+        parent_fd: BorrowedFd<'_>,
+        leaf: &str,
+        leaf_stat: Option<&Stat>,
+    ) -> bool {
+        if leaf_stat.is_some_and(|st| self.matches_stat(st)) {
+            return true;
+        }
+        if self.fd_is_protected(parent_fd) {
+            return true;
+        }
+        if let Ok(parent_st) = fstat(parent_fd)
+            && self.is_root_stat(&parent_st)
+            && is_reserved_service_store_path(leaf)
+        {
+            return true;
+        }
+        if leaf_stat.is_none()
+            && !leaf.is_empty()
+            && leaf != "."
+            && let Ok(st) = statat(parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW)
+            && self.matches_stat(&st)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn step_is_protected(
+        &self,
+        cur_fd: BorrowedFd<'_>,
+        component_bytes: &[u8],
+        st_opt: Option<&Stat>,
+    ) -> bool {
+        if let Ok(leaf) = std::str::from_utf8(component_bytes) {
+            self.target_is_protected(cur_fd, leaf, st_opt)
+        } else {
+            self.fd_is_protected(cur_fd) || st_opt.is_some_and(|st| self.matches_stat(st))
+        }
+    }
+
+    pub(crate) fn result_is_protected(&self, mode: PathMode, res: &PathResult) -> bool {
+        match mode {
+            PathMode::Remove => {
+                self.target_is_protected(res.fd.as_fd(), &res.name, Some(&res.stat))
+            }
+            PathMode::StrictParent => self.target_is_protected(res.fd.as_fd(), &res.name, None),
+            PathMode::Exists => {
+                self.matches_stat(&res.stat)
+                    || self.target_is_protected(res.fd.as_fd(), &res.name, Some(&res.stat))
+            }
+            PathMode::Read
+            | PathMode::Write
+            | PathMode::Append
+            | PathMode::Folder
+            | PathMode::MakeFolder => {
+                self.matches_stat(&res.stat) || self.fd_is_protected(res.fd.as_fd())
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathMode {
@@ -279,6 +446,7 @@ fn resolve_kernel(
     path: &str,
     mode: PathMode,
     steps: &mut u32,
+    protected: Option<&ProtectedStoreIds>,
 ) -> Option<Result<PathResult, FileProblem>> {
     if !resolver.kernel_probed {
         match openat2_beneath(root, ".", false) {
@@ -315,7 +483,7 @@ fn resolve_kernel(
         if mode == PathMode::StrictParent {
             return Some(Err(FileProblem::not_allowed(true)));
         }
-        match resolve_portable(root, lookup, PathMode::Exists, steps) {
+        match resolve_portable_checked(root, lookup, PathMode::Exists, steps, protected) {
             Err(p) if p.status == crate::files_common::FileStatus::NotFound => return None,
             Err(p) => return Some(Err(p)),
             Ok(_checked) => {
@@ -339,6 +507,12 @@ fn resolve_kernel(
         Ok(st) => st,
         Err(e) => return Some(Err(errno_to_problem(e))),
     };
+    if let Some(guard) = protected
+        && (guard.matches_stat(&st)
+            || (mode == PathMode::Remove && guard.fd_is_protected(fd.as_fd())))
+    {
+        return Some(Err(FileProblem::not_allowed(true)));
+    }
     if let Err(p) = check_kind(mode, &st, false) {
         return Some(Err(p));
     }
@@ -370,11 +544,12 @@ fn resolve_kernel(
     }))
 }
 
-fn resolve_portable(
+fn resolve_portable_checked(
     root: BorrowedFd<'_>,
     path: &str,
     mode: PathMode,
     steps: &mut u32,
+    protected: Option<&ProtectedStoreIds>,
 ) -> Result<PathResult, FileProblem> {
     let max_path = MO_LIMIT_HOST_PATH_SIZE as usize;
     let mut ancestors: Vec<Ancestor> = Vec::new();
@@ -398,6 +573,11 @@ fn resolve_portable(
             let cur_fd = current.as_ref().map_or(root, |f| f.as_fd());
             let fd = fcntl_dupfd_cloexec(cur_fd, 0).map_err(errno_to_problem)?;
             let st = fstat(&fd).map_err(errno_to_problem)?;
+            if let Some(guard) = protected
+                && guard.matches_stat(&st)
+            {
+                return Err(FileProblem::not_allowed(true));
+            }
             check_kind(mode, &st, trailing_slash)?;
             return Ok(PathResult {
                 fd,
@@ -465,6 +645,11 @@ fn resolve_portable(
         }
 
         let mut stat_res = statat(cur_fd, component_bytes, AtFlags::SYMLINK_NOFOLLOW);
+        if let Some(guard) = protected
+            && guard.step_is_protected(cur_fd, component_bytes, stat_res.as_ref().ok())
+        {
+            return Err(FileProblem::not_allowed(true));
+        }
         let mut missing = matches!(stat_res, Err(Errno::NOENT));
         if missing && mode == PathMode::MakeFolder {
             match mkdirat(cur_fd, component_bytes, Mode::from_raw_mode(0o777)) {
@@ -575,6 +760,11 @@ fn resolve_portable(
 
         let st = fstat(&fd).map_err(errno_to_problem)?;
         if is_final {
+            if let Some(guard) = protected
+                && guard.matches_stat(&st)
+            {
+                return Err(FileProblem::not_allowed(true));
+            }
             check_kind(mode, &st, trailing_slash)?;
             let name = String::from_utf8_lossy(component_bytes).into_owned();
             return Ok(PathResult { fd, name, stat: st });
@@ -603,19 +793,47 @@ pub(crate) fn resolve(
     path: &str,
     mode: PathMode,
 ) -> Result<PathResult, FileProblem> {
+    resolve_checked(resolver, root, path, mode, false)
+}
+
+pub(crate) fn resolve_checked(
+    resolver: &mut ResolverState,
+    root: BorrowedFd<'_>,
+    path: &str,
+    mode: PathMode,
+    protect_service_stores: bool,
+) -> Result<PathResult, FileProblem> {
     #[cfg(not(target_os = "linux"))]
     let _ = resolver;
     if path.len() >= MO_LIMIT_HOST_PATH_SIZE as usize {
         return Err(FileProblem::failed("path too long"));
     }
+    let protected = protect_service_stores.then(|| ProtectedStoreIds::collect(root));
     let mut steps = 0u32;
     #[cfg(target_os = "linux")]
     if !resolver.force_fallback
-        && let Some(res) = resolve_kernel(resolver, root, path, mode, &mut steps)
+        && let Some(res) =
+            resolve_kernel(resolver, root, path, mode, &mut steps, protected.as_ref())
     {
-        return res;
+        return match res {
+            Ok(resolved)
+                if protected
+                    .as_ref()
+                    .is_some_and(|guard| guard.result_is_protected(mode, &resolved)) =>
+            {
+                Err(FileProblem::not_allowed(true))
+            }
+            other => other,
+        };
     }
-    resolve_portable(root, path, mode, &mut steps)
+    let resolved = resolve_portable_checked(root, path, mode, &mut steps, protected.as_ref())?;
+    if protected
+        .as_ref()
+        .is_some_and(|guard| guard.result_is_protected(mode, &resolved))
+    {
+        return Err(FileProblem::not_allowed(true));
+    }
+    Ok(resolved)
 }
 
 pub(crate) fn dir_fd_path(dir_fd: BorrowedFd<'_>, verify_identity: bool) -> Option<String> {
@@ -690,9 +908,12 @@ pub(crate) fn resolve_folder_root(
         }
     }
 
-    let mut fd = {
+    let (mut fd, mut cur_protect) = {
         let inner = cur.inner.borrow();
-        fcntl_dupfd_cloexec(&inner.fd, 0).map_err(errno_to_problem)?
+        (
+            fcntl_dupfd_cloexec(&inner.fd, 0).map_err(errno_to_problem)?,
+            inner.protect_service_stores,
+        )
     };
 
     while let Some(node) = pending_chain.pop() {
@@ -700,14 +921,24 @@ pub(crate) fn resolve_folder_root(
         if prefix.len() >= MO_LIMIT_HOST_PATH_SIZE as usize {
             return Err(FileProblem::failed("path too long"));
         }
-        let resolved = resolve(resolver, fd.as_fd(), &prefix, PathMode::Folder)?;
+        if cur_protect && is_reserved_service_store_path(&prefix) {
+            return Err(FileProblem::not_allowed(true));
+        }
+        let resolved =
+            resolve_checked(resolver, fd.as_fd(), &prefix, PathMode::Folder, cur_protect)?;
+        let stayed_at_root = cur_protect
+            && fstat(fd.as_fd())
+                .ok()
+                .is_some_and(|root_st| stat_identity(&root_st) == stat_identity(&resolved.stat));
         let next_fd = fcntl_dupfd_cloexec(&resolved.fd, 0).map_err(errno_to_problem)?;
         {
             let mut inner = node.inner.borrow_mut();
             inner.fd = resolved.fd;
             inner.pending = false;
             inner.parent = None;
+            inner.protect_service_stores = stayed_at_root;
         }
+        cur_protect = stayed_at_root;
         fd = next_fd;
     }
     Ok(fd)
@@ -1045,6 +1276,7 @@ fn narrow_real_folder(
     let mut resolved_fd: Option<OwnedFd> = None;
     let mut pending = orig_pending || !readonly;
     let mut containment = false;
+    let mut stayed_at_protected_root = orig_protect && readonly;
 
     if !orig_forbidden {
         match &path_res {
@@ -1056,12 +1288,24 @@ fn narrow_real_folder(
             }
             Ok(path) => match resolve_folder_root(resolver, original) {
                 Ok(parent_fd) => {
+                    let parent_protect = protects_service_stores(original);
                     if readonly {
                         resolved_fd = Some(parent_fd);
                         pending = false;
+                        stayed_at_protected_root = parent_protect;
                     } else {
-                        match resolve(resolver, parent_fd.as_fd(), path, PathMode::Folder) {
+                        match resolve_checked(
+                            resolver,
+                            parent_fd.as_fd(),
+                            path,
+                            PathMode::Folder,
+                            parent_protect,
+                        ) {
                             Ok(r) => {
+                                stayed_at_protected_root = parent_protect
+                                    && fstat(parent_fd.as_fd()).ok().is_some_and(|root_st| {
+                                        stat_identity(&root_st) == stat_identity(&r.stat)
+                                    });
                                 resolved_fd = Some(r.fd);
                                 pending = false;
                             }
@@ -1090,8 +1334,11 @@ fn narrow_real_folder(
     };
 
     let forbidden = orig_forbidden || containment;
-    let protect_service_stores =
-        orig_protect && (readonly || path_res.as_ref().is_ok_and(String::is_empty));
+    let protect_service_stores = if pending {
+        orig_protect && path_res.as_ref().is_ok_and(String::is_empty)
+    } else {
+        stayed_at_protected_root
+    };
     let prefix = if pending && !readonly {
         path_res.unwrap_or_default()
     } else {
@@ -1171,7 +1418,13 @@ fn real_write_bytes_or_open(
             FileProblem::failed("is a folder"),
         );
     }
-    let resolved = match resolve(resolver, root_fd.as_fd(), &path, PathMode::StrictParent) {
+    let resolved = match resolve_checked(
+        resolver,
+        root_fd.as_fd(),
+        &path,
+        PathMode::StrictParent,
+        protects_service_stores(folder),
+    ) {
         Ok(r) => r,
         Err(p) => return make_file_error(heap, types, result_ty, &args[1], p),
     };
@@ -1316,11 +1569,12 @@ fn real_rename(
             FileProblem::failed("is a folder"),
         );
     }
-    let from_res = match resolve(
+    let from_res = match resolve_checked(
         resolver,
         root_fd.as_fd(),
         &from_path,
         PathMode::StrictParent,
+        protects_service_stores(folder),
     ) {
         Ok(r) => r,
         Err(p) => return make_file_error(heap, types, result_ty, &args[1], p),
@@ -1373,7 +1627,13 @@ fn real_rename(
             FileProblem::failed("is a folder"),
         );
     }
-    let to_res = match resolve(resolver, root_fd.as_fd(), &to_path, PathMode::StrictParent) {
+    let to_res = match resolve_checked(
+        resolver,
+        root_fd.as_fd(),
+        &to_path,
+        PathMode::StrictParent,
+        protects_service_stores(folder),
+    ) {
         Ok(r) => r,
         Err(p) => return make_file_error(heap, types, result_ty, &args[2], p),
     };
@@ -1505,14 +1765,22 @@ pub(crate) fn call_real_folder(
         _ => unreachable!("unexpected real folder op {op:?}"),
     };
 
-    let hide_service_stores =
-        protects_service_stores(folder) && path_res.as_ref().is_ok_and(String::is_empty);
+    let mut hide_service_stores = false;
     let resolved = path_res.and_then(|path| {
-        if protects_service_stores(folder) && is_reserved_service_store_path(&path) {
+        let protect = protects_service_stores(folder);
+        if protect && is_reserved_service_store_path(&path) {
             return Err(FileProblem::not_allowed(true));
         }
         let root_fd = resolve_folder_root(resolver, folder)?;
-        resolve(resolver, root_fd.as_fd(), &path, mode)
+        let protect_after = protects_service_stores(folder);
+        let res = resolve_checked(resolver, root_fd.as_fd(), &path, mode, protect_after)?;
+        if mode == PathMode::Folder && protect_after {
+            hide_service_stores = path.is_empty()
+                || fstat(root_fd.as_fd())
+                    .ok()
+                    .is_some_and(|root_st| stat_identity(&root_st) == stat_identity(&res.stat));
+        }
+        Ok(res)
     });
 
     if is_exists {
@@ -1888,7 +2156,11 @@ pub(crate) fn confined_socket(
         return Err(FileProblem::not_allowed(true));
     }
     let root = resolve_folder_root(resolver, folder)?;
+    let protect = protects_service_stores(folder);
     let socket = openat2_beneath(root.as_fd(), &relative, true).map_err(errno_to_problem)?;
+    if protect && ProtectedStoreIds::collect(root.as_fd()).fd_is_protected(socket.as_fd()) {
+        return Err(FileProblem::not_allowed(true));
+    }
     let stat = fstat(&socket).map_err(errno_to_problem)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::Socket {
         return Err(FileProblem::failed("not a Unix socket"));

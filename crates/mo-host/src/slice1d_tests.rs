@@ -563,7 +563,7 @@ fn network_real_tcp_allowlist_limits_and_fake_parity() {
         sock.flush().unwrap();
     });
 
-    let connected = ctx
+    let refused_unnarrowed = ctx
         .call(
             &heap,
             &fx.types,
@@ -571,6 +571,36 @@ fn network_real_tcp_allowlist_limits_and_fake_parity() {
             fx.res_conn,
             &[
                 net.clone(),
+                h_local.clone(),
+                Value::Int(port),
+                Value::Duration(5_000_000),
+            ],
+        )
+        .unwrap();
+    assert_eq!(refused_unnarrowed.as_tag(), 1);
+    assert!(
+        value_print(&fx.types, fx.res_conn, &refused_unnarrowed).contains("Refused"),
+        "unnarrowed Network must refuse loopback"
+    );
+
+    let net_local = ctx
+        .call(
+            &heap,
+            &fx.types,
+            HostOpId::NetworkAllowHosts,
+            fx.net_cap,
+            &[net.clone(), text_list(&heap, &["127.0.0.1"])],
+        )
+        .unwrap();
+
+    let connected = ctx
+        .call(
+            &heap,
+            &fx.types,
+            HostOpId::NetworkConnect,
+            fx.res_conn,
+            &[
+                net_local.clone(),
                 h_local.clone(),
                 Value::Int(port),
                 Value::Duration(5_000_000),
@@ -732,7 +762,7 @@ fn network_real_tcp_allowlist_limits_and_fake_parity() {
                 HostOpId::NetworkConnect,
                 fx.res_conn,
                 &[
-                    net.clone(),
+                    net_local.clone(),
                     h_local.clone(),
                     Value::Int(lim_port),
                     Value::Duration(5_000_000),
@@ -750,7 +780,7 @@ fn network_real_tcp_allowlist_limits_and_fake_parity() {
             HostOpId::NetworkConnect,
             fx.res_conn,
             &[
-                net.clone(),
+                net_local.clone(),
                 h_local.clone(),
                 Value::Int(lim_port),
                 Value::Duration(5_000_000)
@@ -1143,6 +1173,36 @@ fn sqlite_real_confinement_authorizer_limits_and_fake_parity() {
         ),
         "Error(NotPermitted(reason: \"PRAGMA temp_store is not permitted\"))"
     );
+    for forbidden_pragma in [
+        "PRAGMA cache_size = -100000",
+        "PRAGMA journal_mode = OFF",
+        "PRAGMA mmap_size = 1048576",
+        "PRAGMA writable_schema = ON",
+        "PRAGMA synchronous = OFF",
+    ] {
+        assert_eq!(
+            value_print(
+                &fx.types,
+                fx.res_sql_unit,
+                &run(&mut ctx, &db, forbidden_pragma, empty_params.clone())
+            ),
+            "Error(NotPermitted(reason: \"PRAGMA is not permitted\"))",
+            "expected PRAGMA refusal for {forbidden_pragma}"
+        );
+    }
+    for allowed_pragma in [
+        "PRAGMA journal_mode",
+        "PRAGMA foreign_keys",
+        "PRAGMA table_info('users')",
+    ] {
+        let q = query(&mut ctx, &db, allowed_pragma, empty_params.clone());
+        assert_eq!(
+            q.as_tag(),
+            0,
+            "expected allowed read-only PRAGMA {allowed_pragma}, got {}",
+            value_print(&fx.types, fx.res_sql_rows, &q)
+        );
+    }
     assert_eq!(
         value_print(
             &fx.types,
@@ -1234,6 +1294,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
     std::fs::create_dir(root_dir.join("sub")).unwrap();
 
     let mut ctx = HostContext::stdio_with_root(Vec::new(), Vec::new(), Some(&root_dir)).unwrap();
+    ctx.allow_unconfined_command = true;
     let cmd = ctx
         .make_real_capability(&heap, &fx.types, fx.cmd_cap)
         .unwrap();
@@ -1504,6 +1565,93 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
     assert_eq!(heap.extract_field(&ftup, 0).as_int(), 0);
     assert_eq!(heap.extract_field(&ftup, 1).as_text(), "hi\n");
     assert_eq!(heap.extract_field(&ftup, 2).as_text(), "no");
+
+    let _ = std::fs::remove_dir_all(&root_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn command_run_fails_closed_when_confinement_unavailable() {
+    let fx = Slice1dFixture::new();
+    let heap = Heap::new(8 << 20);
+    let root_dir = make_temp_dir("cmd-fail-closed");
+
+    let mut ctx = HostContext::stdio_with_root(Vec::new(), Vec::new(), Some(&root_dir)).unwrap();
+    let cmd = ctx
+        .make_real_capability(&heap, &fx.types, fx.cmd_cap)
+        .unwrap();
+    let res = ctx
+        .call(
+            &heap,
+            &fx.types,
+            HostOpId::CommandRunExec,
+            fx.res_cmd_output,
+            &[
+                cmd,
+                heap.alloc_text("echo".into()).unwrap(),
+                text_list(&heap, &["hello"]),
+                heap.make_option(&fx.types, fx.opt_bytes, None).unwrap(),
+                Value::Duration(1_000_000),
+            ],
+        )
+        .unwrap();
+    let rendered = value_print(&fx.types, fx.res_cmd_output, &res);
+    assert!(
+        rendered.starts_with("Error(SpawnFailed(") && rendered.contains("confinement unavailable"),
+        "expected fail-closed confinement refusal, got: {rendered}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn sqlite_protect_service_stores_blocks_case_and_symlink_bypasses() {
+    let fx = Slice1dFixture::new();
+    let heap = Heap::new(8 << 20);
+    let root_dir = make_temp_dir("sqlite-store-protect");
+    std::fs::create_dir_all(root_dir.join("actors")).unwrap();
+    std::fs::write(root_dir.join("service.sqlite"), b"not-for-apps").unwrap();
+    std::os::unix::fs::symlink("service.sqlite", root_dir.join("link_svc.sqlite")).unwrap();
+    std::os::unix::fs::symlink("actors", root_dir.join("link_actors")).unwrap();
+
+    let mut ctx =
+        HostContext::stdio_with_roots(Vec::new(), Vec::new(), Some(&root_dir), Some(&root_dir))
+            .unwrap();
+    ctx.set_protect_service_stores(true);
+    let sql_cap = ctx
+        .make_real_capability(&heap, &fx.types, fx.sqlite_cap)
+        .unwrap();
+
+    for bad in [
+        "service.sqlite",
+        "Service.sqlite",
+        "ACTORS/evil.sqlite",
+        "link_svc.sqlite",
+        "link_actors/evil.sqlite",
+    ] {
+        let p = heap.alloc_text(bad.into()).unwrap();
+        let res = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::SqliteOpen,
+                fx.res_db,
+                &[sql_cap.clone(), p],
+            )
+            .unwrap();
+        let rendered = value_print(&fx.types, fx.res_db, &res);
+        assert!(
+            rendered == "Error(SqlFailed(reason: \"reserved durable actor store path\"))"
+                || ((bad == "link_svc.sqlite" || bad == "link_actors/evil.sqlite")
+                    && rendered == format!("Error(OutsideFolder(path: \"{bad}\"))")),
+            "expected Sqlite.open({bad}) refusal, got: {rendered}"
+        );
+    }
+    assert!(
+        !root_dir.join("actors/evil.sqlite").exists(),
+        "Sqlite.open via symlink must not create a file inside actors/"
+    );
 
     let _ = std::fs::remove_dir_all(&root_dir);
 }

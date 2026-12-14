@@ -31,7 +31,7 @@ use crate::files_common::{
     plain_relative,
 };
 #[cfg(unix)]
-use crate::real_files::{PathMode, ResolverState, dir_fd_path, resolve};
+use crate::real_files::{PathMode, ProtectedStoreIds, ResolverState, dir_fd_path, resolve_checked};
 
 static SQLITE_OPEN_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -755,6 +755,40 @@ impl AuthState {
     }
 }
 
+fn pragma_allowed(pragma_name: &str, argument: Option<&str>) -> bool {
+    if pragma_name.eq_ignore_ascii_case("table_info")
+        || pragma_name.eq_ignore_ascii_case("table_xinfo")
+        || pragma_name.eq_ignore_ascii_case("index_list")
+        || pragma_name.eq_ignore_ascii_case("index_info")
+        || pragma_name.eq_ignore_ascii_case("index_xinfo")
+        || pragma_name.eq_ignore_ascii_case("foreign_key_list")
+        || pragma_name.eq_ignore_ascii_case("foreign_key_check")
+        || pragma_name.eq_ignore_ascii_case("integrity_check")
+        || pragma_name.eq_ignore_ascii_case("quick_check")
+    {
+        return true;
+    }
+    if argument.is_some() {
+        return false;
+    }
+    pragma_name.eq_ignore_ascii_case("journal_mode")
+        || pragma_name.eq_ignore_ascii_case("foreign_keys")
+        || pragma_name.eq_ignore_ascii_case("user_version")
+        || pragma_name.eq_ignore_ascii_case("application_id")
+        || pragma_name.eq_ignore_ascii_case("busy_timeout")
+        || pragma_name.eq_ignore_ascii_case("encoding")
+        || pragma_name.eq_ignore_ascii_case("page_size")
+        || pragma_name.eq_ignore_ascii_case("page_count")
+        || pragma_name.eq_ignore_ascii_case("freelist_count")
+        || pragma_name.eq_ignore_ascii_case("schema_version")
+        || pragma_name.eq_ignore_ascii_case("data_version")
+        || pragma_name.eq_ignore_ascii_case("synchronous")
+        || pragma_name.eq_ignore_ascii_case("wal_autocheckpoint")
+        || pragma_name.eq_ignore_ascii_case("database_list")
+        || pragma_name.eq_ignore_ascii_case("table_list")
+        || pragma_name.eq_ignore_ascii_case("compile_options")
+}
+
 fn eval_authorizer(state: &AuthState, ctx: AuthContext<'_>) -> Authorization {
     match ctx.action {
         AuthAction::Attach { filename } => {
@@ -774,11 +808,25 @@ fn eval_authorizer(state: &AuthState, ctx: AuthContext<'_>) -> Authorization {
                 state.deny("DETACH is not permitted")
             }
         }
-        AuthAction::Pragma { pragma_name, .. }
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } => {
             if pragma_name.eq_ignore_ascii_case("temp_store")
-                || pragma_name.eq_ignore_ascii_case("temp_store_directory") =>
-        {
-            state.deny("PRAGMA temp_store is not permitted")
+                || pragma_name.eq_ignore_ascii_case("temp_store_directory")
+            {
+                state.deny("PRAGMA temp_store is not permitted")
+            } else if pragma_allowed(pragma_name, pragma_value)
+                || (state.in_step.load(Ordering::Relaxed)
+                    && !state.vacuum_into
+                    && ctx
+                        .database_name
+                        .is_some_and(|db| db.starts_with("vacuum_")))
+            {
+                Authorization::Allow
+            } else {
+                state.deny("PRAGMA is not permitted")
+            }
         }
         AuthAction::Function { function_name }
             if function_name.eq_ignore_ascii_case("load_extension") =>
@@ -1108,11 +1156,26 @@ fn open_real(
         Some(pos) => (&norm[..pos], &norm[pos + 1..]),
         None => (".", norm),
     };
-    let resolved = match resolve(resolver, root.fd.as_fd(), parent, PathMode::Folder) {
+    let resolved = match resolve_checked(
+        resolver,
+        root.fd.as_fd(),
+        parent,
+        PathMode::Folder,
+        root.protect_service_stores,
+    ) {
         Ok(r) => r,
         Err(perr) => return file_error_to_sqlite(heap, types, result_ty, path_val, perr),
     };
     let dir_fd = resolved.fd;
+    if root.protect_service_stores
+        && ProtectedStoreIds::collect(root.fd.as_fd()).target_is_protected(
+            dir_fd.as_fd(),
+            leaf,
+            None,
+        )
+    {
+        return error_failed(heap, types, result_ty, "reserved durable actor store path");
+    }
 
     if let Err((outside, reason)) = check_leaf_and_sidecars(dir_fd.as_fd(), leaf) {
         return if outside {
@@ -1274,17 +1337,21 @@ fn open_real(
         }
     };
 
+    drop(guard);
+
     let _ = conn.busy_timeout(Duration::from_millis(5000));
     if let Err(msg) = init_real_wal_connection(&conn) {
+        let cleanup_guard = SQLITE_OPEN_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         drop(conn);
         if created_new {
             unlink_new_db_files(dir_fd.as_fd(), leaf);
         }
-        drop(guard);
+        drop(cleanup_guard);
         return error_failed(heap, types, result_ty, &msg);
     }
     drop(dir_fd);
-    drop(guard);
 
     let handle = if let Some(pool) = sqlite_pool {
         DbHandle::Pooled {

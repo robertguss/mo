@@ -295,6 +295,8 @@ pub struct HostContext {
     allowed_hosts: Option<Vec<network::TargetRule>>,
     read_only_sandbox: bool,
     protect_service_stores: bool,
+    #[cfg(test)]
+    allow_unconfined_command: bool,
     started: bool,
     trace_mode: Option<TraceMode>,
     task_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -336,6 +338,8 @@ impl HostContext {
             allowed_hosts: None,
             read_only_sandbox: false,
             protect_service_stores: false,
+            #[cfg(test)]
+            allow_unconfined_command: false,
             started: false,
             trace_mode: None,
             chaos: None,
@@ -425,6 +429,8 @@ impl HostContext {
             allowed_hosts: None,
             read_only_sandbox: false,
             protect_service_stores: false,
+            #[cfg(test)]
+            allow_unconfined_command: false,
             started: false,
             trace_mode: None,
             chaos: None,
@@ -707,8 +713,19 @@ impl HostContext {
             #[cfg(unix)]
             Capability::Command => {
                 let open_folders = std::sync::Arc::clone(&self.open_folders);
+                let protect = self.protect_service_stores;
+                #[cfg(test)]
+                let allow_unconfined = self.allow_unconfined_command;
                 let root_fd = self.ensure_root_fd()?;
-                command::make_real_command(heap, &open_folders, root_fd.as_fd(), ty)
+                command::make_real_command(
+                    heap,
+                    &open_folders,
+                    root_fd.as_fd(),
+                    protect,
+                    #[cfg(test)]
+                    allow_unconfined,
+                    ty,
+                )
             }
             Capability::HttpServer => http_server::make_real_http_server(
                 heap,
@@ -3691,6 +3708,11 @@ mod tests {
         std::fs::write(base.join("actors/a.sqlite"), "secret-actor").expect("write actor db");
         std::fs::write(base.join("app.txt"), "public-app").expect("write app.txt");
         std::fs::write(base.join("uploads/actors/ok.txt"), "ok").expect("write nested ok");
+        std::os::unix::fs::symlink("service.sqlite", base.join("link_svc"))
+            .expect("symlink link_svc");
+        std::os::unix::fs::symlink("actors", base.join("link_actors"))
+            .expect("symlink link_actors");
+        std::os::unix::fs::symlink(".", base.join("link_root")).expect("symlink link_root");
 
         let mut ctx =
             HostContext::stdio_with_roots(Vec::new(), Vec::new(), Some(&base), Some(&base))
@@ -3705,9 +3727,16 @@ mod tests {
 
         for bad in [
             "service.sqlite",
+            "Service.sqlite",
+            "SERVICE.SQLITE-WAL",
             "service.sqlite-wal",
             "actors",
+            "ACTORS",
             "actors/a.sqlite",
+            "ACTORS/a.sqlite",
+            "link_svc",
+            "link_actors",
+            "link_actors/a.sqlite",
         ] {
             let p = heap.alloc_text(bad.to_string()).expect("path");
             assert!(
@@ -3746,20 +3775,25 @@ mod tests {
                 "read {bad} must fail NotAllowed: {}",
                 value_print(&fx.types, fx.res_text, &read)
             );
-            let remove = ctx
-                .call(
-                    &heap,
-                    &fx.types,
-                    HostOpId::FilesRemove,
-                    fx.res_unit,
-                    &[files.clone(), p.clone()],
-                )
-                .expect("remove");
-            assert!(
-                value_print(&fx.types, fx.res_unit, &remove).starts_with("Error(NotAllowed("),
-                "remove {bad} must fail NotAllowed"
-            );
+            if bad != "link_svc" && bad != "link_actors" {
+                let remove = ctx
+                    .call(
+                        &heap,
+                        &fx.types,
+                        HostOpId::FilesRemove,
+                        fx.res_unit,
+                        &[files.clone(), p.clone()],
+                    )
+                    .expect("remove");
+                assert!(
+                    value_print(&fx.types, fx.res_unit, &remove).starts_with("Error(NotAllowed("),
+                    "remove {bad} must fail NotAllowed: {}",
+                    value_print(&fx.types, fx.res_unit, &remove)
+                );
+            }
         }
+        assert!(base.join("service.sqlite").exists());
+        assert!(base.join("actors/a.sqlite").exists());
 
         let ren_from = ctx
             .call(
@@ -3801,8 +3835,98 @@ mod tests {
             )
             .expect("list");
         let listed_str = value_print(&fx.types, fx.res_list_text, &listed);
-        assert!(listed_str.contains("app.txt") && listed_str.contains("uploads"));
-        assert!(!listed_str.contains("service.sqlite") && !listed_str.contains("actors"));
+        assert!(listed_str.contains("\"app.txt\"") && listed_str.contains("\"uploads\""));
+        assert!(!listed_str.contains("\"service.sqlite\"") && !listed_str.contains("\"actors\""));
+
+        let listed_link_root = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::FilesList,
+                fx.res_list_text,
+                &[
+                    files.clone(),
+                    heap.alloc_text("link_root".into()).expect("link_root"),
+                ],
+            )
+            .expect("list link_root");
+        let listed_link_str = value_print(&fx.types, fx.res_list_text, &listed_link_root);
+        assert!(listed_link_str.contains("\"app.txt\""));
+        assert!(
+            !listed_link_str.contains("\"service.sqlite\"")
+                && !listed_link_str.contains("\"actors\"")
+        );
+
+        let write_via_link = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::FilesWriteText,
+                fx.res_unit,
+                &[
+                    files.clone(),
+                    heap.alloc_text("link_actors/evil.txt".into())
+                        .expect("evil"),
+                    heap.alloc_text("owned".into()).expect("body"),
+                ],
+            )
+            .expect("write via link_actors");
+        assert!(
+            value_print(&fx.types, fx.res_unit, &write_via_link).starts_with("Error(NotAllowed(")
+        );
+        assert!(
+            !base.join("actors/evil.txt").exists(),
+            "write via symlink must not create file inside actors/"
+        );
+
+        let mkdir_via_link = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::FilesMakeFolder,
+                fx.res_unit,
+                &[
+                    files.clone(),
+                    heap.alloc_text("link_actors/evil_dir".into())
+                        .expect("evil_dir"),
+                ],
+            )
+            .expect("mkdir via link_actors");
+        assert!(
+            value_print(&fx.types, fx.res_unit, &mkdir_via_link).starts_with("Error(NotAllowed(")
+        );
+        assert!(
+            !base.join("actors/evil_dir").exists(),
+            "make_folder via symlink must not create dir inside actors/"
+        );
+
+        let within_link_actors = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::FilesWithin,
+                fx.files_cap,
+                &[
+                    files.clone(),
+                    heap.alloc_text("link_actors".into()).expect("link_actors"),
+                ],
+            )
+            .expect("within link_actors");
+        let link_actor_read = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::FilesReadText,
+                fx.res_text,
+                &[
+                    within_link_actors,
+                    heap.alloc_text("a.sqlite".into()).expect("a.sqlite"),
+                ],
+            )
+            .expect("read inside symlinked actors");
+        assert!(
+            value_print(&fx.types, fx.res_text, &link_actor_read).starts_with("Error(NotAllowed(")
+        );
 
         let within_actors = ctx
             .call(
