@@ -390,7 +390,8 @@ mod tests {
             debug: Vec::new(),
             services: Vec::new(),
         };
-        Image::init(file, Limits::default()).expect("empty image")
+        let verified = mo_bytecode::verify_file(&file).expect("verify empty file");
+        Image::init(verified, Limits::default()).expect("empty image")
     }
 
     fn make_sched<'a>(

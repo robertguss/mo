@@ -447,6 +447,10 @@ impl<'a> Writer<'a> {
     }
 }
 
+pub(crate) fn serialize(file: &BytecodeFile) -> Result<Vec<u8>, WriteError> {
+    Writer::new(file).finish()
+}
+
 pub fn encode(file: &BytecodeFile) -> Result<Vec<u8>, WriteError> {
     let bytes = Writer::new(file).finish()?;
     if let Err(err) = read::decode(&bytes) {

@@ -8,6 +8,7 @@ use mo_bytecode::{
     AnchorExpectation, BYTECODE_FLAGS_NONE, BYTECODE_MAGIC, BYTECODE_MAJOR, BYTECODE_MINOR,
     BytecodeFile, ConstantDef, ConstantValue, DebugEntry, FunctionDef, FunctionKind, Header,
     ModuleDef, NO_INDEX, ParamOwnership, ParameterDef, TypeCase, TypeDef, TypeKind,
+    VerifiedBytecode,
 };
 use mo_def::Opcode;
 use mo_def::limits::{MO_TIME_MAX_US, MO_TIME_MIN_US};
@@ -43,7 +44,7 @@ fn function(name: u32, code: Vec<u32>) -> FunctionDef {
     }
 }
 
-fn file(kind: TypeKind, operator: Opcode) -> TestResult<BytecodeFile> {
+fn file(kind: TypeKind, operator: Opcode) -> TestResult<VerifiedBytecode> {
     let types = TypeTable::finish(
         vec![TypeDef {
             kind,
@@ -71,7 +72,7 @@ fn file(kind: TypeKind, operator: Opcode) -> TestResult<BytecodeFile> {
         expectation: AnchorExpectation::NotAnchor,
         lines: Vec::new(),
     };
-    Ok(BytecodeFile {
+    let raw = BytecodeFile {
         header: Header {
             magic: BYTECODE_MAGIC,
             major: BYTECODE_MAJOR,
@@ -106,7 +107,8 @@ fn file(kind: TypeKind, operator: Opcode) -> TestResult<BytecodeFile> {
         files: Vec::new(),
         debug: vec![debug; 2],
         services: Vec::new(),
-    })
+    };
+    Ok(mo_bytecode::verify_file(&raw)?)
 }
 
 fn run(
@@ -197,9 +199,14 @@ fn exceeding_the_function_limit_falls_back_to_vm() -> TestResult<()> {
         return Ok(());
     }
     let limits = Limits::default();
-    let mut file = file(TypeKind::Int, Opcode::AddInt)?;
+    let mut raw = file(TypeKind::Int, Opcode::AddInt)?.to_unverified();
     let count = mo_def::limits::MO_LIMIT_JIT_FUNCTIONS as usize + 1;
-    file.functions.resize(count, file.functions[1].clone());
+    let template = raw.functions[1].clone();
+    raw.functions.resize(count, template);
+    raw.code_offsets.resize(count, 0);
+    raw.debug.resize(count, empty_debug());
+    raw.modules[0].functions = (0..count as u32).collect();
+    let file = mo_bytecode::verify_file(&raw)?;
     assert!(matches!(
         mo_jit::CompiledJitImage::compile(&file),
         Err(mo_jit::JitError::TooManyFunctions(size)) if size == count
@@ -248,7 +255,7 @@ fn build_module(
     type_defs: Vec<TypeDef>,
     constants: Vec<ConstantDef>,
     functions: Vec<FunctionDef>,
-) -> TestResult<BytecodeFile> {
+) -> TestResult<VerifiedBytecode> {
     let fn_count = functions.len();
     let types = TypeTable::finish(type_defs, Vec::new())?;
     let file = BytecodeFile {
@@ -278,8 +285,7 @@ fn build_module(
         debug: vec![empty_debug(); fn_count],
         services: Vec::new(),
     };
-    mo_bytecode::verify::verify_module(&file)?;
-    Ok(file)
+    Ok(mo_bytecode::verify_file(&file)?)
 }
 
 #[test]
@@ -369,7 +375,7 @@ fn diverging_non_scalar_callee_compiles_and_matches_vm() -> TestResult<()> {
     Ok(())
 }
 
-fn build_live_locals_recursion_module(live_count: usize) -> TestResult<BytecodeFile> {
+fn build_live_locals_recursion_module(live_count: usize) -> TestResult<VerifiedBytecode> {
     let mut reg_types = vec![0u32; 2 + live_count + 2];
     let cond_reg = (2 + live_count) as u32;
     let const_reg = (2 + live_count + 1) as u32;
@@ -832,5 +838,112 @@ fn scalar_edge_cases_and_float_order_match_vm() -> TestResult<()> {
         })?;
         assert_eq!(jit, vm, "SubTime({t}, {d})");
     }
+    Ok(())
+}
+
+#[test]
+fn jit_helper_panic_unwinds_cleanly_without_abort() -> TestResult<()> {
+    use std::io::Write;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct PanickingWriter;
+
+    impl Write for PanickingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            panic!("host writer boom");
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    if !Engine::Jit.is_available() {
+        return Ok(());
+    }
+    let console_ty = TypeDef {
+        kind: TypeKind::Capability,
+        parameters: Vec::new(),
+        result: NO_INDEX,
+        function: NO_INDEX,
+        capability: Some(mo_bytecode::Capability::Console),
+        name_idx: None,
+        name: None,
+        fields: Vec::new(),
+        cases: Vec::new(),
+        is_reference: true,
+        has_fields: false,
+    };
+    let main_fn = FunctionDef {
+        name: 1,
+        module: 0,
+        kind: FunctionKind::Function,
+        spec_code: false,
+        parameters: vec![ParameterDef {
+            ty: 0,
+            ownership: ParamOwnership::Owned,
+        }],
+        result_type: 3,
+        capture_types: Vec::new(),
+        register_types: vec![0, 1, 1, 2, 3],
+        code: [
+            op(Opcode::Const, 0, &[1, 1]),
+            op(Opcode::AddInt, 0, &[2, 1, 1]),
+            op(Opcode::Const, 0, &[3, 0]),
+            op(
+                Opcode::Host,
+                2,
+                &[4, mo_def::HostOpId::ConsolePrint as u32, 0, 3],
+            ),
+            op(Opcode::Drop, 0, &[0]),
+            op(Opcode::Ret, 0, &[4]),
+        ]
+        .concat(),
+    };
+    let file = build_module(
+        vec!["Main".into(), "main".into(), "boom".into()],
+        vec![
+            console_ty,
+            plain_type(TypeKind::Int, false),
+            plain_type(TypeKind::Text, true),
+            plain_type(TypeKind::Unit, false),
+        ],
+        vec![
+            ConstantDef {
+                ty: 2,
+                value: ConstantValue::Text(2),
+            },
+            ConstantDef {
+                ty: 1,
+                value: ConstantValue::Immediate64(1i64.to_le_bytes()),
+            },
+        ],
+        vec![main_fn],
+    )?;
+    let compiled = mo_jit::CompiledJitImage::compile(&file)?;
+    assert!(compiled.can_enter(0));
+
+    let limits = Limits::default();
+    let image = Image::init(file, limits).map_err(|error| error.1.reason)?;
+    let host = HostContext::with_io(
+        Vec::new(),
+        Vec::new(),
+        std::io::empty(),
+        PanickingWriter,
+        Vec::new(),
+    );
+    let mut process = Process::new(&image, limits, host);
+    process.set_engine(Engine::Jit)?;
+
+    let caught = catch_unwind(AssertUnwindSafe(|| process.call_main_counted(0, Some(100))));
+    let Err(payload) = caught else {
+        panic!("panic in JIT FFI helper must unwind cleanly into Rust");
+    };
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("");
+    assert_eq!(message, "host writer boom");
     Ok(())
 }

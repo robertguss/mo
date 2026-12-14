@@ -40,7 +40,7 @@ use crate::decode::DecodedCache;
 use crate::scheduler::{BlockingIoSuspend, ClockSleepRequest, ProcessOpRequest, StepOutcome};
 use mo_bytecode::{
     AnchorExpectation, BytecodeFile, Capability, CaseShape, ConstantValue, FunctionKind,
-    LayoutKind, ParamOwnership, TypeKind,
+    LayoutKind, ParamOwnership, TypeKind, VerifiedBytecode,
 };
 
 use mo_def::limits::{MO_DEFAULT_CALL_DEPTH, MO_DEFAULT_HEAP_SIZE, MO_DEFAULT_STACK_SIZE};
@@ -233,7 +233,7 @@ pub struct Image {
     engine: Engine,
     #[cfg(feature = "jit")]
     native: jit_runtime::NativeCode,
-    file: Arc<BytecodeFile>,
+    file: VerifiedBytecode,
     decoded: Arc<DecodedCache>,
     _image_heap: Heap,
     constants: Vec<Value>,
@@ -242,7 +242,7 @@ pub struct Image {
     trace: Option<RefCell<VmTrace>>,
 }
 
-type InitBudgetResult = Result<(Image, Option<u64>), Box<(BytecodeFile, bool, Defect)>>;
+type InitBudgetResult = Result<(Image, Option<u64>), Box<(VerifiedBytecode, bool, Defect)>>;
 
 struct MaterializedConstants {
     image_heap: Heap,
@@ -251,45 +251,48 @@ struct MaterializedConstants {
 }
 
 impl Image {
-    pub fn init(file: BytecodeFile, limits: Limits) -> Result<Self, Box<(BytecodeFile, Defect)>> {
+    pub fn init(
+        file: VerifiedBytecode,
+        limits: Limits,
+    ) -> Result<Self, Box<(VerifiedBytecode, Defect)>> {
         Self::init_with_budget(file, limits, None, None)
             .map(|(img, _)| img)
             .map_err(|boxed| Box::new((boxed.0, boxed.2)))
     }
 
     pub fn init_bounded(
-        file: BytecodeFile,
+        file: VerifiedBytecode,
         limits: Limits,
         max_steps: u64,
-    ) -> Result<Self, Box<(BytecodeFile, Defect)>> {
+    ) -> Result<Self, Box<(VerifiedBytecode, Defect)>> {
         Self::init_with_budget(file, limits, Some(max_steps), None)
             .map(|(img, _)| img)
             .map_err(|boxed| Box::new((boxed.0, boxed.2)))
     }
 
     pub fn init_bounded_remaining(
-        file: BytecodeFile,
+        file: VerifiedBytecode,
         limits: Limits,
         max_steps: u64,
-    ) -> Result<(Self, u64), Box<(BytecodeFile, Defect)>> {
+    ) -> Result<(Self, u64), Box<(VerifiedBytecode, Defect)>> {
         Self::init_with_budget(file, limits, Some(max_steps), None)
             .map(|(img, remaining)| (img, remaining.unwrap_or(0)))
             .map_err(|boxed| Box::new((boxed.0, boxed.2)))
     }
 
     pub fn init_bounded_detailed(
-        file: BytecodeFile,
+        file: VerifiedBytecode,
         limits: Limits,
         max_steps: u64,
-    ) -> Result<Self, Box<(BytecodeFile, bool, Defect)>> {
+    ) -> Result<Self, Box<(VerifiedBytecode, bool, Defect)>> {
         Self::init_with_budget(file, limits, Some(max_steps), None).map(|(img, _)| img)
     }
 
     pub fn init_traced(
-        file: BytecodeFile,
+        file: VerifiedBytecode,
         limits: Limits,
         trace: VmTrace,
-    ) -> Result<Self, Box<(BytecodeFile, Defect)>> {
+    ) -> Result<Self, Box<(VerifiedBytecode, Defect)>> {
         Self::init_with_budget(file, limits, None, Some(trace))
             .map(|(img, _)| img)
             .map_err(|boxed| Box::new((boxed.0, boxed.2)))
@@ -407,7 +410,7 @@ impl Image {
     }
 
     fn init_with_budget(
-        file: BytecodeFile,
+        file: VerifiedBytecode,
         limits: Limits,
         mut budget: Option<u64>,
         trace: Option<VmTrace>,
@@ -427,7 +430,7 @@ impl Image {
             engine: Engine::Vm,
             #[cfg(feature = "jit")]
             native: Default::default(),
-            file: Arc::new(file),
+            file,
             decoded,
             _image_heap: image_heap,
             constants,
@@ -442,14 +445,10 @@ impl Image {
             match outcome {
                 Outcome::Returned(_) => {}
                 Outcome::Failed(d) => {
-                    let owned_file =
-                        Arc::try_unwrap(image.file).unwrap_or_else(|arc| (*arc).clone());
-                    return Err(Box::new((owned_file, true, d)));
+                    return Err(Box::new((image.file, true, d)));
                 }
                 Outcome::Stopped(d) => {
-                    let owned_file =
-                        Arc::try_unwrap(image.file).unwrap_or_else(|arc| (*arc).clone());
-                    return Err(Box::new((owned_file, false, d)));
+                    return Err(Box::new((image.file, false, d)));
                 }
             }
         }
@@ -458,7 +457,7 @@ impl Image {
     }
 
     pub(crate) fn init_worker(
-        file: Arc<BytecodeFile>,
+        file: VerifiedBytecode,
         decoded: Arc<DecodedCache>,
         limits: Limits,
     ) -> Result<Self, Box<Defect>> {
@@ -492,8 +491,8 @@ impl Image {
         Ok(image)
     }
 
-    pub(crate) fn shared_file(&self) -> Arc<BytecodeFile> {
-        Arc::clone(&self.file)
+    pub(crate) fn shared_file(&self) -> VerifiedBytecode {
+        self.file.clone()
     }
 
     pub(crate) fn shared_decoded(&self) -> Arc<DecodedCache> {
@@ -535,6 +534,10 @@ impl Image {
     }
 
     pub fn file(&self) -> &BytecodeFile {
+        &self.file
+    }
+
+    pub fn verified_file(&self) -> &VerifiedBytecode {
         &self.file
     }
 
@@ -3278,6 +3281,7 @@ mod tests {
             }],
         );
         let limits = Limits::default();
+        let file = mo_bytecode::verify_file(&file).unwrap();
         let image = Image::init(file, limits).unwrap();
         let mut process = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
         let summarize = |(outcome, steps)| {
@@ -3475,6 +3479,7 @@ mod tests {
             code_end: 12,
         }];
         let limits = Limits::default();
+        let file = mo_bytecode::verify_file(&file).unwrap();
         let image = Image::init(file, limits).unwrap();
         let mut process = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
 
@@ -3557,6 +3562,7 @@ mod tests {
             call_depth: 4,
             ..Limits::default()
         };
+        let file = mo_bytecode::verify_file(&file).unwrap();
         let image = Image::init(file, limits).unwrap();
         let mut proc = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
         let (outcome, steps) =
@@ -3644,7 +3650,7 @@ mod tests {
             register_types: vec![0, 0],
             code,
         };
-        let file = synthetic_file(vec![func], Vec::new());
+        let file = mo_bytecode::verify_file(&synthetic_file(vec![func], Vec::new())).unwrap();
         let image = Image::init(file, Limits::default()).unwrap();
         for (engine, depth) in [(Engine::Vm, 5), (Engine::Jit, 500)] {
             if !engine.is_available() {
@@ -3777,6 +3783,7 @@ mod tests {
         };
 
         let limits = Limits::default();
+        let file = mo_bytecode::verify_file(&file).unwrap();
         let image = Image::init(file, limits).unwrap();
         for engine in [Engine::Vm, Engine::Jit]
             .into_iter()
@@ -3896,6 +3903,7 @@ mod tests {
         assert_eq!(readable, vec![false, true, false, true, false]);
 
         let limits = Limits::default();
+        let file = mo_bytecode::verify_file(&file).unwrap();
         let image = Image::init(file, limits).unwrap();
         let mut proc = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
         let text_arg = proc.heap.alloc_text("secret".into()).unwrap();

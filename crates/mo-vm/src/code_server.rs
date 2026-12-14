@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use mo_bytecode::{BytecodeFile, FunctionKind, OPCODE_MASK, OPCODE_VARIABLE_SHIFT};
+use mo_bytecode::{BytecodeFile, FunctionKind, OPCODE_MASK, OPCODE_VARIABLE_SHIFT, VerifiedBytecode};
 use mo_def::Opcode;
 use mo_heap::{HeapObj, Value};
 
@@ -32,7 +32,7 @@ impl<'a> ImageSlot<'a> {
 
 pub(crate) struct SharedCodeGen {
     pub(crate) id: u64,
-    pub(crate) file: Arc<BytecodeFile>,
+    pub(crate) file: VerifiedBytecode,
     pub(crate) decoded: Arc<DecodedCache>,
     #[cfg(feature = "jit")]
     native: crate::jit_runtime::NativeCode,
@@ -410,7 +410,8 @@ mod tests {
             debug: Vec::new(),
             services: Vec::new(),
         };
-        Image::init(file, Limits::default()).expect("dummy image")
+        let verified = mo_bytecode::verify_file(&file).expect("verify dummy file");
+        Image::init(verified, Limits::default()).expect("dummy image")
     }
 
     #[cfg(feature = "jit")]

@@ -525,7 +525,7 @@ fn compiled_bytecode_records_and_enforces_module_capability_mask() -> Result<(),
         String::from_utf8_lossy(&out.stderr)
     );
     let raw = fs::read(&bc_path)?;
-    let mut loaded = mo_bytecode::load(&raw)?;
+    let mut loaded = mo_bytecode::load(&raw)?.to_unverified();
     let helper_idx = loaded
         .modules
         .iter()

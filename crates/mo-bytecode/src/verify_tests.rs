@@ -563,7 +563,7 @@ impl BcBuilder {
         out
     }
 
-    fn load_checked(&self) -> Result<crate::BytecodeFile, LoadError> {
+    fn load_checked(&self) -> Result<crate::VerifiedBytecode, LoadError> {
         load(&self.encode())
     }
 }

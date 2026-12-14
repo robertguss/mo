@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use mo_base::{DiagBag, Diagnostic, SourceMap};
-use mo_bytecode::{BytecodeFile, Capability, FunctionKind, TypeKind, load as load_bytecode};
+use mo_bytecode::{
+    BytecodeFile, Capability, FunctionKind, TypeKind, VerifiedBytecode, load as load_bytecode,
+};
 use mo_codegen::compile_services;
 use mo_core::check_program_services;
 use mo_def::ErrorCode;
@@ -737,7 +739,7 @@ fn run_confined_subprocess(
     code
 }
 
-type CompiledSource = (Vec<u8>, BytecodeFile, u32);
+type CompiledSource = (Vec<u8>, VerifiedBytecode, u32);
 type CompileDiagErr = (i32, Vec<u8>);
 
 fn compile_source_to_wire(cli: &Cli) -> Result<CompiledSource, CompileDiagErr> {
@@ -908,7 +910,7 @@ fn run_sandbox_compile_child(
 
 fn execute_bytecode_in_sandbox(
     cli: &Cli,
-    bc_file: BytecodeFile,
+    bc_file: VerifiedBytecode,
     main_fn: u32,
     hosts: Option<Vec<String>>,
     root_dir: Option<PathBuf>,

@@ -8,7 +8,7 @@ use cranelift_codegen::isa::{OwnedTargetIsa, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Module, ModuleError, ModuleReloc};
-use mo_bytecode::{BytecodeFile, ConstantValue, FunctionKind, LoadError};
+use mo_bytecode::{BytecodeFile, ConstantValue, FunctionKind, LoadError, VerifiedBytecode};
 use mo_def::Opcode;
 use mo_def::limits::{MO_LIMIT_JIT_CODE_BYTES, MO_LIMIT_JIT_FUNCTIONS};
 
@@ -52,7 +52,7 @@ pub struct CompiledJitImage {
 }
 
 impl CompiledJitImage {
-    pub fn compile(file: &BytecodeFile) -> Result<Self, JitError> {
+    pub fn compile(file: &VerifiedBytecode) -> Result<Self, JitError> {
         if !host_supports_jit() {
             return Err(JitError::UnsupportedTarget);
         }

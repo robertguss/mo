@@ -925,7 +925,7 @@ impl WorkerRuntime<'_, '_, '_, '_> {
             return;
         }
         let Ok(cur_img) = Image::init_worker(
-            Arc::clone(&cur_shared.file),
+            cur_shared.file.clone(),
             Arc::clone(&cur_shared.decoded),
             self.hub.root_limits,
         ) else {
@@ -937,7 +937,7 @@ impl WorkerRuntime<'_, '_, '_, '_> {
                 Some(self.code_server.current().clone_shallow())
             } else {
                 Image::init_worker(
-                    Arc::clone(&old_s.file),
+                    old_s.file.clone(),
                     Arc::clone(&old_s.decoded),
                     self.hub.root_limits,
                 )
@@ -5207,7 +5207,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
             .stack_size(MO_DEFAULT_STACK_SIZE as usize / 2)
             .spawn(move || {
                 let Ok(cur_img) =
-                    Image::init_worker(Arc::clone(&cur_s.file), Arc::clone(&cur_s.decoded), limits)
+                    Image::init_worker(cur_s.file.clone(), Arc::clone(&cur_s.decoded), limits)
                 else {
                     let mut st = h.state.lock().unwrap_or_else(PoisonError::into_inner);
                     if !st.worker_idle[wid] {
@@ -5219,7 +5219,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
                 let cur_gen = CodeGeneration::from_shared(&cur_s, cur_img);
                 drop(cur_s);
                 let old_gen = old_s.and_then(|os| {
-                    Image::init_worker(Arc::clone(&os.file), Arc::clone(&os.decoded), limits)
+                    Image::init_worker(os.file.clone(), Arc::clone(&os.decoded), limits)
                         .ok()
                         .map(|img| CodeGeneration::from_shared(&os, img))
                 });

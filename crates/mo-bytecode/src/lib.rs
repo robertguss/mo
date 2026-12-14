@@ -669,10 +669,43 @@ impl BytecodeFile {
     }
 }
 
-pub fn load(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
+#[derive(Debug, Clone)]
+pub struct VerifiedBytecode(std::sync::Arc<BytecodeFile>);
+
+impl VerifiedBytecode {
+    #[must_use]
+    pub fn to_unverified(&self) -> BytecodeFile {
+        (*self.0).clone()
+    }
+}
+
+impl std::ops::Deref for VerifiedBytecode {
+    type Target = BytecodeFile;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<BytecodeFile> for VerifiedBytecode {
+    fn as_ref(&self) -> &BytecodeFile {
+        &self.0
+    }
+}
+
+pub fn load(bytes: &[u8]) -> Result<VerifiedBytecode, LoadError> {
     let file = read::decode(bytes)?;
     verify::verify_module(&file)?;
-    Ok(file)
+    Ok(VerifiedBytecode(std::sync::Arc::new(file)))
+}
+
+pub fn verify_file(file: &BytecodeFile) -> Result<VerifiedBytecode, LoadError> {
+    let bytes = write::serialize(file).map_err(|err| LoadError {
+        offset: 0,
+        reason: err.reason,
+        kind: err.kind,
+    })?;
+    load(&bytes)
 }
 
 #[cfg(test)]

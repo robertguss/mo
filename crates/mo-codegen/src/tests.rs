@@ -785,7 +785,7 @@ fn codegen_internal_error_codes_and_entry_refusal() {
     {
         let mut c_diags = DiagBag::new();
         let wire = compile(&simple.arena, &simple.value, &mut c_diags).expect("simple compiles");
-        let mut bc = load(&wire).expect("loads");
+        let mut bc = load(&wire).expect("loads").to_unverified();
         let ownership: Vec<Vec<ParamOwnership>> = bc
             .functions
             .iter()

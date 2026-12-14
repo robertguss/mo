@@ -26,7 +26,7 @@ pub(crate) enum UpgradeCommand {
 }
 
 pub struct PreparedUpgrade {
-    file: mo_bytecode::BytecodeFile,
+    file: mo_bytecode::VerifiedBytecode,
     #[cfg(feature = "jit")]
     native: crate::jit_runtime::NativeCode,
 }
@@ -76,7 +76,7 @@ impl UpgradeInput {
     }
 }
 
-fn load(wire: &[u8]) -> Result<mo_bytecode::BytecodeFile, String> {
+fn load(wire: &[u8]) -> Result<mo_bytecode::VerifiedBytecode, String> {
     mo_bytecode::load(wire).map_err(|error| format!("invalid upgrade bytecode: {error}"))
 }
 

@@ -3656,7 +3656,8 @@ mod tests {
             debug,
             services: vec![service],
         };
-        Image::init(file, Limits::default()).unwrap()
+        let verified = mo_bytecode::verify_file(&file).expect("verify service file");
+        Image::init(verified, Limits::default()).unwrap()
     }
 
     #[test]

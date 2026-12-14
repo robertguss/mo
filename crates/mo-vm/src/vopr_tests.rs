@@ -47,7 +47,8 @@ fn empty_image() -> Result<Image, Box<dyn Error>> {
         debug: Vec::new(),
         services: Vec::new(),
     };
-    Image::init(file, Limits::default()).map_err(|b| b.1.reason.into())
+    let verified = mo_bytecode::verify_file(&file).map_err(|e| e.to_string())?;
+    Image::init(verified, Limits::default()).map_err(|b| b.1.reason.into())
 }
 
 fn empty_stack() -> VmStack {

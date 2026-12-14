@@ -1147,7 +1147,7 @@ fn record_defect(file: &mo_bytecode::BytecodeFile, d: &crate::Defect, stats: &mu
 }
 
 fn execute_verified_image(
-    file: mo_bytecode::BytecodeFile,
+    file: mo_bytecode::VerifiedBytecode,
     limits: Limits,
     max_steps: u64,
     rng: &mut SplitMix64,

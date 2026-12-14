@@ -28,7 +28,7 @@ impl JitExit {
             3 => Self::Trap,
             4 => Self::Interpret,
             5 => Self::Dispatch,
-            _ => unreachable!("invalid exit from native code"),
+            _ => Self::Trap,
         }
     }
 }
@@ -221,3 +221,20 @@ pub(crate) const UNWIND_CALLER: i32 =
 pub(crate) const UNWIND_REG: i32 = std::mem::offset_of!(JitHelperTable<()>, unwind_reg) as i32;
 pub(crate) const UNWIND_FINISH: i32 =
     std::mem::offset_of!(JitHelperTable<()>, unwind_finish) as i32;
+
+#[cfg(test)]
+mod tests {
+    use super::JitExit;
+
+    #[test]
+    fn decode_unknown_exit_status_returns_trap() {
+        assert_eq!(JitExit::decode(0), JitExit::Returned);
+        assert_eq!(JitExit::decode(1), JitExit::Yielded);
+        assert_eq!(JitExit::decode(2), JitExit::Suspend);
+        assert_eq!(JitExit::decode(3), JitExit::Trap);
+        assert_eq!(JitExit::decode(4), JitExit::Interpret);
+        assert_eq!(JitExit::decode(5), JitExit::Dispatch);
+        assert_eq!(JitExit::decode(6), JitExit::Trap);
+        assert_eq!(JitExit::decode(u32::MAX), JitExit::Trap);
+    }
+}
