@@ -16,8 +16,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 
 ## Current Position
 
-- **Active Phase:** Phase 0 — Security, Soundness & Truth Stop-Bleed
-- **Next Required Action:** Review and merge PR 0.2 (`0.2` complete), then execute PR 0.3 (PR CI & Honest Verification Gates).
+- **Active Phase:** Phase 0 — Security, Soundness & Truth Stop-Bleed (PR 0.3 ready for review; Phase 1 next)
+- **Next Required Action:** Review and merge PR 0.3 (closing Phase 0), then run `/plan phase 1` for Phase 1 (Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps).
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -84,20 +84,28 @@ any feature or DX work resumes.
     promoting active generation) and verify all actor stores match on folder-only `mo serve --data`
     startup in `crates/mo-service/src/{hybrid_serve.rs,protocol/server.rs}`.
 
-- [ ] **0.3 PR CI & Honest Verification Gates**
-  - **Add PR CI:** Create `.github/workflows/ci.yml` running `bash ci/check.sh rust static` plus
-    targeted `drivers` smoke on PRs and pushes.
-  - **Close silent CI holes:** Un-skip `ci/check_unicode16.py` and Bison-vs-`mo-syntax` grammar
-    parity (`check_grammar_corpus_parity`), rotate seeds in `nightly.yml` for
-    `ci/check_jit_differential.py`, and extend `ci/check_lean_axioms.sh` to audit every Lean proof
-    file (`Theorems.lean`, `Safety.lean`, `PrimSafety.lean`, `Check.lean`, `Fuel.lean`).
-  - **Fix fuzzing & test theater:** Rewire or delete the 19 misrouted `fuzz/corpus/` directories in
-    `crates/mo-cli/tests/corpus_replay.rs`, add real mutation/structure-aware fuzzing for
-    `mo-syntax`, `mo-bytecode`, `http_server`, and `lib/` codecs, and replace vacuous assertions in
-    `crates/mo-cli/tests/bench_tests.rs` (`L714-1441`) with focused behavioral tests.
-  - **Exit Gate:** Negative security tests prove all P0 escapes fail closed; PR CI runs green on a
-    PR; `corpus_replay` exercises real target subsystems; `ci/check_lean_axioms.sh` audits all proof
-    files; `bash ci/check.sh rust drivers static lean` passes.
+- [x] **0.3 PR CI & Honest Verification Gates**
+  - **Add PR CI:** Added `.github/workflows/ci.yml` running `bash ci/check.sh rust static` plus
+    targeted `drivers` and tools smoke (`check_errors.py`, `check_golden.py`, `check_lib.py --seconds 2`,
+    `check_cli.py`, `check_tools.py --no-hidden`) on PRs and pushes to `main`.
+  - **Close silent CI holes:** Wired Bison-vs-`mo-syntax` grammar parity (`check_rust_frontend.py --grammar-only`)
+    into `ci/check.sh static`; wired `check_unicode16.py --mo-cli`, `check_codegen.py --mo-fe`, and
+    `check_vm.py --mo-fe-decimals` into `ci/check.sh drivers`; added daily `--seed-start` rotation for
+    `ci/check_jit_differential.py` and `MO_FUZZ_SCALE=10` in `.github/workflows/nightly.yml`; and upgraded
+    `ci/check_lean_axioms.sh` to audit all 44 `MoCore` modules (4,870 theorems) via `Lean.collectAxioms`
+    with escape-hatch scanning and two planted-`sorry` negative controls.
+  - **Fix fuzzing & test theater:** Deleted 9 obsolete C-era `fuzz/corpus/` directories (44 binary tapes),
+    rewired all 10 domain-seed directories in `crates/mo-cli/tests/corpus_replay.rs` to their real Rust/Mo
+    subsystems (deleting `replay_low_level_seed`), added `MO_FUZZ_SCALE`/`MO_FUZZ_SEED` scaling plus new
+    wire (`crates/mo-host/tests/wire_fuzz_tests.rs`) and 18-module stdlib
+    (`crates/mo-cli/tests/stdlib_fuzz_tests.rs`) mutation/structure-aware fuzzers, and replaced the
+    727-line god-test in `crates/mo-cli/tests/bench_tests.rs` with focused, strictly asserted suites
+    (which uncovered and fixed `mo diff --migrate --data` passing qualified `Module.Actor` names to
+    `resolve_offline_actor_store`).
+  - **Exit Gate:** Negative security tests prove all P0 escapes fail closed; PR CI runs green on PR 0.3;
+    `corpus_replay` exercises real target subsystems; `ci/check_lean_axioms.sh` audits all 44 `MoCore`
+    modules; `bash ci/check.sh rust drivers static lean`, `ci/check_tools.py --no-hidden`, and 1,000-seed
+    `ci/check_jit_differential.py` pass.
 
 ---
 
