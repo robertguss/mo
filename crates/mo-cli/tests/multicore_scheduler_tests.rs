@@ -1184,3 +1184,145 @@ fn multicore_http_server_handles_http_stream_sse_and_ws() -> Result<(), Box<dyn 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+const UNIFIED_PARITY_SOURCE: &str = r#"module UnifiedParity
+
+use Process
+use HttpServer
+
+fn spin_worker(n: Int) : Int
+  var acc = 0
+  var i = 0
+  while i < n
+    acc = acc + (i % 7)
+    i = i + 1
+  end
+  acc
+end
+
+fn swap_entry(inbox: Mailbox(Int), state: Int) : Unit
+  _ = inbox
+  _ = state
+  Unit
+end
+
+test "unused fake ops in test block do not disable multicore run"
+  _ = HttpServer.fake()
+  procs = Processes.simulated(9)
+  assert not procs.code_upgraded?
+end
+
+fn main(console: Console, procs: Processes) : Unit
+  assert not procs.code_upgraded?
+
+  (pid_closed, box_closed) = Processes.open_mailbox[Int](procs, 4) or stop "open"
+  _ = pid_closed
+  box_closed.close
+  case Process.swap(box_closed, swap_entry, 0)
+    Error(Process.NotOwner): Unit
+    else: stop "expected NotOwner on closed mailbox swap"
+  end
+
+  (reply_pid, reply_box) = Processes.open_mailbox[Int](procs, 8) or stop "reply"
+  for _ in 0..4
+    r = reply_pid
+    w = Process.spawn[Int](
+      procs,
+      fn(inbox)
+        _ = inbox
+        v = spin_worker(400)
+        case r.send(v)
+          Ok(_): Unit
+          Error(_): Unit
+        end
+      end
+    ) or stop "spawn"
+    _ = w
+  end
+  var total = 0
+  for _ in 0..4
+    v = reply_box.receive(5.seconds) or stop "recv"
+    total = total + v
+  end
+  console.print("parity:#{total}")
+end
+"#;
+
+#[test]
+fn multicore_unified_parity_max_work_and_unused_fake_tests() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("unified-parity")?;
+    let src = dir.join("unified-parity.mo");
+    fs::write(&src, UNIFIED_PARITY_SOURCE)?;
+
+    let test_out = Command::new(mo_bin())
+        .args(["test", src.to_str().unwrap_or("")])
+        .output()?;
+    assert!(
+        test_out.status.success(),
+        "mo test failed: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&test_out.stdout),
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+
+    let mut outputs = Vec::new();
+    for sched in ["1", "2"] {
+        let plain_out = Command::new(mo_bin())
+            .args(["run", "--schedulers", sched, src.to_str().unwrap_or("")])
+            .output()?;
+        assert!(
+            plain_out.status.success(),
+            "run --schedulers {sched} failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&plain_out.stdout),
+            String::from_utf8_lossy(&plain_out.stderr)
+        );
+
+        let ok_out = Command::new(mo_bin())
+            .args([
+                "run",
+                "--sandbox",
+                "--schedulers",
+                sched,
+                "--max-work",
+                "500000",
+                src.to_str().unwrap_or(""),
+            ])
+            .output()?;
+        assert!(
+            ok_out.status.success(),
+            "run --sandbox --schedulers {sched} --max-work 500000 failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&ok_out.stdout),
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+        let out_str = String::from_utf8_lossy(&ok_out.stdout).trim().to_string();
+        assert_eq!(out_str, String::from_utf8_lossy(&plain_out.stdout).trim());
+        outputs.push(out_str);
+
+        let tight_out = Command::new(mo_bin())
+            .args([
+                "run",
+                "--sandbox",
+                "--schedulers",
+                sched,
+                "--max-work",
+                "500",
+                src.to_str().unwrap_or(""),
+            ])
+            .output()?;
+        assert_eq!(
+            tight_out.status.code(),
+            Some(70),
+            "expected exit 70 on tight --max-work under --schedulers {sched}: stderr={}",
+            String::from_utf8_lossy(&tight_out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&tight_out.stderr);
+        assert!(
+            stderr.contains("out of work"),
+            "expected out of work defect under --schedulers {sched}: {stderr}"
+        );
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    assert!(outputs[0].starts_with("parity:"));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

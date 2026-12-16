@@ -16,8 +16,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 
 ## Current Position
 
-- **Active Phase:** Phase 0 — Security, Soundness & Truth Stop-Bleed (PR 0.3 ready for review; Phase 1 next)
-- **Next Required Action:** Review and merge PR 0.3 (closing Phase 0), then run `/plan phase 1` for Phase 1 (Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps).
+- **Active Phase:** Phase 1 — Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps (PR 1.1 / Roadmap 1.3 ready for review; PR 1.2 / Roadmap 1.1 next)
+- **Next Required Action:** Review and merge PR 1.1 (unified scheduler), then execute PR 1.2 (non-blocking `epoll`/`kqueue` reactor for `HttpServer` & `Network`) and PR 1.3 (`Opcode::Sim` offload & aggregate memory budgets).
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -32,8 +32,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 | Phase | Focus | Status |
 | --- | --- | --- |
 | **Phases 1–6 & 7.1** | Core compiler, BEAM processes, `HttpServer`, stdlib, verification CLI, JIT | Done (in git) |
-| **Phase 0** | Security, Soundness & Truth Stop-Bleed | Active |
-| **Phase 1** | Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps | Pending |
+| **Phase 0** | Security, Soundness & Truth Stop-Bleed | Done (`#488`–`#491`) |
+| **Phase 1** | Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps | Active |
 | **Phase 2** | Architectural Subtraction (~25k+ LOC of duplicate/dead layers) | Pending |
 | **Phase 3** | Honest JIT Tiering, Stdlib Performance & Verification Quality | Pending |
 | **Phase 4** | Dogfood DX Hardening (`7.2`–`7.3`) & Pre-1.0 Re-evaluation | Pending |
@@ -124,10 +124,14 @@ server load.
     deadlines instead of blocking OS scheduler threads on `reply_rx.recv()`.
   - Enforce aggregate process-tree heap budgets and charge queued mailbox `Vec<u8>` buffers against
     `--max-heap` ceilings.
-- [ ] **1.3 Collapse Duplicated Schedulers**
-  - Unify single-core (`crates/mo-vm/src/scheduler/{mod,ops,http,mailbox}.rs`) and multi-core
-    (`crates/mo-vm/src/scheduler/multicore.rs`, 5.4k LOC) into one scheduler core parameterized by
-    execution driver (deterministic single-thread VOPR vs multi-worker).
+- [x] **1.3 Collapse Duplicated Schedulers**
+  - Unified single-core (`crates/mo-vm/src/scheduler/{mod,ops,http,mailbox}.rs`) and multi-core
+    (`crates/mo-vm/src/scheduler/multicore.rs`, 5,378 LOC deleted) into one `CoordState` +
+    `WorkerRuntime` scheduler core parameterized by `ExecDriver` (deterministic single-thread VOPR
+    `Sim` vs lazy multi-worker `Real`), fixing single-vs-multi divergences (`Process.code_upgraded?`,
+    `Process.swap`, `--max-work` under multi-core, dead fake-op scan, `MailboxHandle.closed` atomic
+    sharing, `DrainOld` force-purge worker sync, `WakeReceive`/`ReceiveClosed` state guards, and
+    lock-free atomic timer counters).
 - [ ] **Exit Gate:** 64-connection Slowloris test leaves concurrent HTTP/SQLite traffic unaffected;
   slow durable actor calls do not stall sibling processes; aggregate child+mailbox memory stops
   cleanly at `--max-heap`; `bash ci/check.sh rust drivers` passes.

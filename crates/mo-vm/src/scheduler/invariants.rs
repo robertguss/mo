@@ -813,4 +813,102 @@ mod tests {
 
         let _ = SignalKind::CodeSwap;
     }
+
+    #[test]
+    fn stale_wake_receive_and_receive_closed_events_are_ignored() {
+        let image = make_image();
+        let heap = Heap::new(1024 * 1024);
+        let mut host = HostContext::stdio(Vec::new(), Vec::new());
+        let mut rt = make_rt(&image, &heap, &mut host);
+        rt.ready.clear();
+        rt.procs.get_mut(&0).expect("p0").state =
+            LocalProcState::Waiting(LocalWait::Receive { timer_id: 20 });
+
+        rt.apply_worker_event(crate::scheduler::types::WorkerEvent::WakeReceive {
+            pid: 0,
+            mailbox_id: 1,
+            want_signals: false,
+            dest_reg: 0,
+            result_ty: 0,
+            next_pc: 1,
+            timer_id: 10,
+        });
+        assert!(matches!(
+            rt.procs.get(&0).expect("p0").state,
+            LocalProcState::Waiting(LocalWait::Receive { timer_id: 20 })
+        ));
+        assert!(rt.ready.is_empty());
+
+        rt.apply_worker_event(crate::scheduler::types::WorkerEvent::ReceiveClosed {
+            pid: 0,
+            dest_reg: 0,
+            result_ty: 0,
+            next_pc: 1,
+            timer_id: 10,
+        });
+        assert!(matches!(
+            rt.procs.get(&0).expect("p0").state,
+            LocalProcState::Waiting(LocalWait::Receive { timer_id: 20 })
+        ));
+        assert!(rt.ready.is_empty());
+
+        rt.apply_worker_event(crate::scheduler::types::WorkerEvent::WakeReceive {
+            pid: 0,
+            mailbox_id: 1,
+            want_signals: false,
+            dest_reg: 0,
+            result_ty: 0,
+            next_pc: 1,
+            timer_id: 20,
+        });
+        assert!(matches!(
+            rt.procs.get(&0).expect("p0").state,
+            LocalProcState::CompletingReceive { mailbox_id: 1, .. }
+        ));
+        assert_eq!(rt.ready.front().copied(), Some(0));
+    }
+
+    #[test]
+    fn close_mailbox_marks_shared_atomic_closed_flag_and_suppresses_drop_push() {
+        let image = make_image();
+        let heap = Heap::new(1024 * 1024);
+        let mut host = HostContext::stdio(Vec::new(), Vec::new());
+        let mut rt = make_rt(&image, &heap, &mut host);
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let handle = mo_heap::MailboxHandle {
+            mailbox_id: 42,
+            owner_pid: 0,
+            scheduler_id: rt.scheduler_id,
+            closed: Arc::clone(&closed),
+            on_drop: Rc::clone(&rt.dropped_mailboxes),
+        };
+        rt.driver.with_coord(|c, _| {
+            c.mailboxes.insert(
+                42,
+                MailboxSlot {
+                    owner_pid: 0,
+                    generation: 1,
+                    msg_ty: 0,
+                    capacity: 4,
+                    queue: VecDeque::new(),
+                    data_count: 0,
+                    signal_count: 0,
+                    closed: Arc::clone(&closed),
+                    send_waiters: VecDeque::new(),
+                    recv_waiter: None,
+                    attached_monitors: BTreeSet::new(),
+                },
+            );
+            c.procs.get_mut(&0).expect("p0").owned_mailboxes.push(42);
+        });
+
+        rt.close_mailbox(42);
+        assert!(closed.load(Ordering::Acquire));
+        assert!(rt.driver.read_coord(|c| !c.mailboxes.contains_key(&42)));
+
+        drop(handle);
+        assert!(rt.dropped_mailboxes.borrow().is_empty());
+        assert!(rt.check_invariants().is_ok());
+    }
 }
