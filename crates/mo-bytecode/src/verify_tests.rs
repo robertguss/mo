@@ -1919,8 +1919,20 @@ fn fuzz_bc_mutations_never_panic() {
         u32::MAX,
     ];
 
-    let mut rng = SplitMix64(0x51a7_1b00_f022_c0de);
-    let iterations = 6_000usize;
+    let scale = std::env::var("MO_FUZZ_SCALE")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1)
+        .min(100);
+    let seed = std::env::var("MO_FUZZ_SEED")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map_or(0x51a7_1b00_f022_c0deu64, |v| {
+            0x51a7_1b00_f022_c0deu64 ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        });
+    let mut rng = SplitMix64(seed);
+    let iterations = 6_000usize * scale;
     let mut accepted = 0usize;
     let mut rejected = 0usize;
 

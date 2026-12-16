@@ -1001,10 +1001,22 @@ fn deterministic_lexer_parser_formatter_fuzz_smoke() {
         b"\xff",
     ];
 
-    let mut rng = XorShift64(0x5eed_cafe_1234_9876);
+    let scale = std::env::var("MO_FUZZ_SCALE")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1)
+        .min(100);
+    let seed = std::env::var("MO_FUZZ_SEED")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map_or(0x5eed_cafe_1234_9876u64, |v| {
+            (0x5eed_cafe_1234_9876u64 ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1
+        });
+    let mut rng = XorShift64(seed);
     let mut accepted = 0usize;
 
-    for iter in 0..1500usize {
+    for iter in 0..(1500usize * scale) {
         let mut buf = seeds[rng.range(seeds.len())].clone();
         let edits = if iter % 5 == 0 { 1 } else { 1 + rng.range(4) };
         for _ in 0..edits {

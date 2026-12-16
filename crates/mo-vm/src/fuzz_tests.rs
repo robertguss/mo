@@ -1319,12 +1319,24 @@ fn vm_fuzz_mutated_verified_bytecode_never_panics() {
         u32::MAX,
     ];
 
-    let mut rng = SplitMix64(0x1e_f022_7000_beef);
+    let scale = std::env::var("MO_FUZZ_SCALE")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1)
+        .min(100);
+    let seed = std::env::var("MO_FUZZ_SEED")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map_or(0x1e_f022_7000_beefu64, |v| {
+            0x1e_f022_7000_beefu64 ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        });
+    let mut rng = SplitMix64(seed);
     let mut stats = RunStats::default();
     let mut load_accepted = 0usize;
     let mut load_rejected = 0usize;
 
-    let iterations = 2_500usize;
+    let iterations = 2_500usize * scale;
     for iter in 0..iterations {
         let mut buf = if iter % 3 == 0 {
             let mut mutated = clone_builder(&builders[rng.next_usize(builders.len())]);
