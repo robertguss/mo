@@ -284,7 +284,7 @@ if have lake; then
 	sh ci/test_mocore.sh
 	step "Core text fixtures match the Lean reference printer"
 	sh ci/check_core_fixtures.sh
-	step "Offline-diagnosis theorems pin only the standard axioms; a planted sorry is caught"
+	step "All MoCore theorems pin only the standard axioms; planted sorrys are caught"
 	sh ci/check_lean_axioms.sh
 	if have python3; then
 		if ensure_rust_binaries && [[ -x "$mo_bin" ]]; then
