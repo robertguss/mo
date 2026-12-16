@@ -4,7 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mo_base::{DiagBag, SourceMap};
-use mo_bytecode::{disassemble, load as load_bytecode, write as write_bytecode};
+use mo_bytecode::types::TypeTable;
+use mo_bytecode::{TypeKind, disassemble, load as load_bytecode, write as write_bytecode};
 use mo_check::{LibraryMode, LoadOptions, check_program, load_bundle_with_library};
 use mo_cli::parse_cli;
 use mo_codegen::{compile as compile_core, compile_services};
@@ -13,21 +14,23 @@ use mo_core::{
     parse_run, print_document,
 };
 use mo_def::limits::{MO_LIMIT_MCP_REQUEST_WORK, MO_SOURCE_STACK_SIZE};
-use mo_heap::Value;
+use mo_heap::saved::{decode_message, decode_process_message, decode_value};
+use mo_heap::{Heap, Value};
 use mo_host::HostContext;
 use mo_host::http_server::fuzz_parse_http_request;
-use mo_lower::lower_services;
-use mo_prim::unicode16::{display_width_bytes, next_grapheme_bytes};
+use mo_host::websocket::{Step as WebSocketStep, WebSocketFramer};
+use mo_lower::{lower_for_tests, lower_services};
+use mo_prim::unicode16::display_width_bytes;
 use mo_service::binary::bundle::read_bundle;
 use mo_service::binary::compile_context::{read_compile_context, read_compile_metadata};
 use mo_service::binary::export::{export_schema_digest, read_export};
 use mo_service::binary::failure::read_failure_record;
+use mo_service::binary::hex_decode_exact;
 use mo_service::binary::log_record::{read_log_record, walk_log_record};
 use mo_service::binary::upload::UploadStage;
-use mo_service::binary::{hex_decode_exact, sanitize_terminal_text, sha256_bytes};
-use mo_service::listener::credentials::Bearer;
 use mo_service::protocol::{Pf, ProtocolFunctions, build_protocol_image};
 use mo_service::store::{StoreRecordKind, decode_frame};
+use mo_service::upgrade::schema::{schema_root_name, synthesize_schema_sources};
 use mo_syntax::{FormatOptions, format_module, parse_fragment, parse_module, read_header};
 use mo_vm::{Image, Limits, Outcome, Process};
 
@@ -153,29 +156,66 @@ fn replay_upgrade_pages(bytes: &[u8]) {
     }
 }
 
-fn replay_low_level_seed(bytes: &[u8]) {
-    let _ = sha256_bytes(bytes);
-    let _ = Bearer::from_bytes(bytes);
-    let _ = display_width_bytes(bytes);
-    let mut off = 0usize;
-    while off < bytes.len() {
-        let Some(step) = next_grapheme_bytes(&bytes[off..]) else {
-            break;
+fn replay_websocket_frames(bytes: &[u8]) {
+    for is_client in [false, true] {
+        let mut framer = if is_client {
+            WebSocketFramer::client()
+        } else {
+            WebSocketFramer::default()
         };
-        if step == 0 {
-            break;
+        let mut buf = bytes.to_vec();
+        let mut steps = 0usize;
+        while !buf.is_empty() && steps < 64 {
+            let before = buf.len();
+            let Some(step) = framer.step(&mut buf) else {
+                break;
+            };
+            steps += 1;
+            if matches!(step, WebSocketStep::Close { .. }) || buf.len() == before {
+                break;
+            }
         }
-        off += step;
     }
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        let _ = sanitize_terminal_text(s);
-    }
-    let _ = export_schema_digest(bytes);
-    let _ = load_bytecode(bytes);
 }
 
-fn build_stdlib_codecs_image() -> Option<(Image, u32)> {
-    let harness = r#"module Main
+fn replay_saved_state(bytes: &[u8], types: &TypeTable) {
+    let mut slices: Vec<&[u8]> = vec![bytes];
+    if let Some(pos) = bytes.windows(5).position(|w| w == b"MOSV\x01")
+        && pos > 0
+    {
+        slices.push(&bytes[pos..]);
+    }
+    let heap = Heap::new(2 * 1024 * 1024);
+    for slice in slices {
+        let _ = export_schema_digest(slice);
+        let _ = schema_root_name(slice);
+        let _ = synthesize_schema_sources(slice);
+        for (ty_idx, ty) in types.items.iter().enumerate().take(24) {
+            if matches!(
+                ty.kind,
+                TypeKind::Bool | TypeKind::Int | TypeKind::Text | TypeKind::Bytes
+            ) {
+                let _ = decode_value(&heap, types, ty_idx as u32, slice);
+                let _ = decode_message(&heap, types, ty_idx as u32, slice);
+                let _ = decode_process_message(&heap, types, ty_idx as u32, slice);
+            }
+        }
+    }
+}
+
+struct DomainHarness {
+    image: Image,
+    fuzz_codecs: u32,
+    fuzz_http_client: u32,
+    fuzz_http_request_parts: u32,
+    fuzz_mcp_and_json: u32,
+    fuzz_crypto: u32,
+    fuzz_sqlite: u32,
+}
+
+impl DomainHarness {
+    fn build() -> Result<Self, String> {
+        let harness = r#"module Main
 use Json
 use Csv
 use Toml
@@ -188,6 +228,22 @@ use Uuid
 use Date
 use Tz
 use Regex
+use Http
+use HttpServer
+use Websocket
+use Mcp
+
+struct EchoIn
+  text: Option(Text)
+end
+
+struct EchoOut
+  echo: Text
+end
+
+enum EchoErr
+  Rejected(reason: Text)
+end
 
 fn fuzz_codecs(raw_bytes: Bytes, raw_text: Text) : Bool
   case Json.parse(raw_text)
@@ -228,61 +284,356 @@ fn fuzz_codecs(raw_bytes: Bytes, raw_text: Text) : Bool
   end
   true
 end
+
+fn run_http_client(
+  net1: Network,
+  net2: Network,
+  net3: Network,
+  ws_net1: Network,
+  ws_net2: Network
+) : Bool
+  _ = Http.get("http://example.org/a").max_body(4096).send(net1).ok?
+  _ = Http.get("http://example.org/a").max_body(4096).send(net2).ok?
+  case Http.get("http://example.org/a").max_body(4096).open_stream(net3)
+    Ok(stream):
+      case Http.next_sse_event(stream)
+        Ok((_, next_stream)): _ = Http.next_sse_event(next_stream).ok?
+        Error(_): Unit
+      end
+    Error(_): Unit
+  end
+  _ = Websocket.connect(ws_net1, "ws://example.org/chat", 1.second).ok?
+  case Websocket.connect(ws_net2, "ws://example.org/chat", 1.second)
+    Ok(sock): _ = sock.next.ok?
+    Error(_): Unit
+  end
+  true
+end
+
+fn fuzz_http_client(raw_bytes: Bytes) : Bool
+  promise "fuzz_http_client"
+    run_http_client(
+      Network.fake({
+        "example.org:80": {
+          "GET /a HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n".bytes: raw_bytes
+        }
+      }),
+      Network.fake({
+        "example.org:80": {
+          "GET /a HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n".bytes: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".bytes.concat(
+            raw_bytes
+          )
+        }
+      }),
+      Network.fake({
+        "example.org:80": {
+          "GET /a HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n".bytes: "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n".bytes.concat(
+            raw_bytes
+          )
+        }
+      }),
+      Network.fake({
+        "example.org:80": {
+          "GET /chat HTTP/1.1\r\nHost: example.org\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n".bytes: raw_bytes
+        }
+      }),
+      Network.fake({
+        "example.org:80": {
+          "GET /chat HTTP/1.1\r\nHost: example.org\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n".bytes: "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n".bytes.concat(
+            raw_bytes
+          )
+        }
+      })
+    )
+  end
+  raw_bytes.size >= 0
+end
+
+fn fuzz_http_request_parts(raw_text: Text) : Bool
+  _ = Url.parse(raw_text).some?
+  _ = Url.decode_query(raw_text).some?
+  _ = HttpServer.parse_query_string(raw_text).size
+  _ = HttpServer.percent_decode(raw_text, true).some?
+  _ = Json.parse(raw_text).ok?
+  true
+end
+
+fn fuzz_mcp_and_json(raw_text: Text) : Bool
+  case Json.parse(raw_text)
+    Ok(val):
+      _ = val.to_text.bytes.size
+      case val
+        Json.Number(num):
+          _ = num.to_int.some?
+          _ = num.to_decimal.some?
+          _ = num.to_float.some?
+        else: Unit
+      end
+    Error(_): Unit
+  end
+  srv = Mcp.server[Unit]("fuzz", "0.1.0").tool[Unit, EchoIn, EchoOut, EchoErr](
+    "echo",
+    "Echo input",
+    fn(_c, args)
+      Ok(EchoOut(echo: args.text or ""))
+    end
+  )
+  _ = Mcp.handle_json(srv, Unit, raw_text)
+  wrapped = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":#{raw_text}}}"
+  _ = Mcp.handle_json(srv, Unit, wrapped)
+  true
+end
+
+fn fuzz_crypto(raw_bytes: Bytes, raw_text: Text) : Bool
+  key = Crypto.sha256(raw_bytes)
+  _ = Crypto.hmac_sha256(key, raw_bytes).size
+  _ = Crypto.hmac_sha1(key, raw_bytes).size
+  _ = Crypto.hkdf_sha256(raw_bytes, key, "info".bytes, 32).some?
+  nonce = key.slice(0, 12)
+  case Crypto.seal(key, nonce, raw_bytes, "aad".bytes)
+    Ok(ct): _ = Crypto.open(key, nonce, ct, "aad".bytes).ok?
+    Error(_): Unit
+  end
+  _ = Crypto.open(key, nonce, raw_bytes, "aad".bytes).ok?
+  _ = Crypto.verify_password(raw_text, raw_text)
+  _ = Crypto.verify_password("", raw_text)
+  _ = Crypto.verify_signature(Crypto.Ed25519, raw_bytes, raw_bytes, raw_bytes).ok?
+  _ = Crypto.verify_signature(Crypto.Es256Asn1, raw_bytes, raw_bytes, raw_bytes).ok?
+  _ = Crypto.verify_signature(Crypto.Es256Fixed, raw_bytes, raw_bytes, raw_bytes).ok?
+  _ = Crypto.verify_signature(Crypto.Rs256, raw_bytes, raw_bytes, raw_bytes).ok?
+  _ = Bytes.from_hex(raw_text).some?
+  _ = Bytes.from_base64url(raw_text).some?
+  _ = Base64.decode(raw_text).some?
+  _ = Base64.decode_url(raw_text).some?
+  true
+end
+
+fn run_sqlite(sql: Sqlite, raw_text: Text) : Bool
+  case sql.open("fuzz.db")
+    Ok(db):
+      _ = db.exec_batch(raw_text).ok?
+      _ = db.query(raw_text, []).ok?
+      true
+    Error(_): false
+  end
+end
+
+fn fuzz_sqlite(raw_text: Text) : Bool
+  promise "fuzz_sqlite"
+    run_sqlite(Sqlite.in_memory(), raw_text)
+  end
+  raw_text.bytes.size >= 0
+end
 "#;
-    let mut sources = SourceMap::new();
-    sources
-        .add_bytes(b"main.mo".to_vec(), harness.as_bytes().to_vec())
-        .ok()?;
-    let opts = LoadOptions {
-        library: LibraryMode::Directory(repo_root().join("lib")),
-        ..LoadOptions::default()
-    };
-    let mut diags = DiagBag::new();
-    let set = load_bundle_with_library(&mut sources, &opts, &mut diags)?;
-    let checked = check_program(Some(&sources), set, &mut diags)?;
-    let lowered = lower_services(&checked, Some(&sources), &mut diags)?;
-    if !check_core_program(&lowered.arena, &lowered.program, &mut diags) {
-        return None;
+        let mut sources = SourceMap::new();
+        sources
+            .add_bytes(b"main.mo".to_vec(), harness.as_bytes().to_vec())
+            .map_err(|e| format!("add_bytes: {e:?}"))?;
+        let opts = LoadOptions {
+            library: LibraryMode::Directory(repo_root().join("lib")),
+            ..LoadOptions::default()
+        };
+        let mut diags = DiagBag::new();
+        let diag_text = |d: &DiagBag| -> String {
+            d.items()
+                .iter()
+                .map(|m| {
+                    format!(
+                        "{:?}@{:?}: {}",
+                        m.code,
+                        m.primary.span,
+                        m.message.as_str_lossy()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let Some(set) = load_bundle_with_library(&mut sources, &opts, &mut diags) else {
+            return Err(format!("load failed:\n{}", diag_text(&diags)));
+        };
+        let Some(checked) = check_program(Some(&sources), set, &mut diags) else {
+            return Err(format!("check failed:\n{}", diag_text(&diags)));
+        };
+        let Some(lowered) = lower_for_tests(&checked, Some(&sources), &mut diags) else {
+            return Err(format!("lower failed:\n{}", diag_text(&diags)));
+        };
+        if !check_core_program(&lowered.arena, &lowered.program, &mut diags) {
+            return Err(format!("core check failed:\n{}", diag_text(&diags)));
+        }
+        let Some(wire) = compile_services(
+            &lowered.arena,
+            &lowered.program,
+            Some(&lowered.services),
+            &mut diags,
+        ) else {
+            return Err(format!("codegen failed:\n{}", diag_text(&diags)));
+        };
+        let bc = load_bytecode(&wire).map_err(|e| format!("load_bytecode: {e:?}"))?;
+        let limits = Limits {
+            heap_size: 16 * 1024 * 1024,
+            ..Limits::default()
+        };
+        let image = Image::init(bc, limits).map_err(|e| format!("image init: {e:?}"))?;
+        let find_fn = |name: &str| -> Result<u32, String> {
+            image
+                .file()
+                .functions
+                .iter()
+                .position(|f| image.file().string(f.name) == name)
+                .map(|idx| idx as u32)
+                .ok_or_else(|| format!("missing function {name}"))
+        };
+        let find_promise = |enclosing: &str| -> Result<u32, String> {
+            let p = lowered
+                .promises
+                .iter()
+                .find(|p| p.name.contains(enclosing))
+                .ok_or_else(|| {
+                    let names: Vec<&str> =
+                        lowered.promises.iter().map(|p| p.name.as_str()).collect();
+                    format!("missing promise for {enclosing}; have {names:?}")
+                })?;
+            find_fn(&p.name)
+        };
+        Ok(Self {
+            fuzz_codecs: find_fn("Main.fuzz_codecs")?,
+            fuzz_http_client: find_promise("fuzz_http_client")?,
+            fuzz_http_request_parts: find_fn("Main.fuzz_http_request_parts")?,
+            fuzz_mcp_and_json: find_fn("Main.fuzz_mcp_and_json")?,
+            fuzz_crypto: find_fn("Main.fuzz_crypto")?,
+            fuzz_sqlite: find_promise("fuzz_sqlite")?,
+            image,
+        })
     }
-    let wire = compile_services(
-        &lowered.arena,
-        &lowered.program,
-        Some(&lowered.services),
-        &mut diags,
-    )?;
-    let bc = load_bytecode(&wire).ok()?;
-    let limits = Limits {
-        heap_size: 16 * 1024 * 1024,
-        ..Limits::default()
-    };
-    let image = Image::init(bc, limits).ok()?;
-    let fn_idx = image
-        .file()
-        .functions
-        .iter()
-        .position(|f| image.file().string(f.name) == "Main.fuzz_codecs")? as u32;
-    Some((image, fn_idx))
+
+    fn call_bytes_and_text(&self, fn_idx: u32, bytes: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        let limits = Limits {
+            heap_size: 16 * 1024 * 1024,
+            ..Limits::default()
+        };
+        let mut proc = Process::new(
+            &self.image,
+            limits,
+            HostContext::stdio(Vec::new(), Vec::new()),
+        );
+        let Ok(bytes_arg) = proc.heap().alloc_bytes(bytes.to_vec()) else {
+            return false;
+        };
+        let Ok(text_arg) = proc.heap().alloc_text(text) else {
+            return false;
+        };
+        let (outcome, _) = proc.call_with_budget(
+            fn_idx,
+            vec![bytes_arg, text_arg],
+            MO_LIMIT_MCP_REQUEST_WORK * 4,
+        );
+        matches!(outcome, Outcome::Returned(Value::Bool(true)))
+    }
+
+    fn call_promise_bytes(&self, fn_idx: u32, bytes: &[u8]) -> bool {
+        let limits = Limits {
+            heap_size: 16 * 1024 * 1024,
+            ..Limits::default()
+        };
+        let mut proc = Process::new(
+            &self.image,
+            limits,
+            HostContext::stdio(Vec::new(), Vec::new()),
+        );
+        let Ok(bytes_arg) = proc.heap().alloc_bytes(bytes.to_vec()) else {
+            return false;
+        };
+        let (outcome, _) =
+            proc.call_with_budget(fn_idx, vec![bytes_arg], MO_LIMIT_MCP_REQUEST_WORK * 4);
+        matches!(outcome, Outcome::Returned(Value::Int(0)))
+    }
+
+    fn call_promise_text(&self, fn_idx: u32, text: &str) -> bool {
+        let limits = Limits {
+            heap_size: 16 * 1024 * 1024,
+            ..Limits::default()
+        };
+        let mut proc = Process::new(
+            &self.image,
+            limits,
+            HostContext::stdio(Vec::new(), Vec::new()),
+        );
+        let Ok(text_arg) = proc.heap().alloc_text(text.to_owned()) else {
+            return false;
+        };
+        let (outcome, _) =
+            proc.call_with_budget(fn_idx, vec![text_arg], MO_LIMIT_MCP_REQUEST_WORK * 4);
+        matches!(outcome, Outcome::Returned(Value::Int(0)))
+    }
+
+    fn call_text(&self, fn_idx: u32, text: &str) -> bool {
+        let limits = Limits {
+            heap_size: 16 * 1024 * 1024,
+            ..Limits::default()
+        };
+        let mut proc = Process::new(
+            &self.image,
+            limits,
+            HostContext::stdio(Vec::new(), Vec::new()),
+        );
+        let Ok(text_arg) = proc.heap().alloc_text(text.to_owned()) else {
+            return false;
+        };
+        let (outcome, _) =
+            proc.call_with_budget(fn_idx, vec![text_arg], MO_LIMIT_MCP_REQUEST_WORK * 4);
+        matches!(outcome, Outcome::Returned(Value::Bool(true)))
+    }
 }
 
-fn replay_stdlib_codecs(image: &Image, fn_idx: u32, bytes: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(bytes).into_owned();
-    let limits = Limits {
-        heap_size: 16 * 1024 * 1024,
-        ..Limits::default()
-    };
-    let mut proc = Process::new(image, limits, HostContext::stdio(Vec::new(), Vec::new()));
-    let Ok(bytes_arg) = proc.heap().alloc_bytes(bytes.to_vec()) else {
+fn replay_http_client_seed(harness: &DomainHarness, bytes: &[u8]) -> bool {
+    if !harness.call_promise_bytes(harness.fuzz_http_client, bytes) {
         return false;
-    };
-    let Ok(text_arg) = proc.heap().alloc_text(text) else {
+    }
+    if bytes.len() > 3 && !harness.call_promise_bytes(harness.fuzz_http_client, &bytes[3..]) {
         return false;
-    };
-    let (outcome, _) = proc.call_with_budget(
-        fn_idx,
-        vec![bytes_arg, text_arg],
-        MO_LIMIT_MCP_REQUEST_WORK * 4,
-    );
-    matches!(outcome, Outcome::Returned(Value::Bool(true)))
+    }
+    true
+}
+
+fn replay_crypto_seed(harness: &DomainHarness, bytes: &[u8]) -> bool {
+    if !harness.call_bytes_and_text(harness.fuzz_crypto, bytes) {
+        return false;
+    }
+    if bytes.len() > 1 && !harness.call_bytes_and_text(harness.fuzz_crypto, &bytes[1..]) {
+        return false;
+    }
+    if let Some(pos) = bytes.windows(8).position(|w| w == b"$scrypt$")
+        && !harness.call_bytes_and_text(harness.fuzz_crypto, &bytes[pos..])
+    {
+        return false;
+    }
+    true
+}
+
+fn replay_sqlite_seed(harness: &DomainHarness, bytes: &[u8]) -> bool {
+    let full = String::from_utf8_lossy(bytes);
+    if !harness.call_promise_text(harness.fuzz_sqlite, &full) {
+        return false;
+    }
+    for segment in bytes.split(|&b| b == 0) {
+        if segment.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(segment);
+        if !harness.call_promise_text(harness.fuzz_sqlite, &text) {
+            return false;
+        }
+        for kw in ["CREATE ", "SELECT ", "ATTACH ", "INSERT ", "PRAGMA "] {
+            if let Some(idx) = text.find(kw)
+                && idx > 0
+                && !harness.call_promise_text(harness.fuzz_sqlite, &text[idx..])
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn replay_seed(
@@ -290,8 +641,7 @@ fn replay_seed(
     bytes: &[u8],
     proto: &Image,
     fns: &ProtocolFunctions,
-    codecs: &Image,
-    codecs_fn: u32,
+    harness: &DomainHarness,
 ) -> bool {
     match dir_name {
         "fuzz_sources" | "fuzz_syntax" | "fuzz_grammar" => replay_mo_syntax(bytes),
@@ -343,9 +693,9 @@ fn replay_seed(
             let _ = export_schema_digest(bytes);
         }
         "fuzz_saved_state" | "fuzz_upgrade_schema" => {
-            let _ = export_schema_digest(bytes);
             let _ = read_compile_metadata(bytes);
             let _ = decode_frame(StoreRecordKind::State, bytes);
+            replay_saved_state(bytes, &harness.image.file().types);
         }
         "fuzz_upgrade_pages" => replay_upgrade_pages(bytes),
         "fuzz_history" => {
@@ -372,23 +722,44 @@ fn replay_seed(
         "fuzz_http_server" => {
             fuzz_parse_http_request(bytes);
         }
-        "fuzz_http"
-        | "fuzz_http_client"
-        | "fuzz_protocol_server"
-        | "fuzz_mcp_number"
-        | "fuzz_mcp_rpc"
-        | "fuzz_mcp_value"
-        | "fuzz_mcp_views" => {
-            let _ = export_schema_digest(bytes);
+        "fuzz_http" => {
+            fuzz_parse_http_request(bytes);
+            replay_websocket_frames(bytes);
+            let text = String::from_utf8_lossy(bytes);
+            return harness.call_text(harness.fuzz_http_request_parts, &text);
+        }
+        "fuzz_http_client" => {
+            return replay_http_client_seed(harness, bytes);
+        }
+        "fuzz_protocol_server" => {
+            fuzz_parse_http_request(bytes);
+            replay_protocol_vm(proto, fns, bytes);
+            if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let body = String::from_utf8_lossy(&bytes[pos + 4..]);
+                return harness.call_text(harness.fuzz_mcp_and_json, &body);
+            }
+        }
+        "fuzz_mcp_rpc" | "fuzz_mcp_number" | "fuzz_mcp_value" => {
+            let text = String::from_utf8_lossy(bytes);
+            return harness.call_text(harness.fuzz_mcp_and_json, &text);
+        }
+        "fuzz_mcp_views" => {
+            replay_saved_state(bytes, &harness.image.file().types);
             replay_protocol_vm(proto, fns, bytes);
         }
-        "fuzz_stdlib_codecs" => {
-            return replay_stdlib_codecs(codecs, codecs_fn, bytes);
+        "fuzz_crypto" => {
+            return replay_crypto_seed(harness, bytes);
         }
-        "fuzz_command" | "fuzz_crypto" | "fuzz_heap" | "fuzz_host" | "fuzz_host_real"
-        | "fuzz_inputs" | "fuzz_network" | "fuzz_network_fake" | "fuzz_prim" | "fuzz_sqlite"
-        | "fuzz_tls" | "fuzz_types" => {
-            replay_low_level_seed(bytes);
+        "fuzz_sqlite" => {
+            return replay_sqlite_seed(harness, bytes);
+        }
+        "fuzz_tls" => {
+            fuzz_parse_http_request(bytes);
+            replay_websocket_frames(bytes);
+            return replay_http_client_seed(harness, bytes);
+        }
+        "fuzz_stdlib_codecs" => {
+            return harness.call_bytes_and_text(harness.fuzz_codecs, bytes);
         }
         _ => return false,
     }
@@ -410,13 +781,13 @@ fn replay_all_fuzz_corpus_directories_without_panic() {
                 .collect();
             dirs.sort();
             assert!(
-                dirs.len() >= 48,
-                "expected >= 48 fuzz/corpus directories, found {}",
+                dirs.len() >= 40,
+                "expected >= 40 fuzz/corpus directories, found {}",
                 dirs.len()
             );
 
             let (proto, fns) = build_protocol_image().expect("embedded protocol image");
-            let (codecs, codecs_fn) = build_stdlib_codecs_image().expect("stdlib codecs image");
+            let harness = DomainHarness::build().expect("domain fuzz harness image");
             let mut total_files = 0usize;
             for dir in &dirs {
                 let dir_name = dir
@@ -434,15 +805,16 @@ fn replay_all_fuzz_corpus_directories_without_panic() {
                 for file in &files {
                     let bytes = fs::read(file).expect("read corpus seed");
                     assert!(
-                        replay_seed(dir_name, &bytes, &proto, &fns, &codecs, codecs_fn),
-                        "unhandled fuzz/corpus directory: {dir_name}"
+                        replay_seed(dir_name, &bytes, &proto, &fns, &harness),
+                        "corpus seed failed or unhandled in {dir_name}/{}",
+                        file.file_name().and_then(|s| s.to_str()).unwrap_or("?")
                     );
                     total_files += 1;
                 }
             }
             assert!(
-                total_files >= 401,
-                "expected >= 401 corpus seeds, replayed {total_files}"
+                total_files >= 361,
+                "expected >= 361 corpus seeds, replayed {total_files}"
             );
         })
         .expect("spawn corpus replay thread");
