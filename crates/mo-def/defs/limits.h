@@ -416,6 +416,7 @@ static inline struct mo_limits mo_limits_default(void) {
 #define MO_LIMIT_PROCESS_MAX_CHILDREN 1024
 #define MO_LIMIT_PROCESS_MAX_MSG_BYTES (4 << 20)
 #define MO_LIMIT_PROCESS_IO_WORKERS 32
+#define MO_LIMIT_ACTOR_CALL_TIMEOUT_MS 30000
 #define MO_LIMIT_PROCESS_MAX_MONITORS 1024
 #define MO_LIMIT_PROCESS_MAX_LINKS 1024
 #define MO_LIMIT_PROCESS_MAX_MAILBOXES 2048
@@ -430,6 +431,7 @@ static inline struct mo_limits mo_limits_default(void) {
 #define MO_LIMIT_HTTP_SERVER_KEEPALIVE_REQUESTS 100
 #define MO_LIMIT_HTTP_SERVER_HEADER_TIMEOUT_MS 15000
 #define MO_LIMIT_HTTP_SERVER_IDLE_TIMEOUT_MS 30000
+#define MO_LIMIT_HTTP_SERVER_WRITE_TIMEOUT_MS 30000
 #define MO_LIMIT_HTTP_SERVER_TLS_HANDSHAKE_MS 10000
 #define MO_LIMIT_HTTP_SERVER_WS_MESSAGE_BYTES (1 << 20)
 #define MO_LIMIT_COMMAND_ARG_BYTES 65536
@@ -490,6 +492,10 @@ _Static_assert(MO_LIMIT_SCHEDULER_WORKERS_MAX >= 1 && MO_LIMIT_SCHEDULER_WORKERS
                "scheduler worker ceiling is bounded");
 _Static_assert(MO_LIMIT_SCHEDULER_SPAWN_QUEUE >= MO_LIMIT_PROCESS_MAX_CHILDREN,
                "scheduler spawn queue fits max children");
+_Static_assert(MO_LIMIT_HTTP_SERVER_WRITE_TIMEOUT_MS > 0,
+               "http server write timeout is positive");
+_Static_assert(MO_LIMIT_ACTOR_CALL_TIMEOUT_MS > 0,
+               "actor call timeout is positive");
 
 _Static_assert(MO_LIMIT_FILE_SIZE < UINT32_MAX, "spans hold byte offsets in 32 bits");
 _Static_assert(MO_LIMIT_PROGRAM_SIZE >= MO_LIMIT_FILE_SIZE, "a program can be one large file");

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -823,6 +823,463 @@ end
 
     let status = child.wait()?;
     assert!(status.success(), "tls server exited non-zero: {status}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn slowloris_64_tcp_and_tls_clients_do_not_starve_http_or_sqlite()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_dir("slowloris_64")?;
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])?;
+    std::fs::write(dir.join("cert.pem"), cert.cert.pem())?;
+    std::fs::write(dir.join("key.pem"), cert.signing_key.serialize_pem())?;
+
+    let source = r##"module Main
+use HttpServer
+
+fn ignore_res[T, E](res: Result(T, E)) : Unit
+  case res
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+
+fn handle_exchange(ex: HttpServer.Exchange, sql: Sqlite, done_pid: Pid(Unit)) : Unit
+  case HttpServer.request(ex)
+    Error(_): return Unit
+    Ok(req):
+      case req.path
+        "/db":
+          db = sql.open("bench.sqlite") or stop "open db"
+          ignore_res(db.run("INSERT INTO hits (v) VALUES (1)", []))
+          rows = db.query("SELECT id FROM hits", []) or stop "query db"
+          ignore_res(HttpServer.respond(ex, HttpServer.text(200, "rows=#{rows.rows.size}")))
+        "/quit":
+          ignore_res(HttpServer.respond(ex, HttpServer.text(200, "bye")))
+          ignore_res(done_pid.send(Unit))
+        else:
+          ignore_res(HttpServer.respond(ex, HttpServer.text(404, "missing")))
+      end
+  end
+end
+
+fn main(console: Console, files: ReadFiles, sql: Sqlite, http: HttpServer, procs: Processes)
+  db = sql.open("bench.sqlite") or stop "init open"
+  ignore_res(db.run("CREATE TABLE IF NOT EXISTS hits (id INTEGER PRIMARY KEY AUTOINCREMENT, v INTEGER)", []))
+  cert = files.read_bytes("cert.pem") or stop "cert"
+  key = files.read_bytes("key.pem") or stop "key"
+  (done_pid, done_box) = Processes.open_mailbox[Unit](procs, 2) or stop "open"
+
+  http_cfg = HttpServer.with_idle_timeout(HttpServer.config("127.0.0.1", 0), 2.seconds)
+  (http_port, http_srv) = HttpServer.start(http, procs, http_cfg, fn(ex)
+    handle_exchange(ex, sql, done_pid)
+  end) or stop "http start"
+
+  tls_cfg = HttpServer.with_tls(
+    HttpServer.with_idle_timeout(HttpServer.config("127.0.0.1", 0), 2.seconds),
+    cert,
+    key
+  )
+  (tls_port, tls_srv) = HttpServer.start(http, procs, tls_cfg, fn(ex)
+    handle_exchange(ex, sql, done_pid)
+  end) or stop "tls start"
+
+  console.print("PORTS=#{http_port},#{tls_port}")
+  console.flush
+  ignore_res(done_box.receive(15.seconds))
+  done_box.close
+  if not HttpServer.shutdown(procs, http_srv, 5.seconds)
+    stop "http shutdown"
+  end
+  if not HttpServer.shutdown(procs, tls_srv, 5.seconds)
+    stop "tls shutdown"
+  end
+end
+"##;
+    std::fs::write(dir.join("main.mo"), source)?;
+
+    let mut child = Command::new(mo_bin())
+        .current_dir(&dir)
+        .args(["run", "main.mo"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let mut child_stdout = BufReader::new(child.stdout.take().ok_or("stdout")?);
+    let mut line = String::new();
+    let n = child_stdout.read_line(&mut line)?;
+    assert!(n > 0, "server exited before printing ports");
+    let ports_str = line
+        .trim()
+        .strip_prefix("PORTS=")
+        .ok_or_else(|| format!("unexpected ports line: {line}"))?;
+    let (http_s, tls_s) = ports_str.split_once(',').ok_or("missing comma")?;
+    let http_port: u16 = http_s.parse()?;
+    let tls_port: u16 = tls_s.parse()?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls_client_cfg = Arc::new(
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+            .with_no_client_auth(),
+    );
+
+    let mut slow_handles = Vec::new();
+    let started_slow = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let alive_slow = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for _ in 0..32 {
+        let started = Arc::clone(&started_slow);
+        let alive = Arc::clone(&alive_slow);
+        slow_handles.push(std::thread::spawn(move || -> bool {
+            let Ok(mut sock) = TcpStream::connect(("127.0.0.1", http_port)) else {
+                return false;
+            };
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+            let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+            if sock.write_all(b"G").is_err() {
+                return false;
+            }
+            alive.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            started.fetch_add(1, std::sync::atomic::Ordering::Release);
+            let t0 = Instant::now();
+            let mut probe = [0u8; 16];
+            let mut severed = false;
+            while t0.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(80));
+                if sock.write_all(b"X").is_err() {
+                    severed = true;
+                    break;
+                }
+                if let Ok(0) = sock.read(&mut probe) {
+                    severed = true;
+                    break;
+                }
+            }
+            alive.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            severed
+        }));
+    }
+    for _ in 0..40 {
+        let cfg = Arc::clone(&tls_client_cfg);
+        let started = Arc::clone(&started_slow);
+        let alive = Arc::clone(&alive_slow);
+        slow_handles.push(std::thread::spawn(move || -> bool {
+            let Ok(sock) = TcpStream::connect(("127.0.0.1", tls_port)) else {
+                return false;
+            };
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = sock.set_write_timeout(Some(Duration::from_secs(3)));
+            let Ok(server_name) = ServerName::try_from("localhost".to_string()) else {
+                return false;
+            };
+            let Ok(conn) = ClientConnection::new(cfg, server_name) else {
+                return false;
+            };
+            let mut tls = StreamOwned::new(conn, sock);
+            if tls.write_all(b"G").is_err() || tls.flush().is_err() {
+                return false;
+            }
+            alive.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            started.fetch_add(1, std::sync::atomic::Ordering::Release);
+            let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(50)));
+            let t0 = Instant::now();
+            let mut probe = [0u8; 16];
+            let mut severed = false;
+            while t0.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(80));
+                if tls.write_all(b"X").is_err() || tls.flush().is_err() {
+                    severed = true;
+                    break;
+                }
+                if let Ok(0) = tls.read(&mut probe) {
+                    severed = true;
+                    break;
+                }
+            }
+            alive.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            severed
+        }));
+    }
+
+    let wait_start = Instant::now();
+    while started_slow.load(std::sync::atomic::Ordering::Acquire) < 72 {
+        assert!(
+            wait_start.elapsed() < Duration::from_millis(1200),
+            "72 slowloris clients (32 TCP + 40 TLS) failed to establish concurrently before timeout (got {} in {:?})",
+            started_slow.load(std::sync::atomic::Ordering::Acquire),
+            wait_start.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        alive_slow.load(std::sync::atomic::Ordering::Acquire),
+        72,
+        "all 72 slowloris clients must be simultaneously alive while probing /db"
+    );
+
+    let mut max_req_ms = 0u128;
+    for i in 1..=16usize {
+        let t0 = Instant::now();
+        let mut sock = TcpStream::connect(("127.0.0.1", http_port))?;
+        sock.set_read_timeout(Some(Duration::from_secs(2)))?;
+        sock.set_write_timeout(Some(Duration::from_secs(2)))?;
+        sock.write_all(b"GET /db HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+        let (st, _, body) = read_http_response(&mut sock)?;
+        let elapsed_ms = t0.elapsed().as_millis();
+        max_req_ms = max_req_ms.max(elapsed_ms);
+        assert_eq!(st, 200);
+        assert_eq!(String::from_utf8(body)?, format!("rows={i}"));
+        assert!(
+            elapsed_ms < 200,
+            "HTTP+SQLite request #{i} starved under 64 Slowloris clients: {elapsed_ms}ms"
+        );
+    }
+
+    for (idx, h) in slow_handles.into_iter().enumerate() {
+        let severed = h.join().map_err(|_| "slowloris thread panicked")?;
+        assert!(severed, "Slowloris client #{idx} was not timed out cleanly");
+    }
+
+    {
+        let mut sock = TcpStream::connect(("127.0.0.1", http_port))?;
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        sock.write_all(b"GET /quit HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+        let (st, _, body) = read_http_response(&mut sock)?;
+        assert_eq!(st, 200);
+        assert_eq!(String::from_utf8(body)?, "bye");
+    }
+
+    let status = child.wait()?;
+    assert!(
+        status.success(),
+        "slowloris server exited non-zero: {status} (max_req_ms={max_req_ms})"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn slow_reader_trickling_response_hits_total_monotonic_write_deadline()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_dir("slow_reader")?;
+    let source = r##"module Main
+use HttpServer
+
+fn ignore_res[T, E](res: Result(T, E)) : Unit
+  case res
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+
+fn repeat_16(doublings: Int) : Bytes
+  var s = "0123456789abcdef"
+  var i = 0
+  while i < doublings
+    s = "#{s}#{s}"
+    i = i + 1
+  end
+  s.bytes
+end
+
+fn main(console: Console, http: HttpServer, procs: Processes)
+  big_body = repeat_16(19)
+  chunk_64k = repeat_16(12)
+  (done_pid, done_box) = Processes.open_mailbox[Unit](procs, 2) or stop "open"
+  (report_pid, report_box) = Processes.open_mailbox[Text](procs, 8) or stop "report"
+  cfg = HttpServer.with_idle_timeout(HttpServer.config("127.0.0.1", 0), 500.milliseconds)
+
+  (port, srv) = HttpServer.start(http, procs, cfg, fn(ex)
+    case HttpServer.request(ex)
+      Error(_): return Unit
+      Ok(req):
+        case req.path
+          "/big":
+            case HttpServer.respond(ex, HttpServer.response(200, [("content-type", "application/octet-stream")], big_body))
+              Error(HttpServer.TimedOut): ignore_res(report_pid.send("BIG_TIMED_OUT"))
+              Error(HttpServer.ConnectionClosed): ignore_res(report_pid.send("BIG_CLOSED"))
+              Ok(_): ignore_res(report_pid.send("BIG_OK"))
+              Error(_): ignore_res(report_pid.send("BIG_OTHER"))
+            end
+          "/stream-slow":
+            case ex.start_stream(200, [("content-type", "application/octet-stream")])
+              Error(_): ignore_res(report_pid.send("STREAM_START_ERR"))
+              Ok(writer):
+                var i = 0
+                while i < 256
+                  case writer.write_chunk(chunk_64k)
+                    Ok(_): i = i + 1
+                    Error(HttpServer.TimedOut):
+                      ignore_res(report_pid.send("STREAM_TIMED_OUT"))
+                      return Unit
+                    Error(_):
+                      ignore_res(report_pid.send("STREAM_OTHER_ERR"))
+                      return Unit
+                  end
+                end
+                ignore_res(writer.finish)
+                ignore_res(report_pid.send("STREAM_OK"))
+            end
+          "/fast":
+            ignore_res(HttpServer.respond(ex, HttpServer.text(200, "fast-ok")))
+          "/quit":
+            ignore_res(HttpServer.respond(ex, HttpServer.text(200, "bye")))
+            ignore_res(done_pid.send(Unit))
+          else:
+            ignore_res(HttpServer.respond(ex, HttpServer.text(404, "missing")))
+        end
+    end
+  end) or stop "start"
+
+  console.print("PORT=#{port}")
+  console.flush
+
+  first_report = case report_box.receive(5.seconds)
+    Ok(s): s
+    Error(_): "MISSING_1"
+  end
+  console.print("REPORT1=#{first_report}")
+  console.flush
+
+  second_report = case report_box.receive(5.seconds)
+    Ok(s): s
+    Error(_): "MISSING_2"
+  end
+  console.print("REPORT2=#{second_report}")
+  console.flush
+
+  ignore_res(done_box.receive(10.seconds))
+  done_box.close
+  report_box.close
+  if not HttpServer.shutdown(procs, srv, 5.seconds)
+    stop "shutdown"
+  end
+end
+"##;
+    std::fs::write(dir.join("main.mo"), source)?;
+
+    let mut child = Command::new(mo_bin())
+        .current_dir(&dir)
+        .args(["run", "main.mo"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let mut child_stdout = BufReader::new(child.stdout.take().ok_or("stdout")?);
+    let port = wait_for_port(&mut child, &mut child_stdout)?;
+
+    let t_big = Instant::now();
+    let trickle_big = std::thread::spawn(move || -> io::Result<()> {
+        let mut sock = TcpStream::connect(("127.0.0.1", port))?;
+        sock.set_read_timeout(Some(Duration::from_millis(50)))?;
+        sock.write_all(b"GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+        let mut one = [0u8; 1];
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(40));
+            match sock.read(&mut one) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+        Ok(())
+    });
+
+    std::thread::sleep(Duration::from_millis(120));
+    let t_fast = Instant::now();
+    {
+        let mut fast = TcpStream::connect(("127.0.0.1", port))?;
+        fast.set_read_timeout(Some(Duration::from_secs(2)))?;
+        fast.write_all(b"GET /fast HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+        let (st, _, body) = read_http_response(&mut fast)?;
+        assert_eq!(st, 200);
+        assert_eq!(String::from_utf8(body)?, "fast-ok");
+    }
+    assert!(
+        t_fast.elapsed() < Duration::from_millis(200),
+        "sibling /fast request stalled while slow reader trickled: {:?}",
+        t_fast.elapsed()
+    );
+
+    let mut rep1 = String::new();
+    child_stdout.read_line(&mut rep1)?;
+    let big_elapsed = t_big.elapsed();
+    assert_eq!(rep1.trim(), "REPORT1=BIG_TIMED_OUT");
+    assert!(
+        big_elapsed >= Duration::from_millis(400) && big_elapsed < Duration::from_millis(1800),
+        "expected /big total monotonic write deadline ~500ms, got {big_elapsed:?}"
+    );
+    let _ = trickle_big.join();
+
+    let t_stream = Instant::now();
+    let trickle_stream = std::thread::spawn(move || -> io::Result<()> {
+        let mut sock = TcpStream::connect(("127.0.0.1", port))?;
+        sock.set_read_timeout(Some(Duration::from_millis(50)))?;
+        sock.write_all(
+            b"GET /stream-slow HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )?;
+        let mut one = [0u8; 1];
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(40));
+            match sock.read(&mut one) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+        Ok(())
+    });
+    let mut rep2 = String::new();
+    child_stdout.read_line(&mut rep2)?;
+    let stream_elapsed = t_stream.elapsed();
+    assert_eq!(rep2.trim(), "REPORT2=STREAM_TIMED_OUT");
+    assert!(
+        stream_elapsed < Duration::from_millis(2000),
+        "expected /stream-slow chunk write deadline ~500ms, got {stream_elapsed:?}"
+    );
+    let _ = trickle_stream.join();
+
+    let mut stalled_on_shutdown = TcpStream::connect(("127.0.0.1", port))?;
+    stalled_on_shutdown
+        .write_all(b"GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+    std::thread::sleep(Duration::from_millis(80));
+
+    let t_quit = Instant::now();
+    {
+        let mut quit = TcpStream::connect(("127.0.0.1", port))?;
+        quit.set_read_timeout(Some(Duration::from_secs(2)))?;
+        quit.write_all(b"GET /quit HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+        let (st, _, body) = read_http_response(&mut quit)?;
+        assert_eq!(st, 200);
+        assert_eq!(String::from_utf8(body)?, "bye");
+    }
+    let status = child.wait()?;
+    assert!(status.success(), "slow_reader server exited: {status}");
+    assert!(
+        t_quit.elapsed() < Duration::from_millis(1500),
+        "shutdown did not cancel stalled writer promptly: {:?}",
+        t_quit.elapsed()
+    );
+    drop(stalled_on_shutdown);
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

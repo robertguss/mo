@@ -1,5 +1,6 @@
 mod fake;
-pub(crate) mod poller;
+#[cfg(unix)]
+mod ops;
 mod wire;
 
 use std::collections::VecDeque;
@@ -18,6 +19,8 @@ use mo_def::limits::{
 };
 use mo_heap::{Heap, HeapObj, Value};
 
+#[cfg(unix)]
+use crate::reactor::SocketReactor;
 use crate::{HandleCounter, HostError, downcast_cap, try_downcast_cap};
 
 pub use fake::FakePoll;
@@ -251,18 +254,22 @@ pub(crate) enum AsyncHttpWorkInner {
         status: i64,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
+        cancel: Arc<AtomicBool>,
     },
     StartStream {
         exchange: Arc<Mutex<RealExchangeInner>>,
         status: i64,
         headers: Vec<(String, String)>,
+        cancel: Arc<AtomicBool>,
     },
     StartSse {
         exchange: Arc<Mutex<RealExchangeInner>>,
         headers: Vec<(String, String)>,
+        cancel: Arc<AtomicBool>,
     },
     UpgradeWs {
         exchange: Arc<Mutex<RealExchangeInner>>,
+        cancel: Arc<AtomicBool>,
     },
     BodyReaderNext {
         exchange: Arc<Mutex<RealExchangeInner>>,
@@ -273,13 +280,16 @@ pub(crate) enum AsyncHttpWorkInner {
     BodyWriterWrite {
         exchange: Arc<Mutex<RealExchangeInner>>,
         bytes: Vec<u8>,
+        cancel: Arc<AtomicBool>,
     },
     BodyWriterFinish {
         exchange: Arc<Mutex<RealExchangeInner>>,
+        cancel: Arc<AtomicBool>,
     },
     SseSend {
         exchange: Arc<Mutex<RealExchangeInner>>,
         bytes: Vec<u8>,
+        cancel: Arc<AtomicBool>,
     },
     WsReceive {
         ws: Arc<Mutex<RealWsInner>>,
@@ -289,19 +299,23 @@ pub(crate) enum AsyncHttpWorkInner {
     WsSendText {
         ws: Arc<Mutex<RealWsInner>>,
         text: String,
+        cancel: Arc<AtomicBool>,
     },
     WsSendBytes {
         ws: Arc<Mutex<RealWsInner>>,
         bytes: Vec<u8>,
+        cancel: Arc<AtomicBool>,
     },
     WsPing {
         ws: Arc<Mutex<RealWsInner>>,
         bytes: Vec<u8>,
+        cancel: Arc<AtomicBool>,
     },
     WsClose {
         ws: Arc<Mutex<RealWsInner>>,
         code: i64,
         reason: String,
+        cancel: Arc<AtomicBool>,
     },
 }
 
@@ -322,179 +336,74 @@ pub(crate) enum AsyncHttpDoneInner {
 pub struct AsyncHttpDone(pub(crate) AsyncHttpDoneInner);
 
 impl AsyncHttpWork {
-    #[cfg(unix)]
-    pub(crate) fn poll_wait_spec(
-        &self,
-        waker: &Arc<dyn Fn() + Send + Sync>,
-    ) -> Option<poller::HttpPollSpec> {
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
         match &self.0 {
-            AsyncHttpWorkInner::Accept {
-                listener,
-                deadline,
-                cancel,
-            } => listener.poll_wait_spec(*deadline, cancel, waker),
-            AsyncHttpWorkInner::ReadRequest {
-                exchange,
-                started_at,
-                cancel,
-            }
-            | AsyncHttpWorkInner::BodyReader {
-                exchange,
-                started_at,
-                cancel,
-            } => exchange
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .poll_head_spec(*started_at, cancel),
-            AsyncHttpWorkInner::BodyReaderNext {
-                exchange,
-                deadline,
-                cancel,
-                ..
-            } => exchange
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .poll_body_spec(*deadline, cancel),
-            AsyncHttpWorkInner::WsReceive {
-                ws,
-                deadline,
-                cancel,
-            } => ws
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .poll_receive_spec(*deadline, cancel),
-            _ => None,
+            AsyncHttpWorkInner::Accept { cancel, .. }
+            | AsyncHttpWorkInner::ReadRequest { cancel, .. }
+            | AsyncHttpWorkInner::BodyReader { cancel, .. }
+            | AsyncHttpWorkInner::WriteResponse { cancel, .. }
+            | AsyncHttpWorkInner::StartStream { cancel, .. }
+            | AsyncHttpWorkInner::StartSse { cancel, .. }
+            | AsyncHttpWorkInner::UpgradeWs { cancel, .. }
+            | AsyncHttpWorkInner::BodyReaderNext { cancel, .. }
+            | AsyncHttpWorkInner::BodyWriterWrite { cancel, .. }
+            | AsyncHttpWorkInner::BodyWriterFinish { cancel, .. }
+            | AsyncHttpWorkInner::SseSend { cancel, .. }
+            | AsyncHttpWorkInner::WsReceive { cancel, .. }
+            | AsyncHttpWorkInner::WsSendText { cancel, .. }
+            | AsyncHttpWorkInner::WsSendBytes { cancel, .. }
+            | AsyncHttpWorkInner::WsPing { cancel, .. }
+            | AsyncHttpWorkInner::WsClose { cancel, .. } => Arc::clone(cancel),
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn submit_to_reactor(
+        self,
+        reactor: &SocketReactor,
+        on_done: Box<dyn FnOnce(AsyncHttpDone) + Send + 'static>,
+    ) {
+        if let AsyncHttpWorkInner::Accept { ref listener, .. } = self.0 {
+            let control = reactor.control();
+            if !listener.attach_reactor(&control) {
+                on_done(AsyncHttpDone(AsyncHttpDoneInner::Accepted(Err(
+                    HttpServerErr::ConnectionClosed,
+                ))));
+                return;
+            }
+        }
+        reactor.submit(ops::into_reactor_op(self, on_done));
+    }
+
     pub fn run(self) -> AsyncHttpDone {
-        let inner = match self.0 {
-            AsyncHttpWorkInner::Accept {
-                listener,
-                deadline,
-                cancel,
-            } => AsyncHttpDoneInner::Accepted(listener.accept_one(deadline, &cancel).map(|ex| {
-                AcceptedExchange {
-                    inner: Some(ExchangeImpl::Real(Arc::new(Mutex::new(ex)))),
-                }
-            })),
-            AsyncHttpWorkInner::ReadRequest {
-                exchange,
-                started_at,
-                cancel,
-            } => AsyncHttpDoneInner::Request(
-                exchange
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .read_request(started_at, &cancel),
-            ),
-            AsyncHttpWorkInner::BodyReader {
-                exchange,
-                started_at,
-                cancel,
-            } => {
-                let res = exchange
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .open_body_reader(started_at, &cancel);
-                AsyncHttpDoneInner::BodyReaderOpened(res.map(|()| exchange))
-            }
-            AsyncHttpWorkInner::WriteResponse {
-                exchange,
-                status,
-                headers,
-                body,
-            } => AsyncHttpDoneInner::Unit(
-                exchange
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .write_response(status, &headers, &body),
-            ),
-            AsyncHttpWorkInner::StartStream {
-                exchange,
-                status,
-                headers,
-            } => {
-                let res = exchange
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .start_stream(status, &headers);
-                AsyncHttpDoneInner::StreamStarted(res.map(|()| exchange))
-            }
-            AsyncHttpWorkInner::StartSse { exchange, headers } => {
-                let res = exchange
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .start_sse(&headers);
-                AsyncHttpDoneInner::SseStarted(res.map(|()| exchange))
-            }
-            AsyncHttpWorkInner::UpgradeWs { exchange } => AsyncHttpDoneInner::WsUpgraded(
-                exchange
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .upgrade_ws()
-                    .map(|ws| Arc::new(Mutex::new(ws))),
-            ),
-            AsyncHttpWorkInner::BodyReaderNext {
-                exchange,
-                max_bytes,
-                deadline,
-                cancel,
-            } => AsyncHttpDoneInner::Chunk(
-                exchange
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .next_body_chunk(max_bytes, deadline, &cancel),
-            ),
-            AsyncHttpWorkInner::BodyWriterWrite { exchange, bytes } => AsyncHttpDoneInner::Unit(
-                exchange
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .write_stream_chunk(&bytes),
-            ),
-            AsyncHttpWorkInner::BodyWriterFinish { exchange } => AsyncHttpDoneInner::Unit(
-                exchange
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .finish_stream(),
-            ),
-            AsyncHttpWorkInner::SseSend { exchange, bytes } => AsyncHttpDoneInner::Unit(
-                exchange
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .write_sse_bytes(&bytes),
-            ),
-            AsyncHttpWorkInner::WsReceive {
-                ws,
-                deadline,
-                cancel,
-            } => AsyncHttpDoneInner::WsMessage(
-                ws.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .receive(deadline, &cancel),
-            ),
-            AsyncHttpWorkInner::WsSendText { ws, text } => AsyncHttpDoneInner::Unit(
-                ws.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .send_text(&text),
-            ),
-            AsyncHttpWorkInner::WsSendBytes { ws, bytes } => AsyncHttpDoneInner::Unit(
-                ws.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .send_bytes(&bytes),
-            ),
-            AsyncHttpWorkInner::WsPing { ws, bytes } => AsyncHttpDoneInner::Unit(
-                ws.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .send_ping(&bytes),
-            ),
-            AsyncHttpWorkInner::WsClose { ws, code, reason } => AsyncHttpDoneInner::Unit(
-                ws.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .send_close(code, &reason),
-            ),
-        };
-        AsyncHttpDone(inner)
+        #[cfg(unix)]
+        {
+            let cancel = self.cancel_flag();
+            let slot: Arc<Mutex<Option<AsyncHttpDone>>> = Arc::new(Mutex::new(None));
+            let slot_out = Arc::clone(&slot);
+            let op = ops::into_reactor_op(
+                self,
+                Box::new(move |done| {
+                    *slot_out
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
+                }),
+            );
+            let _ = crate::reactor::run_op_sync(op, Some(cancel.as_ref()));
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .unwrap_or(AsyncHttpDone(AsyncHttpDoneInner::Unit(Err(
+                    HttpServerErr::ConnectionClosed,
+                ))))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self;
+            AsyncHttpDone(AsyncHttpDoneInner::Unit(Err(
+                HttpServerErr::ConnectionClosed,
+            )))
+        }
     }
 }
 
@@ -1130,6 +1039,7 @@ pub(crate) fn prepare_blocking_http_io(
                 status: args[1].as_int(),
                 headers: read_text_pair_list(&args[2]),
                 body: args[3].as_bytes().to_vec(),
+                cancel,
             }
         }
         HostOpId::HttpExchangeStartStream => {
@@ -1143,6 +1053,7 @@ pub(crate) fn prepare_blocking_http_io(
                 exchange: Arc::clone(ex),
                 status: args[1].as_int(),
                 headers: read_text_pair_list(&args[2]),
+                cancel,
             }
         }
         HostOpId::HttpExchangeStartSse => {
@@ -1155,6 +1066,7 @@ pub(crate) fn prepare_blocking_http_io(
             AsyncHttpWorkInner::StartSse {
                 exchange: Arc::clone(ex),
                 headers: read_text_pair_list(&args[1]),
+                cancel,
             }
         }
         HostOpId::HttpExchangeUpgradeWs => {
@@ -1166,6 +1078,7 @@ pub(crate) fn prepare_blocking_http_io(
             };
             AsyncHttpWorkInner::UpgradeWs {
                 exchange: Arc::clone(ex),
+                cancel,
             }
         }
         HostOpId::HttpBodyReaderNext => {
@@ -1200,6 +1113,7 @@ pub(crate) fn prepare_blocking_http_io(
             AsyncHttpWorkInner::BodyWriterWrite {
                 exchange: Arc::clone(ex),
                 bytes: args[1].as_bytes().to_vec(),
+                cancel,
             }
         }
         HostOpId::HttpBodyWriterFinish => {
@@ -1211,6 +1125,7 @@ pub(crate) fn prepare_blocking_http_io(
             };
             AsyncHttpWorkInner::BodyWriterFinish {
                 exchange: Arc::clone(ex),
+                cancel,
             }
         }
         HostOpId::HttpSseSend => {
@@ -1226,6 +1141,7 @@ pub(crate) fn prepare_blocking_http_io(
             AsyncHttpWorkInner::SseSend {
                 exchange: Arc::clone(ex),
                 bytes: format_sse_event(ev.as_deref(), id.as_deref(), data),
+                cancel,
             }
         }
         HostOpId::HttpSsePing => {
@@ -1238,6 +1154,7 @@ pub(crate) fn prepare_blocking_http_io(
             AsyncHttpWorkInner::SseSend {
                 exchange: Arc::clone(ex),
                 bytes: b": ping\n\n".to_vec(),
+                cancel,
             }
         }
         HostOpId::HttpWsReceive => {
@@ -1270,6 +1187,7 @@ pub(crate) fn prepare_blocking_http_io(
             AsyncHttpWorkInner::WsSendText {
                 ws: Arc::clone(ws),
                 text: args[1].as_text().to_owned(),
+                cancel,
             }
         }
         HostOpId::HttpWsSendBytes => {
@@ -1282,6 +1200,7 @@ pub(crate) fn prepare_blocking_http_io(
             AsyncHttpWorkInner::WsSendBytes {
                 ws: Arc::clone(ws),
                 bytes: args[1].as_bytes().to_vec(),
+                cancel,
             }
         }
         HostOpId::HttpWsPing => {
@@ -1294,6 +1213,7 @@ pub(crate) fn prepare_blocking_http_io(
             AsyncHttpWorkInner::WsPing {
                 ws: Arc::clone(ws),
                 bytes: args[1].as_bytes().to_vec(),
+                cancel,
             }
         }
         HostOpId::HttpWsClose => {
@@ -1307,6 +1227,7 @@ pub(crate) fn prepare_blocking_http_io(
                 ws: Arc::clone(ws),
                 code: args[1].as_int(),
                 reason: args[2].as_text().to_owned(),
+                cancel,
             }
         }
         _ => return Ok(None),

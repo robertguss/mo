@@ -968,6 +968,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mio"
+version = "1.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
+dependencies = [
+ "libc",
+ "wasi",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "mo-base"
 version = "0.9.5"
 dependencies = [
@@ -1081,6 +1092,7 @@ dependencies = [
  "getrandom 0.4.3",
  "landlock",
  "libc",
+ "mio",
  "mo-bytecode",
  "mo-def",
  "mo-heap",

@@ -103,7 +103,7 @@ impl PoolInner {
 pub struct IoPool {
     inner: Arc<Mutex<PoolInner>>,
     #[cfg(unix)]
-    http_poller: Option<crate::http_server::poller::HttpPoller>,
+    reactor: Option<crate::reactor::SocketReactor>,
 }
 
 impl Default for IoPool {
@@ -126,7 +126,14 @@ impl IoPool {
                 in_flight: Arc::new(AtomicUsize::new(0)),
             })),
             #[cfg(unix)]
-            http_poller: None,
+            reactor: None,
+        }
+    }
+
+    pub fn wake_reactor(&self) {
+        #[cfg(unix)]
+        if let Some(ref reactor) = self.reactor {
+            reactor.wake();
         }
     }
 
@@ -158,48 +165,70 @@ impl IoPool {
         F: FnOnce(BlockingIoDone) + Send + 'static,
     {
         #[cfg(unix)]
-        if let BlockingIoWorkInner::HttpServer(ref http_work) = work.0 {
-            if self.http_poller.is_none() {
-                self.http_poller = crate::http_server::poller::HttpPoller::new();
+        let work = {
+            if matches!(
+                work.0,
+                BlockingIoWorkInner::HttpServer(_)
+                    | BlockingIoWorkInner::NetConnect(_)
+                    | BlockingIoWorkInner::ConnSend(_)
+                    | BlockingIoWorkInner::ConnRecv(_)
+            ) && self.reactor.is_none()
+            {
+                self.reactor = crate::reactor::SocketReactor::new().ok();
             }
-            if let Some(ref poller) = self.http_poller {
-                let waker = poller.waker();
-                if let Some(spec) = http_work.poll_wait_spec(&waker) {
-                    let pool = Arc::clone(&self.inner);
-                    let holder = Arc::new(Mutex::new(Some((work, on_done))));
-                    let inner_holder = Arc::clone(&holder);
-                    let parked = poller.park(spec, move || {
-                        if let Some((w, cb)) = inner_holder
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .take()
-                        {
-                            let run_it = move || cb(w.execute());
-                            let res = pool
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .submit_job(run_it);
-                            if let Err(fallback) = res {
-                                fallback();
-                            }
-                        }
-                    });
-                    if parked.is_ok() {
+            if let Some(ref reactor) = self.reactor {
+                match work.0 {
+                    BlockingIoWorkInner::HttpServer(http_work) => {
+                        http_work.submit_to_reactor(
+                            reactor,
+                            Box::new(move |done| {
+                                on_done(BlockingIoDone(BlockingIoDoneInner::HttpServer(done)));
+                            }),
+                        );
                         return Ok(());
                     }
-                    let recovered = holder
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take();
-                    if let Some((w, cb)) = recovered
-                        && let Err(fallback) = self.submit(move || cb(w.execute()))
-                    {
-                        return Err(Box::new(fallback));
+                    BlockingIoWorkInner::ConnSend(req) => {
+                        reactor.submit(req.into_reactor_op(Box::new(move |out| {
+                            on_done(BlockingIoDone(BlockingIoDoneInner::ConnSend(out)));
+                        })));
+                        return Ok(());
                     }
-                    return Ok(());
+                    BlockingIoWorkInner::ConnRecv(req) => {
+                        reactor.submit(req.into_reactor_op(Box::new(move |out| {
+                            on_done(BlockingIoDone(BlockingIoDoneInner::ConnRecv(out)));
+                        })));
+                        return Ok(());
+                    }
+                    BlockingIoWorkInner::NetConnect(req) => {
+                        if req.is_ip_literal() {
+                            req.submit_ip_to_reactor(
+                                reactor,
+                                Box::new(move |out| {
+                                    on_done(BlockingIoDone(BlockingIoDoneInner::NetConnect(out)));
+                                }),
+                            );
+                            return Ok(());
+                        }
+                        let control = reactor.control();
+                        let dns_job = move || {
+                            req.resolve_dns_and_submit(
+                                &control,
+                                Box::new(move |out| {
+                                    on_done(BlockingIoDone(BlockingIoDoneInner::NetConnect(out)));
+                                }),
+                            );
+                        };
+                        if let Err(fallback) = self.submit(dns_job) {
+                            return Err(Box::new(fallback));
+                        }
+                        return Ok(());
+                    }
+                    other @ BlockingIoWorkInner::PureHostOp(_) => BlockingIoWork(other),
                 }
+            } else {
+                work
             }
-        }
+        };
         if let Err(fallback) = self.submit(move || on_done(work.execute())) {
             return Err(Box::new(fallback));
         }
@@ -211,7 +240,7 @@ impl Drop for IoPool {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            self.http_poller.take();
+            self.reactor.take();
         }
         let handles = {
             let mut guard = self

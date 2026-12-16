@@ -322,6 +322,13 @@ impl RealHub {
         None
     }
 
+    pub(crate) fn wake_io_reactor(&self) {
+        let guard = self.io_pool.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ref pool) = *guard {
+            pool.wake_reactor();
+        }
+    }
+
     pub(crate) fn submit_io(&self, worker_id: usize, pid: u64, io_id: u64, work: BlockingIoWork) {
         self.total_in_flight_io.fetch_add(1, Ordering::SeqCst);
         let wakes = Arc::clone(&self.wakes);
@@ -376,6 +383,7 @@ impl RealHub {
 
     pub(crate) fn join_workers(&self) {
         self.cancel.store(true, Ordering::Release);
+        self.wake_io_reactor();
         self.shutdown.store(true, Ordering::SeqCst);
         let active = self.active_worker_count();
         for wake in self.wakes.iter().take(active).skip(1) {

@@ -229,6 +229,9 @@ impl WorkerRuntime<'_, '_, '_> {
             }
             LocalWait::HostIo { cancel, .. } | LocalWait::HttpAccept { cancel, .. } => {
                 cancel.store(true, Ordering::Release);
+                if let ExecDriver::Real { ref hub } = self.driver {
+                    hub.wake_io_reactor();
+                }
             }
             LocalWait::HttpFake { timer_id, .. } => {
                 self.cancel_timer(timer_id);

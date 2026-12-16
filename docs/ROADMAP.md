@@ -16,8 +16,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 
 ## Current Position
 
-- **Active Phase:** Phase 1 — Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps (PR 1.1 / Roadmap 1.3 ready for review; PR 1.2 / Roadmap 1.1 next)
-- **Next Required Action:** Review and merge PR 1.1 (unified scheduler), then execute PR 1.2 (non-blocking `epoll`/`kqueue` reactor for `HttpServer` & `Network`) and PR 1.3 (`Opcode::Sim` offload & aggregate memory budgets).
+- **Active Phase:** Phase 1 — Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps (PR 1.1 / Roadmap 1.3 merged `#492`; PR 1.2 / Roadmap 1.1 ready for review; PR 1.3 / Roadmap 1.2 next)
+- **Next Required Action:** Review and merge PR 1.2 (non-blocking `epoll`/`kqueue` reactor for `HttpServer` & `Network`), then execute PR 1.3 (`Opcode::Sim` offload & aggregate memory budgets).
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -114,11 +114,18 @@ any feature or DX work resumes.
 Make `HttpServer`, `Network`, and BEAM processes resilient under hostile concurrency and realistic
 server load.
 
-- [ ] **1.1 Non-Blocking `epoll`/`kqueue` Reactor for `HttpServer` & `Network`**
-  - Replace the 32-thread blocking `IoPool` + 50 Hz `poll(2)` loop for sockets with a true
-    non-blocking reactor; reserve a bounded blocking pool strictly for `Sqlite`, `Files`, and
-    `Command`; enforce total write deadlines on HTTP/WS responses so 32 slow clients cannot starve
-    the server.
+- [x] **1.1 Non-Blocking `epoll`/`kqueue` Reactor for `HttpServer` & `Network`**
+  - Replaced the 50 Hz `poll(2)` loop (`http_server/poller.rs`, deleted) and blocking-pool socket
+    dispatch with a pure-Rust `mio` `epoll`/`kqueue` reactor (`crates/mo-host/src/reactor.rs`)
+    with 0 Hz idle CPU, `BTreeMap` timer index, synchronous listener deregister barriers, and
+    multi-waiter per-fd sharing.
+  - Migrated all 17 real `HttpServer` ops (`http_server/{wire,ops,mod}.rs`) onto permanently
+    non-blocking accepted sockets with decoupled `rustls::ServerConnection`, total monotonic write
+    deadlines (`MO_LIMIT_HTTP_SERVER_WRITE_TIMEOUT_MS`), and `cancel` propagation across all
+    outbound write ops.
+  - Migrated outbound `Network` client sockets (`Connect`/`Tls`/`Send`/`Recv`) onto `SocketReactor`
+    (with DNS-only handoff for non-IP hostnames), reserved `BlockingPool` strictly for `Sqlite`,
+    `Files`, `ReadFiles`, `Command`, and blocking DNS, and fixed stale `ConnectionPool` reuse checks.
 - [ ] **1.2 Offload `Opcode::Sim` & Enforce Aggregate Memory Budgets**
   - Suspend BEAM processes calling `durable actor` / `actor` (`Opcode::Sim`) with explicit
     deadlines instead of blocking OS scheduler threads on `reply_rx.recv()`.

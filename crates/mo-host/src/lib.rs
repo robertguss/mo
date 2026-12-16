@@ -10,6 +10,8 @@ pub mod http_server;
 pub mod io_pool;
 mod network;
 #[cfg(unix)]
+pub(crate) mod reactor;
+#[cfg(unix)]
 mod real_files;
 #[cfg(test)]
 mod slice1d_tests;

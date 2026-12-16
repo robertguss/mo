@@ -1,31 +1,37 @@
 use std::collections::HashMap;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 #[cfg(unix)]
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, RawFd};
+#[cfg(unix)]
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+#[cfg(unix)]
+use mio::Interest;
 use mo_def::limits::{
     MO_LIMIT_HTTP_SERVER_BODY_BYTES, MO_LIMIT_HTTP_SERVER_CONNECTIONS,
     MO_LIMIT_HTTP_SERVER_HEADER_BYTES, MO_LIMIT_HTTP_SERVER_HEADER_TIMEOUT_MS,
     MO_LIMIT_HTTP_SERVER_HEADERS, MO_LIMIT_HTTP_SERVER_KEEPALIVE_REQUESTS,
-    MO_LIMIT_HTTP_SERVER_TLS_HANDSHAKE_MS, MO_LIMIT_HTTP_SERVER_WS_MESSAGE_BYTES,
+    MO_LIMIT_HTTP_SERVER_TLS_HANDSHAKE_MS, MO_LIMIT_HTTP_SERVER_WRITE_TIMEOUT_MS,
+    MO_LIMIT_HTTP_SERVER_WS_MESSAGE_BYTES,
 };
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use rustls::{ServerConfig, ServerConnection};
 
 use crate::HandleCounter;
-use crate::websocket::{self, BINARY, PING, PONG, Step, TEXT, WebSocketFramer};
-
-use super::poller::ActivePollCounter;
 #[cfg(unix)]
-use super::poller::HttpPollSpec;
-use super::{HttpServerErr, ParsedRequest, WsMsg};
+use crate::reactor::ReactorControl;
+use crate::websocket::{self, BINARY, PING, Step, TEXT, WebSocketFramer};
+
+use super::{HttpServerErr, ParsedRequest};
 
 const TLS_RECORD_BUF_LIMIT: usize = 64 << 10;
-const POLL_SLICE_MS: u64 = 10;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
+const TLS_STEP_BUDGET: usize = 16;
+
+static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct OwnedHandleGuard {
     counter: Arc<HandleCounter>,
@@ -294,72 +300,303 @@ fn parse_request_target(target: &str) -> Result<(String, Vec<(String, String)>),
     Ok((raw_path.to_owned(), query))
 }
 
+#[cfg(unix)]
+pub(crate) enum IoStep<T> {
+    Ready(T),
+    Wait(Interest),
+    Yield,
+    Closed,
+    Err(HttpServerErr),
+}
+
 pub(crate) enum ConnStream {
     Plain(TcpStream),
     PendingTls {
         stream: TcpStream,
         cfg: Arc<ServerConfig>,
     },
-    Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
+    Tls {
+        stream: TcpStream,
+        conn: Box<ServerConnection>,
+    },
 }
 
 impl ConnStream {
     fn tcp(&self) -> &TcpStream {
         match self {
-            Self::Plain(s) | Self::PendingTls { stream: s, .. } => s,
-            Self::Tls(t) => &t.sock,
+            Self::Plain(s) | Self::PendingTls { stream: s, .. } | Self::Tls { stream: s, .. } => s,
         }
     }
 
-    fn is_pending_tls(&self) -> bool {
-        matches!(self, Self::PendingTls { .. })
+    #[cfg(unix)]
+    pub(crate) fn raw_fd(&self) -> RawFd {
+        self.tcp().as_raw_fd()
     }
 
-    fn has_buffered_tls_plaintext(&self) -> bool {
+    pub(crate) fn needs_tls_handshake(&self) -> bool {
         match self {
-            Self::Tls(t) => !t.conn.wants_read() || t.conn.wants_write(),
-            Self::Plain(_) | Self::PendingTls { .. } => false,
+            Self::Plain(_) => false,
+            Self::PendingTls { .. } => true,
+            Self::Tls { conn, .. } => conn.is_handshaking(),
         }
     }
 
-    fn set_read_timeout(&self, timeout: Option<Duration>) {
-        let _ = self.tcp().set_read_timeout(timeout);
+    #[cfg(unix)]
+    pub(crate) fn step_tls_handshake(&mut self) -> IoStep<()> {
+        let Self::Tls { stream, conn } = self else {
+            return IoStep::Ready(());
+        };
+        for _ in 0..TLS_STEP_BUDGET {
+            if conn.wants_write() {
+                match conn.write_tls(stream) {
+                    Ok(0) => return IoStep::Closed,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        let interest = if conn.wants_read() {
+                            Interest::READABLE | Interest::WRITABLE
+                        } else {
+                            Interest::WRITABLE
+                        };
+                        return IoStep::Wait(interest);
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::BrokenPipe
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        return IoStep::Closed;
+                    }
+                    Err(e) => return IoStep::Err(HttpServerErr::InvalidTls(e.to_string())),
+                }
+            }
+            if !conn.is_handshaking() {
+                return IoStep::Ready(());
+            }
+            if conn.wants_read() {
+                match conn.read_tls(stream) {
+                    Ok(0) => return IoStep::Closed,
+                    Ok(_) => {
+                        if let Err(err) = conn.process_new_packets() {
+                            let _ = conn.write_tls(stream);
+                            return IoStep::Err(HttpServerErr::InvalidTls(err.to_string()));
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        let interest = if conn.wants_write() {
+                            Interest::READABLE | Interest::WRITABLE
+                        } else {
+                            Interest::READABLE
+                        };
+                        return IoStep::Wait(interest);
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConnectionReset
+                                | ErrorKind::BrokenPipe
+                                | ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        return IoStep::Closed;
+                    }
+                    Err(e) => return IoStep::Err(HttpServerErr::InvalidTls(e.to_string())),
+                }
+            } else {
+                return IoStep::Ready(());
+            }
+        }
+        IoStep::Yield
     }
 
-    fn set_write_timeout(&self, timeout: Option<Duration>) {
-        let _ = self.tcp().set_write_timeout(timeout);
+    #[cfg(unix)]
+    pub(crate) fn step_read(&mut self, dst: &mut [u8]) -> IoStep<usize> {
+        match self {
+            Self::Plain(stream) => loop {
+                match stream.read(dst) {
+                    Ok(n) => return IoStep::Ready(n),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        return IoStep::Wait(Interest::READABLE);
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::ConnectionReset
+                                | ErrorKind::BrokenPipe
+                                | ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        return IoStep::Closed;
+                    }
+                    Err(e) => return IoStep::Err(HttpServerErr::IoError(e.to_string())),
+                }
+            },
+            Self::PendingTls { .. } => {
+                IoStep::Err(HttpServerErr::IoError("TLS handshake not completed".into()))
+            }
+            Self::Tls { stream, conn } => {
+                for _ in 0..TLS_STEP_BUDGET {
+                    match conn.reader().read(dst) {
+                        Ok(n) => return IoStep::Ready(n),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::UnexpectedEof
+                                    | ErrorKind::ConnectionReset
+                                    | ErrorKind::BrokenPipe
+                            ) =>
+                        {
+                            return IoStep::Closed;
+                        }
+                        Err(e) => return IoStep::Err(HttpServerErr::IoError(e.to_string())),
+                    }
+                    if conn.wants_write() {
+                        match conn.write_tls(stream) {
+                            Ok(0) => return IoStep::Closed,
+                            Ok(_) => continue,
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                let interest = if conn.wants_read() {
+                                    Interest::READABLE | Interest::WRITABLE
+                                } else {
+                                    Interest::WRITABLE
+                                };
+                                return IoStep::Wait(interest);
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::BrokenPipe
+                                        | ErrorKind::ConnectionReset
+                                        | ErrorKind::UnexpectedEof
+                                ) =>
+                            {
+                                return IoStep::Closed;
+                            }
+                            Err(e) => return IoStep::Err(HttpServerErr::IoError(e.to_string())),
+                        }
+                    }
+                    match conn.read_tls(stream) {
+                        Ok(0) => {
+                            let _ = conn.process_new_packets();
+                            return match conn.reader().read(dst) {
+                                Ok(n) => IoStep::Ready(n),
+                                Err(e) if e.kind() == ErrorKind::WouldBlock => IoStep::Ready(0),
+                                Err(_) => IoStep::Closed,
+                            };
+                        }
+                        Ok(_) => {
+                            if let Err(err) = conn.process_new_packets() {
+                                let _ = conn.write_tls(stream);
+                                return IoStep::Err(HttpServerErr::IoError(err.to_string()));
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            let interest = if conn.wants_write() {
+                                Interest::READABLE | Interest::WRITABLE
+                            } else {
+                                Interest::READABLE
+                            };
+                            return IoStep::Wait(interest);
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::ConnectionReset
+                                    | ErrorKind::BrokenPipe
+                                    | ErrorKind::UnexpectedEof
+                            ) =>
+                        {
+                            return IoStep::Closed;
+                        }
+                        Err(e) => return IoStep::Err(HttpServerErr::IoError(e.to_string())),
+                    }
+                }
+                IoStep::Yield
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn step_write_slice(&mut self, bytes: &[u8], written: &mut usize) -> IoStep<()> {
+        match self {
+            Self::Plain(stream) => {
+                while *written < bytes.len() {
+                    match stream.write(&bytes[*written..]) {
+                        Ok(0) => return IoStep::Closed,
+                        Ok(n) => *written += n,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            return IoStep::Wait(Interest::WRITABLE);
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::BrokenPipe
+                                    | ErrorKind::ConnectionReset
+                                    | ErrorKind::UnexpectedEof
+                            ) =>
+                        {
+                            return IoStep::Closed;
+                        }
+                        Err(e) => return IoStep::Err(HttpServerErr::IoError(e.to_string())),
+                    }
+                }
+                IoStep::Ready(())
+            }
+            Self::PendingTls { .. } => {
+                IoStep::Err(HttpServerErr::IoError("TLS handshake not completed".into()))
+            }
+            Self::Tls { stream, conn } => {
+                for _ in 0..TLS_STEP_BUDGET {
+                    while conn.wants_write() {
+                        match conn.write_tls(stream) {
+                            Ok(0) => return IoStep::Closed,
+                            Ok(_) => {}
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                return IoStep::Wait(Interest::WRITABLE);
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::BrokenPipe
+                                        | ErrorKind::ConnectionReset
+                                        | ErrorKind::UnexpectedEof
+                                ) =>
+                            {
+                                return IoStep::Closed;
+                            }
+                            Err(e) => return IoStep::Err(HttpServerErr::IoError(e.to_string())),
+                        }
+                    }
+                    if *written >= bytes.len() {
+                        return IoStep::Ready(());
+                    }
+                    match conn.writer().write(&bytes[*written..]) {
+                        Ok(0) => return IoStep::Closed,
+                        Ok(n) => *written += n,
+                        Err(e) => return IoStep::Err(HttpServerErr::IoError(e.to_string())),
+                    }
+                }
+                IoStep::Yield
+            }
+        }
     }
 
     fn shutdown(&mut self) {
-        if let Self::Tls(t) = self {
-            t.conn.send_close_notify();
-            let _ = t.conn.write_tls(&mut t.sock);
+        if let Self::Tls { stream, conn } = self {
+            conn.send_close_notify();
+            let _ = conn.write_tls(stream);
         }
         let _ = self.tcp().shutdown(Shutdown::Both);
-    }
-
-    fn read_slice(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.read(buf),
-            Self::PendingTls { .. } => Err(io::Error::other("TLS handshake not completed")),
-            Self::Tls(t) => t.read(buf),
-        }
-    }
-
-    fn write_all_stream(&mut self, bytes: &[u8]) -> io::Result<()> {
-        match self {
-            Self::Plain(s) => s.write_all(bytes),
-            Self::PendingTls { .. } => Err(io::Error::other("TLS handshake not completed")),
-            Self::Tls(t) => t.write_all(bytes),
-        }
-    }
-
-    fn flush_stream(&mut self) -> io::Result<()> {
-        match self {
-            Self::Plain(s) => s.flush(),
-            Self::PendingTls { .. } => Err(io::Error::other("TLS handshake not completed")),
-            Self::Tls(t) => t.flush(),
-        }
     }
 }
 
@@ -507,7 +744,15 @@ struct OpenListener {
     _guard: OwnedHandleGuard,
 }
 
+pub(crate) enum AcceptStep {
+    Accepted(Box<RealExchangeInner>),
+    #[cfg(unix)]
+    WouldBlock(RawFd),
+    Err(HttpServerErr),
+}
+
 pub(crate) struct RealListenerInner {
+    listener_id: u64,
     open: Mutex<Option<OpenListener>>,
     port: u16,
     tls: Option<Arc<ServerConfig>>,
@@ -516,23 +761,14 @@ pub(crate) struct RealListenerInner {
     closed: Arc<AtomicBool>,
     drain: Option<Arc<AtomicBool>>,
     connections: Arc<HandleCounter>,
-    active_polls: ActivePollCounter,
-    poller_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(unix)]
+    reactors: Mutex<Vec<Weak<ReactorControl>>>,
     pool_lease: Option<(Arc<HttpListenerPool>, (String, u16), u64)>,
 }
 
 impl Drop for RealListenerInner {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::Release);
-        let dropped = self
-            .open
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        drop(dropped);
-        if let Some((pool, key, bound_gen)) = &self.pool_lease {
-            pool.release_listener(key, *bound_gen);
-        }
+        self.close();
     }
 }
 
@@ -582,7 +818,9 @@ impl RealListenerInner {
                 .port();
             (listener, bound_port, None)
         };
+        let listener_id = NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
+            listener_id,
             open: Mutex::new(Some(OpenListener {
                 tcp: listener,
                 _guard: listener_guard,
@@ -594,18 +832,54 @@ impl RealListenerInner {
             closed: Arc::new(AtomicBool::new(false)),
             drain,
             connections,
-            active_polls: ActivePollCounter::default(),
-            poller_waker: Mutex::new(None),
+            #[cfg(unix)]
+            reactors: Mutex::new(Vec::new()),
             pool_lease,
         })
+    }
+
+    pub(crate) fn listener_id(&self) -> u64 {
+        self.listener_id
     }
 
     pub(crate) fn port(&self) -> u16 {
         self.port
     }
 
+    #[cfg(unix)]
+    pub(crate) fn attach_reactor(&self, control: &Arc<ReactorControl>) -> bool {
+        {
+            let mut list = self.reactors.lock().unwrap_or_else(PoisonError::into_inner);
+            list.retain(|w| w.strong_count() > 0);
+            if !list.iter().any(|w| w.as_ptr() == Arc::as_ptr(control)) {
+                list.push(Arc::downgrade(control));
+            }
+        }
+        !self.closed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_closed_or_draining(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+            || self
+                .drain
+                .as_ref()
+                .is_some_and(|d| d.load(Ordering::Acquire))
+    }
+
     pub(crate) fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        self.closed.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
+        {
+            let attached: Vec<Arc<ReactorControl>> = {
+                let mut list = self.reactors.lock().unwrap_or_else(PoisonError::into_inner);
+                let live: Vec<_> = list.iter().filter_map(Weak::upgrade).collect();
+                list.clear();
+                live
+            };
+            for control in attached {
+                control.deregister_listener_sync(self.listener_id);
+            }
+        }
         let dropped = self
             .open
             .lock()
@@ -615,74 +889,23 @@ impl RealListenerInner {
         if let Some((pool, key, bound_gen)) = &self.pool_lease {
             pool.release_listener(key, *bound_gen);
         }
-        let waker = self
-            .poller_waker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if let Some(wake) = waker {
-            wake();
-        }
-        self.active_polls.wait_zero(Duration::from_millis(50));
     }
 
-    #[cfg(unix)]
-    pub(crate) fn poll_wait_spec(
-        &self,
-        deadline: Instant,
-        cancel: &Arc<AtomicBool>,
-        waker: &Arc<dyn Fn() + Send + Sync>,
-    ) -> Option<HttpPollSpec> {
-        if self.closed.load(Ordering::Acquire)
-            || cancel.load(Ordering::Acquire)
-            || self
-                .drain
-                .as_ref()
-                .is_some_and(|d| d.load(Ordering::Acquire))
-        {
-            return None;
+    pub(crate) fn try_accept_nonblocking(&self, cancel: &AtomicBool) -> AcceptStep {
+        if self.is_closed_or_draining() || cancel.load(Ordering::Acquire) {
+            return AcceptStep::Err(HttpServerErr::ConnectionClosed);
         }
-        let guard = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        let open = guard.as_ref()?;
-        *self
-            .poller_waker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(waker));
-        let active = self.active_polls.acquire();
-        let Ok(cloned) = open.tcp.try_clone() else {
-            return None;
-        };
-        Some(HttpPollSpec {
-            fd: OwnedFd::from(cloned),
-            deadline,
-            cancel: Arc::clone(cancel),
-            drain: self.drain.clone(),
-            closed: Some(Arc::clone(&self.closed)),
-            _active: Some(active),
-        })
-    }
-
-    pub(crate) fn accept_one(
-        &self,
-        deadline: Instant,
-        cancel: &AtomicBool,
-    ) -> Result<RealExchangeInner, HttpServerErr> {
         loop {
-            if self.closed.load(Ordering::Acquire)
-                || cancel.load(Ordering::Acquire)
-                || self
-                    .drain
-                    .as_ref()
-                    .is_some_and(|d| d.load(Ordering::Acquire))
-            {
-                return Err(HttpServerErr::ConnectionClosed);
-            }
-            let accepted = {
+            let (accepted, fd) = {
                 let guard = self.open.lock().unwrap_or_else(PoisonError::into_inner);
                 let Some(open) = guard.as_ref() else {
-                    return Err(HttpServerErr::ConnectionClosed);
+                    return AcceptStep::Err(HttpServerErr::ConnectionClosed);
                 };
-                open.tcp.accept()
+                #[cfg(unix)]
+                let fd = open.tcp.as_raw_fd();
+                #[cfg(not(unix))]
+                let fd = ();
+                (open.tcp.accept(), fd)
             };
             match accepted {
                 Ok((stream, peer)) => {
@@ -691,9 +914,12 @@ impl RealListenerInner {
                         MO_LIMIT_HTTP_SERVER_CONNECTIONS,
                     ) else {
                         drop(stream);
-                        return Err(HttpServerErr::TooManyConnections);
+                        return AcceptStep::Err(HttpServerErr::TooManyConnections);
                     };
-                    let _ = stream.set_nonblocking(false);
+                    if let Err(err) = stream.set_nonblocking(true) {
+                        drop(stream);
+                        return AcceptStep::Err(HttpServerErr::IoError(err.to_string()));
+                    }
                     let _ = stream.set_nodelay(true);
                     let conn_stream = match &self.tls {
                         Some(cfg) => ConnStream::PendingTls {
@@ -702,96 +928,53 @@ impl RealListenerInner {
                         },
                         None => ConnStream::Plain(stream),
                     };
-                    return Ok(RealExchangeInner::new(
+                    return AcceptStep::Accepted(Box::new(RealExchangeInner::new(
                         conn_stream,
                         peer.to_string(),
                         self.max_body_bytes,
                         self.idle_timeout_ms,
                         conn_guard,
                         self.drain.clone(),
-                    ));
+                    )));
                 }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(HttpServerErr::TimedOut);
+                    #[cfg(unix)]
+                    {
+                        return AcceptStep::WouldBlock(fd);
                     }
-                    let rem = deadline.saturating_duration_since(now);
-                    std::thread::sleep(rem.min(Duration::from_millis(POLL_SLICE_MS)));
+                    #[cfg(not(unix))]
+                    {
+                        let _ = fd;
+                        return AcceptStep::Err(HttpServerErr::TimedOut);
+                    }
                 }
-                Err(e) => return Err(HttpServerErr::IoError(e.to_string())),
+                Err(e) => return AcceptStep::Err(HttpServerErr::IoError(e.to_string())),
             }
         }
     }
-}
-
-fn handshake_tls(
-    mut stream: TcpStream,
-    cfg: &Arc<ServerConfig>,
-    deadline: Instant,
-    cancel: &AtomicBool,
-) -> Result<ConnStream, HttpServerErr> {
-    let mut conn = ServerConnection::new(Arc::clone(cfg))
-        .map_err(|e| HttpServerErr::InvalidTls(e.to_string()))?;
-    conn.set_buffer_limit(Some(TLS_RECORD_BUF_LIMIT));
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return Err(HttpServerErr::ConnectionClosed);
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(HttpServerErr::TimedOut);
-        }
-        let slice = deadline
-            .saturating_duration_since(now)
-            .min(Duration::from_millis(50));
-        let _ = stream.set_read_timeout(Some(slice));
-        let _ = stream.set_write_timeout(Some(slice));
-        if !conn.is_handshaking() {
-            break;
-        }
-        match conn.complete_io(&mut stream) {
-            Ok(_) => {
-                if !conn.is_handshaking() {
-                    break;
-                }
-            }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
-                ) =>
-            {
-                return Err(HttpServerErr::ConnectionClosed);
-            }
-            Err(e) => return Err(HttpServerErr::InvalidTls(e.to_string())),
-        }
-    }
-    Ok(ConnStream::Tls(Box::new(StreamOwned::new(conn, stream))))
 }
 
 #[derive(Clone)]
-struct ParsedHead {
-    method: String,
-    path: String,
-    query: Vec<(String, String)>,
-    headers: Vec<(String, String)>,
-    is_http_1_1: bool,
-    keep_alive: bool,
-    framing: BodyFraming,
-    expect_continue: bool,
+pub(crate) struct ParsedHead {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) query: Vec<(String, String)>,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) is_http_1_1: bool,
+    pub(crate) keep_alive: bool,
+    pub(crate) framing: BodyFraming,
+    pub(crate) expect_continue: bool,
 }
 
 #[derive(Clone, Copy)]
-enum BodyFraming {
+pub(crate) enum BodyFraming {
     Empty,
     ContentLength(usize),
     Chunked,
 }
 
-enum ChunkedState {
+pub(crate) enum ChunkedState {
     SizeLine,
     Data { remaining: usize },
     DataCrLf,
@@ -799,14 +982,14 @@ enum ChunkedState {
     Done,
 }
 
-enum BodyReadMode {
+pub(crate) enum BodyReadMode {
     Eof,
     Fixed { remaining: usize },
     Chunked(ChunkedState),
     Buffered { data: Vec<u8>, pos: usize },
 }
 
-enum ExchangePhase {
+pub(crate) enum ExchangePhase {
     Ready,
     ReadingBody {
         head: ParsedHead,
@@ -825,6 +1008,51 @@ enum ExchangePhase {
     },
     Upgraded,
     Closed,
+}
+
+pub(crate) enum HeadParseStep {
+    Parsed(ParsedHead),
+    NeedMore,
+    Reject(HttpServerErr),
+}
+
+pub(crate) enum BodyStep {
+    Chunk(Vec<u8>),
+    Eof,
+    NeedMore,
+    Err(HttpServerErr),
+}
+
+pub(crate) enum ExchangeWritePost {
+    Response {
+        keep_alive: bool,
+    },
+    StartStream {
+        keep_alive: bool,
+        suppress_body: bool,
+    },
+    StreamChunk,
+    FinishStream {
+        keep_alive: bool,
+    },
+    StartSse,
+    SseBytes,
+    UpgradeWs,
+}
+
+pub(crate) struct PreparedExchangeWrite {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) post: ExchangeWritePost,
+}
+
+pub(crate) enum ExchangeWriteComplete {
+    Unit,
+    WsUpgraded(RealWsInner),
+}
+
+pub(crate) struct PreparedWsWrite {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) close_after: bool,
 }
 
 pub(crate) struct RealExchangeInner {
@@ -864,256 +1092,68 @@ impl RealExchangeInner {
     }
 
     #[cfg(unix)]
-    pub(crate) fn poll_head_spec(
-        &self,
-        started_at: Instant,
-        cancel: &Arc<AtomicBool>,
-    ) -> Option<HttpPollSpec> {
-        if !matches!(self.phase, ExchangePhase::Ready) || self.pos < self.buf.len() {
-            return None;
-        }
-        let stream = self.stream.as_ref()?;
-        if stream.has_buffered_tls_plaintext() {
-            return None;
-        }
-        let timeout_ms = if self.requests_served > 0 {
+    pub(crate) fn stream_fd(&self) -> Option<RawFd> {
+        self.stream.as_ref().map(ConnStream::raw_fd)
+    }
+
+    pub(crate) fn max_body_bytes(&self) -> usize {
+        self.max_body_bytes
+    }
+
+    pub(crate) fn requests_served(&self) -> u32 {
+        self.requests_served
+    }
+
+    pub(crate) fn has_buffered_bytes(&self) -> bool {
+        self.pos < self.buf.len()
+    }
+
+    pub(crate) fn needs_tls_handshake(&self) -> bool {
+        self.stream
+            .as_ref()
+            .is_some_and(ConnStream::needs_tls_handshake)
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        self.drain
+            .as_ref()
+            .is_some_and(|d| d.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn drain_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.drain.clone()
+    }
+
+    pub(crate) fn tls_handshake_timeout(&self) -> Duration {
+        Duration::from_millis(
             self.idle_timeout_ms
-        } else if stream.is_pending_tls() {
-            MO_LIMIT_HTTP_SERVER_TLS_HANDSHAKE_MS
-        } else {
-            MO_LIMIT_HTTP_SERVER_HEADER_TIMEOUT_MS
-        };
-        let cloned = stream.tcp().try_clone().ok()?;
-        Some(HttpPollSpec {
-            fd: OwnedFd::from(cloned),
-            deadline: started_at + Duration::from_millis(timeout_ms),
-            cancel: Arc::clone(cancel),
-            drain: (self.requests_served > 0)
-                .then(|| self.drain.clone())
-                .flatten(),
-            closed: None,
-            _active: None,
-        })
+                .min(MO_LIMIT_HTTP_SERVER_TLS_HANDSHAKE_MS),
+        )
     }
 
-    #[cfg(unix)]
-    pub(crate) fn poll_body_spec(
-        &self,
-        deadline: Instant,
-        cancel: &Arc<AtomicBool>,
-    ) -> Option<HttpPollSpec> {
-        let ExchangePhase::ReadingBody { reader, .. } = &self.phase else {
-            return None;
-        };
-        if matches!(reader, BodyReadMode::Eof | BodyReadMode::Buffered { .. })
-            || self.pos < self.buf.len()
-        {
-            return None;
-        }
-        let stream = self.stream.as_ref()?;
-        if stream.has_buffered_tls_plaintext() {
-            return None;
-        }
-        let cloned = stream.tcp().try_clone().ok()?;
-        Some(HttpPollSpec {
-            fd: OwnedFd::from(cloned),
-            deadline,
-            cancel: Arc::clone(cancel),
-            drain: None,
-            closed: None,
-            _active: None,
-        })
+    pub(crate) fn header_timeout(&self) -> Duration {
+        Duration::from_millis(
+            self.idle_timeout_ms
+                .min(MO_LIMIT_HTTP_SERVER_HEADER_TIMEOUT_MS),
+        )
     }
 
-    fn ensure_tls_ready(
-        &mut self,
-        started_at: Instant,
-        cancel: &AtomicBool,
-    ) -> Result<(), HttpServerErr> {
-        let is_pending = self.stream.as_ref().is_some_and(ConnStream::is_pending_tls);
-        if !is_pending {
-            return Ok(());
-        }
-        let Some(ConnStream::PendingTls { stream, cfg }) = self.stream.take() else {
-            self.phase = ExchangePhase::Closed;
-            return Err(HttpServerErr::ConnectionClosed);
-        };
-        let deadline = started_at + Duration::from_millis(MO_LIMIT_HTTP_SERVER_TLS_HANDSHAKE_MS);
-        match handshake_tls(stream, &cfg, deadline, cancel) {
-            Ok(tls_stream) => {
-                self.stream = Some(tls_stream);
-                Ok(())
-            }
-            Err(err) => {
-                self.phase = ExchangePhase::Closed;
-                Err(err)
-            }
-        }
+    pub(crate) fn idle_timeout(&self) -> Duration {
+        Duration::from_millis(self.idle_timeout_ms)
     }
 
-    fn compact_buf(&mut self) {
-        if self.pos > 0 {
-            if self.pos >= self.buf.len() {
-                self.buf.clear();
-            } else {
-                self.buf.drain(..self.pos);
-            }
-            self.pos = 0;
-        }
+    pub(crate) fn body_timeout(&self) -> Duration {
+        Duration::from_millis(self.idle_timeout_ms)
     }
 
-    fn reject_bad_request_and_close(&mut self) {
-        if let Some(stream) = self.stream.as_mut() {
-            stream.set_write_timeout(Some(Duration::from_secs(2)));
-            let _ = stream.write_all_stream(
-                b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-            );
-            let _ = stream.flush_stream();
-        }
-        self.close_stream();
+    pub(crate) fn write_timeout(&self) -> Duration {
+        Duration::from_millis(
+            self.idle_timeout_ms
+                .min(MO_LIMIT_HTTP_SERVER_WRITE_TIMEOUT_MS),
+        )
     }
 
-    fn read_more(
-        &mut self,
-        deadline: Instant,
-        cancel: &AtomicBool,
-        first_byte_idle: bool,
-    ) -> Result<usize, HttpServerErr> {
-        let Some(stream) = self.stream.as_mut() else {
-            return Err(HttpServerErr::ConnectionClosed);
-        };
-        let mut tmp = [0u8; 8192];
-        loop {
-            if cancel.load(Ordering::Acquire)
-                || (first_byte_idle
-                    && self.requests_served > 0
-                    && self
-                        .drain
-                        .as_ref()
-                        .is_some_and(|d| d.load(Ordering::Acquire)))
-            {
-                return Err(HttpServerErr::ConnectionClosed);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(if first_byte_idle {
-                    HttpServerErr::ConnectionClosed
-                } else {
-                    HttpServerErr::TimedOut
-                });
-            }
-            let slice = deadline
-                .saturating_duration_since(now)
-                .min(Duration::from_millis(50));
-            stream.set_read_timeout(Some(slice));
-            match stream.read_slice(&mut tmp) {
-                Ok(0) => return Ok(0),
-                Ok(n) => {
-                    self.buf.extend_from_slice(&tmp[..n]);
-                    return Ok(n);
-                }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    continue;
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::ConnectionReset
-                            | ErrorKind::BrokenPipe
-                            | ErrorKind::UnexpectedEof
-                    ) =>
-                {
-                    return Err(HttpServerErr::ConnectionClosed);
-                }
-                Err(e) => return Err(HttpServerErr::IoError(e.to_string())),
-            }
-        }
-    }
-
-    fn parse_next_head(
-        &mut self,
-        started_at: Instant,
-        cancel: &AtomicBool,
-    ) -> Result<ParsedHead, HttpServerErr> {
-        self.ensure_tls_ready(started_at, cancel)?;
-        self.compact_buf();
-        let is_subsequent = self.requests_served > 0;
-        let idle_deadline = started_at + Duration::from_millis(self.idle_timeout_ms);
-        let mut header_deadline: Option<Instant> = (!is_subsequent)
-            .then(|| started_at + Duration::from_millis(MO_LIMIT_HTTP_SERVER_HEADER_TIMEOUT_MS));
-
-        loop {
-            if let Some(end) = find_crlf_crlf(&self.buf[self.pos..]) {
-                if end > MO_LIMIT_HTTP_SERVER_HEADER_BYTES as usize {
-                    self.reject_bad_request_and_close();
-                    return Err(HttpServerErr::ProtocolError(
-                        "HTTP request headers exceed limit".to_string(),
-                    ));
-                }
-                let raw = self.buf[self.pos..self.pos + end].to_vec();
-                self.pos += end + 4;
-                match decode_head(&raw, self.requests_served) {
-                    Ok(head) => return Ok(head),
-                    Err(err) => {
-                        self.reject_bad_request_and_close();
-                        return Err(err);
-                    }
-                }
-            }
-            if self.buf.len().saturating_sub(self.pos) > MO_LIMIT_HTTP_SERVER_HEADER_BYTES as usize
-            {
-                self.reject_bad_request_and_close();
-                return Err(HttpServerErr::ProtocolError(
-                    "HTTP request headers exceed limit".to_string(),
-                ));
-            }
-            let waiting_idle = is_subsequent && self.buf.len() == self.pos;
-            let deadline = if waiting_idle {
-                idle_deadline
-            } else {
-                *header_deadline.get_or_insert_with(|| {
-                    Instant::now() + Duration::from_millis(MO_LIMIT_HTTP_SERVER_HEADER_TIMEOUT_MS)
-                })
-            };
-            match self.read_more(deadline, cancel, waiting_idle) {
-                Ok(0) => {
-                    self.close_stream();
-                    return Err(HttpServerErr::ConnectionClosed);
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    self.close_stream();
-                    return Err(err);
-                }
-            }
-        }
-    }
-
-    fn send_continue_if_needed(&mut self, head: &ParsedHead) -> Result<(), HttpServerErr> {
-        if !head.expect_continue {
-            return Ok(());
-        }
-        let Some(stream) = self.stream.as_mut() else {
-            return Err(HttpServerErr::ConnectionClosed);
-        };
-        stream.set_write_timeout(Some(Duration::from_millis(
-            MO_LIMIT_HTTP_SERVER_HEADER_TIMEOUT_MS,
-        )));
-        stream
-            .write_all_stream(b"HTTP/1.1 100 Continue\r\n\r\n")
-            .and_then(|()| stream.flush_stream())
-            .map_err(|_| {
-                self.close_stream();
-                HttpServerErr::ConnectionClosed
-            })
-    }
-
-    pub(crate) fn read_request(
-        &mut self,
-        started_at: Instant,
-        cancel: &AtomicBool,
-    ) -> Result<ParsedRequest, HttpServerErr> {
+    pub(crate) fn begin_read_request(&mut self) -> Result<Option<ParsedRequest>, HttpServerErr> {
         if let ExchangePhase::ReadingBody {
             head,
             head_delivered,
@@ -1127,14 +1167,14 @@ impl RealExchangeInner {
         {
             if !*head_delivered {
                 *head_delivered = true;
-                return Ok(ParsedRequest {
+                return Ok(Some(ParsedRequest {
                     method: head.method.clone(),
                     path: head.path.clone(),
                     query: head.query.clone(),
                     headers: head.headers.clone(),
                     body: Vec::new(),
                     peer: self.peer_addr.clone(),
-                });
+                }));
             }
             return Err(HttpServerErr::ProtocolError(
                 "request already read; finish streaming body before reading next".to_string(),
@@ -1143,106 +1183,15 @@ impl RealExchangeInner {
         if !matches!(self.phase, ExchangePhase::Ready) {
             return Err(HttpServerErr::ConnectionClosed);
         }
-        let head = self.parse_next_head(started_at, cancel)?;
-        if let BodyFraming::ContentLength(len) = head.framing
-            && len > self.max_body_bytes
-        {
-            let mut non_ka = head;
-            non_ka.keep_alive = false;
-            self.phase = ExchangePhase::AwaitingResponse {
-                head: non_ka,
-                head_delivered: true,
-                buffered_body: Vec::new(),
-            };
-            return Err(HttpServerErr::BodyTooLarge(self.max_body_bytes as i64));
-        }
-        self.send_continue_if_needed(&head)?;
-
-        let mut reader = match head.framing {
-            BodyFraming::Empty => BodyReadMode::Eof,
-            BodyFraming::ContentLength(n) => BodyReadMode::Fixed { remaining: n },
-            BodyFraming::Chunked => BodyReadMode::Chunked(ChunkedState::SizeLine),
-        };
-        let deadline = Instant::now() + Duration::from_millis(self.idle_timeout_ms.max(15_000));
-        let mut body = Vec::new();
-        loop {
-            let chunk = match self.read_from_mode(&mut reader, 65536, deadline, cancel) {
-                Ok(c) => c,
-                Err(HttpServerErr::ProtocolError(reason)) => {
-                    self.reject_bad_request_and_close();
-                    return Err(HttpServerErr::ProtocolError(reason));
-                }
-                Err(err) => {
-                    self.close_stream();
-                    return Err(err);
-                }
-            };
-            match chunk {
-                Some(bytes) => {
-                    if body.len().saturating_add(bytes.len()) > self.max_body_bytes {
-                        let mut non_ka = head;
-                        non_ka.keep_alive = false;
-                        self.phase = ExchangePhase::AwaitingResponse {
-                            head: non_ka,
-                            head_delivered: true,
-                            buffered_body: Vec::new(),
-                        };
-                        return Err(HttpServerErr::BodyTooLarge(self.max_body_bytes as i64));
-                    }
-                    body.extend_from_slice(&bytes);
-                }
-                None => break,
-            }
-        }
-        let result = ParsedRequest {
-            method: head.method.clone(),
-            path: head.path.clone(),
-            query: head.query.clone(),
-            headers: head.headers.clone(),
-            body: body.clone(),
-            peer: self.peer_addr.clone(),
-        };
-        self.phase = ExchangePhase::AwaitingResponse {
-            head,
-            head_delivered: true,
-            buffered_body: body,
-        };
-        Ok(result)
+        self.compact_buf();
+        Ok(None)
     }
 
-    pub(crate) fn open_body_reader(
-        &mut self,
-        started_at: Instant,
-        cancel: &AtomicBool,
-    ) -> Result<(), HttpServerErr> {
-        match &mut self.phase {
+    pub(crate) fn begin_body_reader(&mut self) -> Result<bool, HttpServerErr> {
+        match &self.phase {
             ExchangePhase::Ready => {
-                let head = self.parse_next_head(started_at, cancel)?;
-                if let BodyFraming::ContentLength(len) = head.framing
-                    && len > self.max_body_bytes
-                {
-                    let mut non_ka = head;
-                    non_ka.keep_alive = false;
-                    self.phase = ExchangePhase::AwaitingResponse {
-                        head: non_ka,
-                        head_delivered: false,
-                        buffered_body: Vec::new(),
-                    };
-                    return Err(HttpServerErr::BodyTooLarge(self.max_body_bytes as i64));
-                }
-                self.send_continue_if_needed(&head)?;
-                let reader = match head.framing {
-                    BodyFraming::Empty => BodyReadMode::Eof,
-                    BodyFraming::ContentLength(n) => BodyReadMode::Fixed { remaining: n },
-                    BodyFraming::Chunked => BodyReadMode::Chunked(ChunkedState::SizeLine),
-                };
-                self.phase = ExchangePhase::ReadingBody {
-                    head,
-                    head_delivered: false,
-                    reader,
-                    streamed_bytes: 0,
-                };
-                Ok(())
+                self.compact_buf();
+                Ok(false)
             }
             ExchangePhase::AwaitingResponse { .. } => {
                 let old = std::mem::replace(&mut self.phase, ExchangePhase::Closed);
@@ -1267,9 +1216,9 @@ impl RealExchangeInner {
                         streamed_bytes: 0,
                     };
                 }
-                Ok(())
+                Ok(true)
             }
-            ExchangePhase::ReadingBody { .. } => Ok(()),
+            ExchangePhase::ReadingBody { .. } => Ok(true),
             ExchangePhase::StreamingResponse { .. } | ExchangePhase::Upgraded => {
                 Err(HttpServerErr::AlreadyResponded)
             }
@@ -1277,12 +1226,183 @@ impl RealExchangeInner {
         }
     }
 
-    pub(crate) fn next_body_chunk(
+    pub(crate) fn finish_read_request(&mut self, head: ParsedHead, body: Vec<u8>) -> ParsedRequest {
+        let result = ParsedRequest {
+            method: head.method.clone(),
+            path: head.path.clone(),
+            query: head.query.clone(),
+            headers: head.headers.clone(),
+            body: body.clone(),
+            peer: self.peer_addr.clone(),
+        };
+        self.phase = ExchangePhase::AwaitingResponse {
+            head,
+            head_delivered: true,
+            buffered_body: body,
+        };
+        result
+    }
+
+    pub(crate) fn enter_body_too_large(&mut self, mut head: ParsedHead, head_delivered: bool) {
+        head.keep_alive = false;
+        self.phase = ExchangePhase::AwaitingResponse {
+            head,
+            head_delivered,
+            buffered_body: Vec::new(),
+        };
+    }
+
+    pub(crate) fn enter_reading_body(&mut self, head: ParsedHead) {
+        let reader = body_mode_from_framing(head.framing);
+        self.phase = ExchangePhase::ReadingBody {
+            head,
+            head_delivered: false,
+            reader,
+            streamed_bytes: 0,
+        };
+    }
+
+    pub(crate) fn ensure_tls_conn(&mut self) -> Result<(), HttpServerErr> {
+        if !matches!(self.stream, Some(ConnStream::PendingTls { .. })) {
+            return Ok(());
+        }
+        let Some(ConnStream::PendingTls { stream, cfg }) = self.stream.take() else {
+            return Ok(());
+        };
+        match ServerConnection::new(cfg) {
+            Ok(mut conn) => {
+                conn.set_buffer_limit(Some(TLS_RECORD_BUF_LIMIT));
+                self.stream = Some(ConnStream::Tls {
+                    stream,
+                    conn: Box::new(conn),
+                });
+                Ok(())
+            }
+            Err(e) => {
+                self.stream = Some(ConnStream::Plain(stream));
+                Err(HttpServerErr::InvalidTls(e.to_string()))
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn step_tls_handshake(&mut self) -> IoStep<()> {
+        if let Err(err) = self.ensure_tls_conn() {
+            return IoStep::Err(err);
+        }
+        let Some(stream) = self.stream.as_mut() else {
+            return IoStep::Closed;
+        };
+        stream.step_tls_handshake()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn step_read_into_buf(&mut self) -> IoStep<usize> {
+        let Some(stream) = self.stream.as_mut() else {
+            return IoStep::Closed;
+        };
+        let mut tmp = [0u8; 8192];
+        match stream.step_read(&mut tmp) {
+            IoStep::Ready(0) => IoStep::Ready(0),
+            IoStep::Ready(n) => {
+                self.buf.extend_from_slice(&tmp[..n]);
+                IoStep::Ready(n)
+            }
+            IoStep::Wait(interest) => IoStep::Wait(interest),
+            IoStep::Yield => IoStep::Yield,
+            IoStep::Closed => IoStep::Closed,
+            IoStep::Err(err) => IoStep::Err(err),
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn step_write_slice(&mut self, bytes: &[u8], written: &mut usize) -> IoStep<()> {
+        let Some(stream) = self.stream.as_mut() else {
+            return IoStep::Closed;
+        };
+        stream.step_write_slice(bytes, written)
+    }
+
+    pub(crate) fn compact_buf(&mut self) {
+        if self.pos > 0 {
+            if self.pos >= self.buf.len() {
+                self.buf.clear();
+            } else {
+                self.buf.drain(..self.pos);
+            }
+            self.pos = 0;
+        }
+    }
+
+    pub(crate) fn try_parse_buffered_head(&mut self) -> HeadParseStep {
+        if let Some(end) = find_crlf_crlf(&self.buf[self.pos..]) {
+            if end > MO_LIMIT_HTTP_SERVER_HEADER_BYTES as usize {
+                return HeadParseStep::Reject(HttpServerErr::ProtocolError(
+                    "HTTP request headers exceed limit".to_string(),
+                ));
+            }
+            let raw = self.buf[self.pos..self.pos + end].to_vec();
+            self.pos += end + 4;
+            return match decode_head(&raw, self.requests_served) {
+                Ok(head) => HeadParseStep::Parsed(head),
+                Err(err) => HeadParseStep::Reject(err),
+            };
+        }
+        if self.buf.len().saturating_sub(self.pos) > MO_LIMIT_HTTP_SERVER_HEADER_BYTES as usize {
+            return HeadParseStep::Reject(HttpServerErr::ProtocolError(
+                "HTTP request headers exceed limit".to_string(),
+            ));
+        }
+        HeadParseStep::NeedMore
+    }
+
+    pub(crate) fn try_read_body_step(
         &mut self,
+        mode: &mut BodyReadMode,
         max_bytes: usize,
-        deadline: Instant,
-        cancel: &AtomicBool,
-    ) -> Result<Option<Vec<u8>>, HttpServerErr> {
+    ) -> BodyStep {
+        match mode {
+            BodyReadMode::Eof => BodyStep::Eof,
+            BodyReadMode::Buffered { data, pos } => {
+                if *pos >= data.len() {
+                    *mode = BodyReadMode::Eof;
+                    return BodyStep::Eof;
+                }
+                let take = (data.len() - *pos).min(max_bytes);
+                let out = data[*pos..*pos + take].to_vec();
+                *pos += take;
+                BodyStep::Chunk(out)
+            }
+            BodyReadMode::Fixed { remaining } => {
+                if *remaining == 0 {
+                    *mode = BodyReadMode::Eof;
+                    return BodyStep::Eof;
+                }
+                if self.pos == self.buf.len() {
+                    self.compact_buf();
+                    return BodyStep::NeedMore;
+                }
+                let avail = self.buf.len() - self.pos;
+                let take = avail.min(*remaining).min(max_bytes);
+                let out = self.buf[self.pos..self.pos + take].to_vec();
+                self.pos += take;
+                *remaining -= take;
+                if *remaining == 0 {
+                    *mode = BodyReadMode::Eof;
+                }
+                BodyStep::Chunk(out)
+            }
+            BodyReadMode::Chunked(state) => {
+                let step = self.try_step_chunked(state, max_bytes);
+                if matches!(state, ChunkedState::Done) {
+                    *mode = BodyReadMode::Eof;
+                }
+                step
+            }
+        }
+    }
+
+    pub(crate) fn try_next_body_chunk_buffered(&mut self, max_bytes: usize) -> BodyStep {
         let limit = max_bytes.clamp(1, MO_LIMIT_HTTP_SERVER_BODY_BYTES as usize);
         let old = std::mem::replace(&mut self.phase, ExchangePhase::Closed);
         let ExchangePhase::ReadingBody {
@@ -1293,11 +1413,11 @@ impl RealExchangeInner {
         } = old
         else {
             self.phase = old;
-            return Err(HttpServerErr::ConnectionClosed);
+            return BodyStep::Err(HttpServerErr::ConnectionClosed);
         };
-        let res = self.read_from_mode(&mut reader, limit, deadline, cancel);
-        match res {
-            Ok(Some(bytes)) => {
+        let step = self.try_read_body_step(&mut reader, limit);
+        match step {
+            BodyStep::Chunk(bytes) => {
                 streamed_bytes = streamed_bytes.saturating_add(bytes.len());
                 if streamed_bytes > self.max_body_bytes {
                     let mut non_ka = head;
@@ -1307,7 +1427,7 @@ impl RealExchangeInner {
                         head_delivered,
                         buffered_body: Vec::new(),
                     };
-                    return Err(HttpServerErr::BodyTooLarge(self.max_body_bytes as i64));
+                    return BodyStep::Err(HttpServerErr::BodyTooLarge(self.max_body_bytes as i64));
                 }
                 self.phase = ExchangePhase::ReadingBody {
                     head,
@@ -1315,143 +1435,84 @@ impl RealExchangeInner {
                     reader,
                     streamed_bytes,
                 };
-                Ok(Some(bytes))
+                BodyStep::Chunk(bytes)
             }
-            Ok(None) => {
+            BodyStep::Eof => {
                 self.phase = ExchangePhase::AwaitingResponse {
                     head,
                     head_delivered,
                     buffered_body: Vec::new(),
                 };
-                Ok(None)
+                BodyStep::Eof
             }
-            Err(err) => {
-                if matches!(err, HttpServerErr::TimedOut) {
-                    self.phase = ExchangePhase::ReadingBody {
-                        head,
-                        head_delivered,
-                        reader,
-                        streamed_bytes,
-                    };
-                } else {
-                    self.close_stream();
-                }
-                Err(err)
+            BodyStep::NeedMore => {
+                self.phase = ExchangePhase::ReadingBody {
+                    head,
+                    head_delivered,
+                    reader,
+                    streamed_bytes,
+                };
+                BodyStep::NeedMore
             }
+            BodyStep::Err(err) => BodyStep::Err(err),
         }
     }
 
-    fn read_from_mode(
-        &mut self,
-        mode: &mut BodyReadMode,
-        max_bytes: usize,
-        deadline: Instant,
-        cancel: &AtomicBool,
-    ) -> Result<Option<Vec<u8>>, HttpServerErr> {
-        match mode {
-            BodyReadMode::Eof => Ok(None),
-            BodyReadMode::Buffered { data, pos } => {
-                if *pos >= data.len() {
-                    *mode = BodyReadMode::Eof;
-                    return Ok(None);
-                }
-                let take = (data.len() - *pos).min(max_bytes);
-                let out = data[*pos..*pos + take].to_vec();
-                *pos += take;
-                Ok(Some(out))
-            }
-            BodyReadMode::Fixed { remaining } => {
-                if *remaining == 0 {
-                    *mode = BodyReadMode::Eof;
-                    return Ok(None);
-                }
-                while self.pos == self.buf.len() {
-                    self.compact_buf();
-                    let n = self.read_more(deadline, cancel, false)?;
-                    if n == 0 {
-                        return Err(HttpServerErr::ConnectionClosed);
-                    }
-                }
-                let avail = self.buf.len() - self.pos;
-                let take = avail.min(*remaining).min(max_bytes);
-                let out = self.buf[self.pos..self.pos + take].to_vec();
-                self.pos += take;
-                *remaining -= take;
-                if *remaining == 0 {
-                    *mode = BodyReadMode::Eof;
-                }
-                Ok(Some(out))
-            }
-            BodyReadMode::Chunked(state) => {
-                let mut state_local = std::mem::replace(state, ChunkedState::Done);
-                let res = self.step_chunked(&mut state_local, max_bytes, deadline, cancel);
-                *state = state_local;
-                if matches!(state, ChunkedState::Done) {
-                    *mode = BodyReadMode::Eof;
-                }
-                res
-            }
-        }
-    }
-
-    fn read_line_crlf(
-        &mut self,
-        deadline: Instant,
-        cancel: &AtomicBool,
-    ) -> Result<Vec<u8>, HttpServerErr> {
-        loop {
-            if let Some(rel) = find_crlf(&self.buf[self.pos..]) {
-                if rel > MAX_CHUNK_LINE_BYTES {
-                    return Err(HttpServerErr::ProtocolError(
-                        "chunk header line too long".to_string(),
-                    ));
-                }
-                let line = self.buf[self.pos..self.pos + rel].to_vec();
-                self.pos += rel + 2;
-                return Ok(line);
-            }
-            if self.buf.len().saturating_sub(self.pos) > MAX_CHUNK_LINE_BYTES {
+    fn try_read_line_crlf(&mut self) -> Result<Option<Vec<u8>>, HttpServerErr> {
+        if let Some(rel) = find_crlf(&self.buf[self.pos..]) {
+            if rel > MAX_CHUNK_LINE_BYTES {
                 return Err(HttpServerErr::ProtocolError(
                     "chunk header line too long".to_string(),
                 ));
             }
-            self.compact_buf();
-            let n = self.read_more(deadline, cancel, false)?;
-            if n == 0 {
-                return Err(HttpServerErr::ConnectionClosed);
-            }
+            let line = self.buf[self.pos..self.pos + rel].to_vec();
+            self.pos += rel + 2;
+            return Ok(Some(line));
         }
+        if self.buf.len().saturating_sub(self.pos) > MAX_CHUNK_LINE_BYTES {
+            return Err(HttpServerErr::ProtocolError(
+                "chunk header line too long".to_string(),
+            ));
+        }
+        self.compact_buf();
+        Ok(None)
     }
 
-    fn step_chunked(
-        &mut self,
-        state: &mut ChunkedState,
-        max_bytes: usize,
-        deadline: Instant,
-        cancel: &AtomicBool,
-    ) -> Result<Option<Vec<u8>>, HttpServerErr> {
+    fn try_step_chunked(&mut self, state: &mut ChunkedState, max_bytes: usize) -> BodyStep {
         loop {
             match state {
-                ChunkedState::Done => return Ok(None),
+                ChunkedState::Done => return BodyStep::Eof,
                 ChunkedState::SizeLine => {
-                    let line = self.read_line_crlf(deadline, cancel)?;
+                    let line = match self.try_read_line_crlf() {
+                        Ok(Some(line)) => line,
+                        Ok(None) => return BodyStep::NeedMore,
+                        Err(err) => return BodyStep::Err(err),
+                    };
                     if line.contains(&b'\r') || line.contains(&b'\n') || line.contains(&0) {
-                        return Err(HttpServerErr::ProtocolError(
+                        return BodyStep::Err(HttpServerErr::ProtocolError(
                             "invalid chunk size line".to_string(),
                         ));
                     }
-                    let line_str = std::str::from_utf8(&line)
-                        .map_err(|_| HttpServerErr::ProtocolError("non-UTF8 chunk size".into()))?;
+                    let Ok(line_str) = std::str::from_utf8(&line) else {
+                        return BodyStep::Err(HttpServerErr::ProtocolError(
+                            "non-UTF8 chunk size".into(),
+                        ));
+                    };
                     let hex_part = line_str
                         .split(';')
                         .next()
                         .unwrap_or("")
                         .trim_end_matches([' ', '\t']);
                     if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Err(HttpServerErr::ProtocolError("invalid chunk size".into()));
+                        return BodyStep::Err(HttpServerErr::ProtocolError(
+                            "invalid chunk size".into(),
+                        ));
                     }
-                    let size = usize::from_str_radix(hex_part, 16)
-                        .map_err(|_| HttpServerErr::ProtocolError("invalid chunk size".into()))?;
+                    let Ok(size) = usize::from_str_radix(hex_part, 16) else {
+                        return BodyStep::Err(HttpServerErr::ProtocolError(
+                            "invalid chunk size".into(),
+                        ));
+                    };
                     if size == 0 {
                         *state = ChunkedState::Trailers { count: 0, bytes: 0 };
                     } else {
@@ -1459,12 +1520,9 @@ impl RealExchangeInner {
                     }
                 }
                 ChunkedState::Data { remaining } => {
-                    while self.pos == self.buf.len() {
+                    if self.pos == self.buf.len() {
                         self.compact_buf();
-                        let n = self.read_more(deadline, cancel, false)?;
-                        if n == 0 {
-                            return Err(HttpServerErr::ConnectionClosed);
-                        }
+                        return BodyStep::NeedMore;
                     }
                     let avail = self.buf.len() - self.pos;
                     let take = avail.min(*remaining).min(max_bytes);
@@ -1474,37 +1532,47 @@ impl RealExchangeInner {
                     if *remaining == 0 {
                         *state = ChunkedState::DataCrLf;
                     }
-                    return Ok(Some(out));
+                    return BodyStep::Chunk(out);
                 }
                 ChunkedState::DataCrLf => {
-                    let line = self.read_line_crlf(deadline, cancel)?;
+                    let line = match self.try_read_line_crlf() {
+                        Ok(Some(line)) => line,
+                        Ok(None) => return BodyStep::NeedMore,
+                        Err(err) => return BodyStep::Err(err),
+                    };
                     if !line.is_empty() {
-                        return Err(HttpServerErr::ProtocolError(
+                        return BodyStep::Err(HttpServerErr::ProtocolError(
                             "expected CRLF after chunk".to_string(),
                         ));
                     }
                     *state = ChunkedState::SizeLine;
                 }
                 ChunkedState::Trailers { count, bytes } => {
-                    let line = self.read_line_crlf(deadline, cancel)?;
+                    let line = match self.try_read_line_crlf() {
+                        Ok(Some(line)) => line,
+                        Ok(None) => return BodyStep::NeedMore,
+                        Err(err) => return BodyStep::Err(err),
+                    };
                     if line.is_empty() {
                         *state = ChunkedState::Done;
-                        return Ok(None);
+                        return BodyStep::Eof;
                     }
                     *count += 1;
                     *bytes = bytes.saturating_add(line.len() + 2);
                     if *count > MO_LIMIT_HTTP_SERVER_HEADERS
                         || *bytes > MO_LIMIT_HTTP_SERVER_HEADER_BYTES as usize
                     {
-                        return Err(HttpServerErr::ProtocolError(
+                        return BodyStep::Err(HttpServerErr::ProtocolError(
                             "chunked trailers exceed limit".to_string(),
                         ));
                     }
-                    let line_str = std::str::from_utf8(&line).map_err(|_| {
-                        HttpServerErr::ProtocolError("non-UTF8 chunk trailer".to_string())
-                    })?;
+                    let Ok(line_str) = std::str::from_utf8(&line) else {
+                        return BodyStep::Err(HttpServerErr::ProtocolError(
+                            "non-UTF8 chunk trailer".to_string(),
+                        ));
+                    };
                     let Some((name, val)) = line_str.split_once(':') else {
-                        return Err(HttpServerErr::ProtocolError(
+                        return BodyStep::Err(HttpServerErr::ProtocolError(
                             "malformed chunk trailer".to_string(),
                         ));
                     };
@@ -1512,7 +1580,7 @@ impl RealExchangeInner {
                         || !name.bytes().all(is_valid_tchar)
                         || !val.bytes().all(is_valid_header_value_byte)
                     {
-                        return Err(HttpServerErr::ProtocolError(
+                        return BodyStep::Err(HttpServerErr::ProtocolError(
                             "invalid chunk trailer".to_string(),
                         ));
                     }
@@ -1553,12 +1621,12 @@ impl RealExchangeInner {
         }
     }
 
-    pub(crate) fn write_response(
+    pub(crate) fn prepare_write_response(
         &mut self,
         status: i64,
         headers: &[(String, String)],
         body: &[u8],
-    ) -> Result<(), HttpServerErr> {
+    ) -> Result<PreparedExchangeWrite, HttpServerErr> {
         let code = validate_status(status)?;
         validate_outgoing_headers(headers)?;
         let head = self.take_awaiting_head()?;
@@ -1604,22 +1672,19 @@ impl RealExchangeInner {
         if !no_body {
             wire.extend_from_slice(body);
         }
-
-        self.write_and_flush(&wire)?;
-        self.requests_served += 1;
-        if can_keep_alive {
-            self.phase = ExchangePhase::Ready;
-        } else {
-            self.close_stream();
-        }
-        Ok(())
+        Ok(PreparedExchangeWrite {
+            bytes: wire,
+            post: ExchangeWritePost::Response {
+                keep_alive: can_keep_alive,
+            },
+        })
     }
 
-    pub(crate) fn start_stream(
+    pub(crate) fn prepare_start_stream(
         &mut self,
         status: i64,
         headers: &[(String, String)],
-    ) -> Result<(), HttpServerErr> {
+    ) -> Result<PreparedExchangeWrite, HttpServerErr> {
         let code = validate_status(status)?;
         validate_outgoing_headers(headers)?;
         let head = self.take_awaiting_head()?;
@@ -1650,29 +1715,39 @@ impl RealExchangeInner {
         } else {
             b"Connection: close\r\n\r\n"
         });
-        self.write_and_flush(&wire)?;
-        self.phase = ExchangePhase::StreamingResponse {
-            keep_alive: can_keep_alive,
-            suppress_body,
-        };
-        Ok(())
+        Ok(PreparedExchangeWrite {
+            bytes: wire,
+            post: ExchangeWritePost::StartStream {
+                keep_alive: can_keep_alive,
+                suppress_body,
+            },
+        })
     }
 
-    pub(crate) fn write_stream_chunk(&mut self, data: &[u8]) -> Result<(), HttpServerErr> {
+    pub(crate) fn prepare_write_stream_chunk(
+        &mut self,
+        data: &[u8],
+    ) -> Result<PreparedExchangeWrite, HttpServerErr> {
         let ExchangePhase::StreamingResponse { suppress_body, .. } = self.phase else {
             return Err(HttpServerErr::ConnectionClosed);
         };
         if suppress_body || data.is_empty() {
-            return Ok(());
+            return Ok(PreparedExchangeWrite {
+                bytes: Vec::new(),
+                post: ExchangeWritePost::StreamChunk,
+            });
         }
         let mut wire = Vec::with_capacity(data.len() + 24);
         wire.extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
         wire.extend_from_slice(data);
         wire.extend_from_slice(b"\r\n");
-        self.write_and_flush(&wire)
+        Ok(PreparedExchangeWrite {
+            bytes: wire,
+            post: ExchangeWritePost::StreamChunk,
+        })
     }
 
-    pub(crate) fn finish_stream(&mut self) -> Result<(), HttpServerErr> {
+    pub(crate) fn prepare_finish_stream(&mut self) -> Result<PreparedExchangeWrite, HttpServerErr> {
         let ExchangePhase::StreamingResponse {
             keep_alive,
             suppress_body,
@@ -1680,19 +1755,21 @@ impl RealExchangeInner {
         else {
             return Err(HttpServerErr::ConnectionClosed);
         };
-        if !suppress_body {
-            self.write_and_flush(b"0\r\n\r\n")?;
-        }
-        self.requests_served += 1;
-        if keep_alive {
-            self.phase = ExchangePhase::Ready;
+        let bytes = if suppress_body {
+            Vec::new()
         } else {
-            self.close_stream();
-        }
-        Ok(())
+            b"0\r\n\r\n".to_vec()
+        };
+        Ok(PreparedExchangeWrite {
+            bytes,
+            post: ExchangeWritePost::FinishStream { keep_alive },
+        })
     }
 
-    pub(crate) fn start_sse(&mut self, headers: &[(String, String)]) -> Result<(), HttpServerErr> {
+    pub(crate) fn prepare_start_sse(
+        &mut self,
+        headers: &[(String, String)],
+    ) -> Result<PreparedExchangeWrite, HttpServerErr> {
         validate_outgoing_headers(headers)?;
         let _head = self.take_awaiting_head()?;
         let mut wire = Vec::with_capacity(256);
@@ -1724,19 +1801,26 @@ impl RealExchangeInner {
             wire.extend_from_slice(b"Cache-Control: no-cache\r\n");
         }
         wire.extend_from_slice(b"Connection: close\r\n\r\n");
-        self.write_and_flush(&wire)?;
-        self.phase = ExchangePhase::Upgraded;
-        Ok(())
+        Ok(PreparedExchangeWrite {
+            bytes: wire,
+            post: ExchangeWritePost::StartSse,
+        })
     }
 
-    pub(crate) fn write_sse_bytes(&mut self, bytes: &[u8]) -> Result<(), HttpServerErr> {
+    pub(crate) fn prepare_write_sse_bytes(
+        &mut self,
+        bytes: Vec<u8>,
+    ) -> Result<PreparedExchangeWrite, HttpServerErr> {
         if !matches!(self.phase, ExchangePhase::Upgraded) {
             return Err(HttpServerErr::ConnectionClosed);
         }
-        self.write_and_flush(bytes)
+        Ok(PreparedExchangeWrite {
+            bytes,
+            post: ExchangeWritePost::SseBytes,
+        })
     }
 
-    pub(crate) fn upgrade_ws(&mut self) -> Result<RealWsInner, HttpServerErr> {
+    pub(crate) fn prepare_upgrade_ws(&mut self) -> Result<PreparedExchangeWrite, HttpServerErr> {
         let head = self.take_awaiting_head()?;
         let valid_upgrade = head.is_http_1_1
             && matches!(head.framing, BodyFraming::Empty)
@@ -1759,42 +1843,72 @@ impl RealExchangeInner {
         let wire = format!(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
         );
-        self.write_and_flush(wire.as_bytes())?;
-        self.phase = ExchangePhase::Upgraded;
-        self.compact_buf();
-        let leftover = std::mem::take(&mut self.buf);
-        let Some(stream) = self.stream.take() else {
-            return Err(HttpServerErr::ConnectionClosed);
-        };
-        let Some(conn_guard) = self.conn_guard.take() else {
-            return Err(HttpServerErr::ConnectionClosed);
-        };
-        Ok(RealWsInner {
-            stream: Some(stream),
-            buf: leftover,
-            framer: WebSocketFramer::default(),
-            closed: false,
-            _conn_guard: conn_guard,
+        Ok(PreparedExchangeWrite {
+            bytes: wire.into_bytes(),
+            post: ExchangeWritePost::UpgradeWs,
         })
     }
 
-    fn write_and_flush(&mut self, bytes: &[u8]) -> Result<(), HttpServerErr> {
-        let Some(stream) = self.stream.as_mut() else {
-            return Err(HttpServerErr::ConnectionClosed);
-        };
-        stream.set_write_timeout(Some(Duration::from_millis(
-            self.idle_timeout_ms.max(15_000),
-        )));
-        stream
-            .write_all_stream(bytes)
-            .and_then(|()| stream.flush_stream())
-            .map_err(|e| match e.kind() {
-                ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof => {
-                    HttpServerErr::ConnectionClosed
+    pub(crate) fn complete_exchange_write(
+        &mut self,
+        post: ExchangeWritePost,
+    ) -> Result<ExchangeWriteComplete, HttpServerErr> {
+        match post {
+            ExchangeWritePost::Response { keep_alive } => {
+                self.requests_served += 1;
+                if keep_alive {
+                    self.phase = ExchangePhase::Ready;
+                } else {
+                    self.close_stream();
                 }
-                ErrorKind::TimedOut | ErrorKind::WouldBlock => HttpServerErr::TimedOut,
-                _ => HttpServerErr::IoError(e.to_string()),
-            })
+                Ok(ExchangeWriteComplete::Unit)
+            }
+            ExchangeWritePost::StartStream {
+                keep_alive,
+                suppress_body,
+            } => {
+                self.phase = ExchangePhase::StreamingResponse {
+                    keep_alive,
+                    suppress_body,
+                };
+                Ok(ExchangeWriteComplete::Unit)
+            }
+            ExchangeWritePost::StreamChunk | ExchangeWritePost::SseBytes => {
+                Ok(ExchangeWriteComplete::Unit)
+            }
+            ExchangeWritePost::FinishStream { keep_alive } => {
+                self.requests_served += 1;
+                if keep_alive {
+                    self.phase = ExchangePhase::Ready;
+                } else {
+                    self.close_stream();
+                }
+                Ok(ExchangeWriteComplete::Unit)
+            }
+            ExchangeWritePost::StartSse => {
+                self.phase = ExchangePhase::Upgraded;
+                Ok(ExchangeWriteComplete::Unit)
+            }
+            ExchangeWritePost::UpgradeWs => {
+                self.phase = ExchangePhase::Upgraded;
+                self.compact_buf();
+                let leftover = std::mem::take(&mut self.buf);
+                let Some(stream) = self.stream.take() else {
+                    return Err(HttpServerErr::ConnectionClosed);
+                };
+                let Some(conn_guard) = self.conn_guard.take() else {
+                    return Err(HttpServerErr::ConnectionClosed);
+                };
+                Ok(ExchangeWriteComplete::WsUpgraded(RealWsInner {
+                    stream: Some(stream),
+                    buf: leftover,
+                    framer: WebSocketFramer::default(),
+                    idle_timeout_ms: self.idle_timeout_ms,
+                    closed: false,
+                    _conn_guard: conn_guard,
+                }))
+            }
+        }
     }
 
     pub(crate) fn close_stream(&mut self) {
@@ -1811,118 +1925,75 @@ impl Drop for RealExchangeInner {
     }
 }
 
+pub(crate) fn body_mode_from_framing(framing: BodyFraming) -> BodyReadMode {
+    match framing {
+        BodyFraming::Empty => BodyReadMode::Eof,
+        BodyFraming::ContentLength(n) => BodyReadMode::Fixed { remaining: n },
+        BodyFraming::Chunked => BodyReadMode::Chunked(ChunkedState::SizeLine),
+    }
+}
+
 pub(crate) struct RealWsInner {
     stream: Option<ConnStream>,
     buf: Vec<u8>,
     framer: WebSocketFramer,
+    idle_timeout_ms: u64,
     closed: bool,
     _conn_guard: OwnedHandleGuard,
 }
 
 impl RealWsInner {
     #[cfg(unix)]
-    pub(crate) fn poll_receive_spec(
-        &self,
-        deadline: Instant,
-        cancel: &Arc<AtomicBool>,
-    ) -> Option<HttpPollSpec> {
-        if self.closed || !self.buf.is_empty() {
-            return None;
-        }
-        let stream = self.stream.as_ref()?;
-        if stream.has_buffered_tls_plaintext() {
-            return None;
-        }
-        let cloned = stream.tcp().try_clone().ok()?;
-        Some(HttpPollSpec {
-            fd: OwnedFd::from(cloned),
-            deadline,
-            cancel: Arc::clone(cancel),
-            drain: None,
-            closed: None,
-            _active: None,
-        })
+    pub(crate) fn stream_fd(&self) -> Option<RawFd> {
+        self.stream.as_ref().map(ConnStream::raw_fd)
     }
 
-    pub(crate) fn receive(
-        &mut self,
-        deadline: Instant,
-        cancel: &AtomicBool,
-    ) -> Result<WsMsg, HttpServerErr> {
-        if self.closed {
-            return Err(HttpServerErr::ConnectionClosed);
-        }
-        loop {
-            if let Some(step) = self.framer.step(&mut self.buf) {
-                match step {
-                    Step::Nothing | Step::Pong => continue,
-                    Step::Ping(payload) => {
-                        let pong = websocket::frame(PONG, &payload);
-                        let _ = self.write_raw(&pong);
-                        continue;
-                    }
-                    Step::Message { payload, is_binary } => {
-                        if is_binary {
-                            return Ok(WsMsg::Bytes(payload));
-                        }
-                        let text = String::from_utf8(payload).map_err(|_| {
-                            HttpServerErr::ProtocolError("invalid UTF-8 WebSocket text".into())
-                        })?;
-                        return Ok(WsMsg::Text(text));
-                    }
-                    Step::Close {
-                        reply_code,
-                        hook_code,
-                        reason,
-                        protocol_error,
-                    } => {
-                        let _ = self.write_raw(&websocket::close_frame(reply_code));
-                        self.close_transport();
-                        if protocol_error {
-                            return Err(HttpServerErr::ProtocolError(format!(
-                                "websocket protocol error ({reply_code})"
-                            )));
-                        }
-                        return Ok(WsMsg::Closed(i64::from(hook_code), reason));
-                    }
-                }
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed || self.stream.is_none()
+    }
+
+    pub(crate) fn write_timeout(&self) -> Duration {
+        Duration::from_millis(
+            self.idle_timeout_ms
+                .min(MO_LIMIT_HTTP_SERVER_WRITE_TIMEOUT_MS),
+        )
+    }
+
+    pub(crate) fn step_framer(&mut self) -> Option<Step> {
+        self.framer.step(&mut self.buf)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn step_read_into_buf(&mut self) -> IoStep<usize> {
+        let Some(stream) = self.stream.as_mut() else {
+            self.closed = true;
+            return IoStep::Closed;
+        };
+        let mut tmp = [0u8; 8192];
+        match stream.step_read(&mut tmp) {
+            IoStep::Ready(0) => IoStep::Ready(0),
+            IoStep::Ready(n) => {
+                self.buf.extend_from_slice(&tmp[..n]);
+                IoStep::Ready(n)
             }
-            if cancel.load(Ordering::Acquire) {
-                return Err(HttpServerErr::ConnectionClosed);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(HttpServerErr::TimedOut);
-            }
-            let slice = deadline
-                .saturating_duration_since(now)
-                .min(Duration::from_millis(50));
-            let Some(stream) = self.stream.as_mut() else {
-                self.closed = true;
-                return Err(HttpServerErr::ConnectionClosed);
-            };
-            stream.set_read_timeout(Some(slice));
-            let mut tmp = [0u8; 8192];
-            match stream.read_slice(&mut tmp) {
-                Ok(0) => {
-                    self.close_transport();
-                    return Err(HttpServerErr::ConnectionClosed);
-                }
-                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    continue;
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => {
-                    self.close_transport();
-                    return Err(HttpServerErr::ConnectionClosed);
-                }
-            }
+            IoStep::Wait(interest) => IoStep::Wait(interest),
+            IoStep::Yield => IoStep::Yield,
+            IoStep::Closed => IoStep::Closed,
+            IoStep::Err(err) => IoStep::Err(err),
         }
     }
 
-    pub(crate) fn send_text(&mut self, text: &str) -> Result<(), HttpServerErr> {
-        if self.closed {
+    #[cfg(unix)]
+    pub(crate) fn step_write_slice(&mut self, bytes: &[u8], written: &mut usize) -> IoStep<()> {
+        let Some(stream) = self.stream.as_mut() else {
+            self.closed = true;
+            return IoStep::Closed;
+        };
+        stream.step_write_slice(bytes, written)
+    }
+
+    pub(crate) fn prepare_send_text(&self, text: &str) -> Result<PreparedWsWrite, HttpServerErr> {
+        if self.is_closed() {
             return Err(HttpServerErr::ConnectionClosed);
         }
         if text.len() as u64 > MO_LIMIT_HTTP_SERVER_WS_MESSAGE_BYTES {
@@ -1930,11 +2001,17 @@ impl RealWsInner {
                 MO_LIMIT_HTTP_SERVER_WS_MESSAGE_BYTES as i64,
             ));
         }
-        self.write_raw(&websocket::frame(TEXT, text.as_bytes()))
+        Ok(PreparedWsWrite {
+            bytes: websocket::frame(TEXT, text.as_bytes()),
+            close_after: false,
+        })
     }
 
-    pub(crate) fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), HttpServerErr> {
-        if self.closed {
+    pub(crate) fn prepare_send_bytes(
+        &self,
+        bytes: &[u8],
+    ) -> Result<PreparedWsWrite, HttpServerErr> {
+        if self.is_closed() {
             return Err(HttpServerErr::ConnectionClosed);
         }
         if bytes.len() as u64 > MO_LIMIT_HTTP_SERVER_WS_MESSAGE_BYTES {
@@ -1942,11 +2019,14 @@ impl RealWsInner {
                 MO_LIMIT_HTTP_SERVER_WS_MESSAGE_BYTES as i64,
             ));
         }
-        self.write_raw(&websocket::frame(BINARY, bytes))
+        Ok(PreparedWsWrite {
+            bytes: websocket::frame(BINARY, bytes),
+            close_after: false,
+        })
     }
 
-    pub(crate) fn send_ping(&mut self, bytes: &[u8]) -> Result<(), HttpServerErr> {
-        if self.closed {
+    pub(crate) fn prepare_send_ping(&self, bytes: &[u8]) -> Result<PreparedWsWrite, HttpServerErr> {
+        if self.is_closed() {
             return Err(HttpServerErr::ConnectionClosed);
         }
         if bytes.len() > 125 {
@@ -1954,31 +2034,28 @@ impl RealWsInner {
                 "websocket ping payload exceeds 125 bytes".to_string(),
             ));
         }
-        self.write_raw(&websocket::frame(PING, bytes))
+        Ok(PreparedWsWrite {
+            bytes: websocket::frame(PING, bytes),
+            close_after: false,
+        })
     }
 
-    pub(crate) fn send_close(&mut self, code: i64, reason: &str) -> Result<(), HttpServerErr> {
-        if self.closed {
-            return Ok(());
+    pub(crate) fn prepare_send_close(
+        &self,
+        code: i64,
+        reason: &str,
+    ) -> Result<Option<PreparedWsWrite>, HttpServerErr> {
+        if self.is_closed() {
+            return Ok(None);
         }
         let c = u16::try_from(code).unwrap_or(1000);
-        let res = self.write_raw(&websocket::close_frame_with_reason(c, reason));
-        self.close_transport();
-        res
+        Ok(Some(PreparedWsWrite {
+            bytes: websocket::close_frame_with_reason(c, reason),
+            close_after: true,
+        }))
     }
 
-    fn write_raw(&mut self, bytes: &[u8]) -> Result<(), HttpServerErr> {
-        let Some(stream) = self.stream.as_mut() else {
-            return Err(HttpServerErr::ConnectionClosed);
-        };
-        stream.set_write_timeout(Some(Duration::from_secs(15)));
-        stream
-            .write_all_stream(bytes)
-            .and_then(|()| stream.flush_stream())
-            .map_err(|_| HttpServerErr::ConnectionClosed)
-    }
-
-    fn close_transport(&mut self) {
+    pub(crate) fn close_transport(&mut self) {
         self.closed = true;
         if let Some(mut s) = self.stream.take() {
             s.shutdown();
@@ -2213,8 +2290,6 @@ fn decode_head(raw: &[u8], requests_served: u32) -> Result<ParsedHead, HttpServe
 }
 
 pub fn fuzz_parse_http_request(bytes: &[u8]) {
-    let cancel = AtomicBool::new(false);
-    let now = Instant::now();
     for slice in [bytes, bytes.get(1..).unwrap_or(&[])] {
         let _ = decode_head(slice, 0);
         let mut ex = RealExchangeInner {
@@ -2229,7 +2304,16 @@ pub fn fuzz_parse_http_request(bytes: &[u8]) {
             drain: None,
             conn_guard: None,
         };
-        let _ = ex.read_request(now, &cancel);
+        if let HeadParseStep::Parsed(head) = ex.try_parse_buffered_head() {
+            let mut mode = body_mode_from_framing(head.framing);
+            let mut total = 0usize;
+            while let BodyStep::Chunk(chunk) = ex.try_read_body_step(&mut mode, 65_536) {
+                total = total.saturating_add(chunk.len());
+                if total > ex.max_body_bytes {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -2239,8 +2323,6 @@ mod wire_hardening_tests {
 
     #[test]
     fn chunk_size_rejects_leading_ows_and_accepts_trailing_bws_before_ext() {
-        let cancel = AtomicBool::new(false);
-        let deadline = Instant::now() + Duration::from_secs(5);
         for raw in [
             b" 5\r\nhello\r\n0\r\n\r\n".as_slice(),
             b"\t5\r\nhello\r\n0\r\n\r\n",
@@ -2258,10 +2340,10 @@ mod wire_hardening_tests {
                 conn_guard: None,
             };
             let mut state = ChunkedState::SizeLine;
-            let err = ex.step_chunked(&mut state, 1024, deadline, &cancel);
+            let step = ex.try_step_chunked(&mut state, 1024);
             assert!(
-                matches!(err, Err(HttpServerErr::ProtocolError(_))),
-                "{err:?}"
+                matches!(step, BodyStep::Err(HttpServerErr::ProtocolError(_))),
+                "expected protocol error for leading OWS"
             );
         }
 
@@ -2278,10 +2360,8 @@ mod wire_hardening_tests {
             conn_guard: None,
         };
         let mut state = ChunkedState::SizeLine;
-        let chunk = ok_ex
-            .step_chunked(&mut state, 1024, deadline, &cancel)
-            .expect("valid trailing BWS chunk");
-        assert_eq!(chunk.as_deref(), Some(b"hello".as_slice()));
+        let step = ok_ex.try_step_chunked(&mut state, 1024);
+        assert!(matches!(step, BodyStep::Chunk(ref chunk) if chunk.as_slice() == b"hello"));
     }
 
     #[test]

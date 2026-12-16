@@ -63,6 +63,7 @@ getrandom = "0.4"
 hmac = { version = "0.13", features = ["zeroize"] }
 landlock = "0.4"
 libc = "0.2"
+mio = { version = "1.2", default-features = false, features = ["os-poll", "os-ext"] }
 rcgen = "0.14"
 ring = "0.17"
 rusqlite = { version = "0.39", features = ["bundled", "hooks", "limits", "serialize"] }

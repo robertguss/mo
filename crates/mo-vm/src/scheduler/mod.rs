@@ -912,6 +912,9 @@ impl<'a, 'k, 'f> WorkerRuntime<'a, 'k, 'f> {
     }
 
     pub(super) fn drain_children(&mut self, timeout: Duration) {
+        if let ExecDriver::Real { ref hub } = self.driver {
+            hub.wake_io_reactor();
+        }
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             let live = self.driver.read_coord(|st| st.live_children);
@@ -997,6 +1000,9 @@ impl<'a, 'k, 'f> WorkerRuntime<'a, 'k, 'f> {
             {
                 cancel.store(true, Ordering::Release);
             }
+        }
+        if let ExecDriver::Real { ref hub } = self.driver {
+            hub.wake_io_reactor();
         }
         for pid in child_pids {
             let exists = self.driver.read_coord(|st| st.procs.contains_key(&pid));

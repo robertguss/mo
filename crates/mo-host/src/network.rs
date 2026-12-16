@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,8 @@ use rustls::{AlertDescription, CertificateError, ClientConfig, ClientConnection,
 
 use crate::HostError;
 use crate::files_common::find_case_tag;
+#[cfg(unix)]
+use crate::reactor::{OpReg, ReactorControl, ReactorOp, SocketReactor, StepStatus};
 use crate::websocket::{self, ClientFrames};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,6 +144,25 @@ struct ConnectionPool {
 }
 
 impl ConnectionPool {
+    fn has_reusable(&mut self, peer: &Peer) -> bool {
+        while let Some(index) = self
+            .idle
+            .iter()
+            .rposition(|(candidate, _, _)| candidate == peer)
+        {
+            let Some((p, reused_at, mut socket)) = self.idle.remove(index) else {
+                return false;
+            };
+            if reused_at.elapsed().as_secs() < mo_def::limits::MO_LIMIT_POOLED_CONNECTION_SECONDS
+                && available_for_reuse(&mut socket.transport)
+            {
+                self.idle.push_back((p, reused_at, socket));
+                return true;
+            }
+        }
+        false
+    }
+
     fn take(&mut self, peer: &Peer) -> Option<SocketLease> {
         while let Some(index) = self
             .idle
@@ -2889,6 +2910,547 @@ impl AsyncNetConnect {
             result,
         }
     }
+
+    #[cfg(unix)]
+    pub(crate) fn is_ip_literal(&self) -> bool {
+        self.host.parse::<std::net::IpAddr>().is_ok()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn submit_ip_to_reactor(
+        self,
+        reactor: &SocketReactor,
+        on_done: Box<dyn FnOnce(AsyncNetConnectOutput) + Send + 'static>,
+    ) {
+        let Ok(ip) = self.host.parse::<std::net::IpAddr>() else {
+            on_done(self.into_err_output(NetErr::UnknownHost));
+            return;
+        };
+        let addrs = match filter_allowed_addresses(
+            &self.host,
+            self.port,
+            vec![SocketAddr::new(ip, self.port)],
+            &self.allowed,
+        ) {
+            Ok(addrs) => addrs,
+            Err(err) => {
+                on_done(self.into_err_output(err));
+                return;
+            }
+        };
+        self.submit_resolved(&reactor.control(), addrs, on_done);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn resolve_dns_and_submit(
+        self,
+        control: &Arc<ReactorControl>,
+        on_done: Box<dyn FnOnce(AsyncNetConnectOutput) + Send + 'static>,
+    ) {
+        let addresses = match resolve_host_with_deadline(
+            &self.host,
+            self.port,
+            self.deadline,
+            Some(self.cancel.as_ref()),
+        ) {
+            Ok(addrs) => addrs,
+            Err(err) => {
+                on_done(self.into_err_output(err));
+                return;
+            }
+        };
+        let addrs = match filter_allowed_addresses(&self.host, self.port, addresses, &self.allowed)
+        {
+            Ok(addrs) => addrs,
+            Err(err) => {
+                on_done(self.into_err_output(err));
+                return;
+            }
+        };
+        self.submit_resolved(control, addrs, on_done);
+    }
+
+    #[cfg(unix)]
+    fn into_err_output(self, err: NetErr) -> AsyncNetConnectOutput {
+        AsyncNetConnectOutput {
+            started: self.started,
+            idle_timeout: self.idle_timeout,
+            deadline: self.deadline,
+            peer: self.peer,
+            result: Err(err),
+        }
+    }
+
+    #[cfg(unix)]
+    fn submit_resolved(
+        self,
+        control: &Arc<ReactorControl>,
+        addrs: Vec<SocketAddr>,
+        on_done: Box<dyn FnOnce(AsyncNetConnectOutput) + Send + 'static>,
+    ) {
+        let guard = match NetConnGuard::acquire(&self.open_connections) {
+            Ok(guard) => guard,
+            Err(err) => {
+                on_done(self.into_err_output(err));
+                return;
+            }
+        };
+        control.submit(Box::new(NetConnectOp {
+            host: self.host,
+            secure: self.secure,
+            started: self.started,
+            idle_timeout: self.idle_timeout,
+            deadline: self.deadline,
+            peer: self.peer,
+            cancel: self.cancel,
+            guard: Some(guard),
+            phase: NetConnectPhase::Tcp {
+                addrs,
+                next_idx: 0,
+                connecting: None,
+                last_err: NetErr::Refused,
+            },
+            result: None,
+            on_done: Some(on_done),
+        }));
+    }
+}
+
+#[cfg(unix)]
+const NET_TLS_STEP_BUDGET: usize = 16;
+
+#[cfg(unix)]
+fn transport_raw_fd(transport: &RealTransport) -> RawFd {
+    match transport {
+        RealTransport::Plain(stream) => stream.as_raw_fd(),
+        #[cfg(target_os = "linux")]
+        RealTransport::Unix(stream) => stream.as_raw_fd(),
+        RealTransport::Tls(tls) => tls.stream.as_raw_fd(),
+    }
+}
+
+#[cfg(unix)]
+fn open_nonblocking_socket(addr: &SocketAddr) -> Result<rustix::fd::OwnedFd, rustix::io::Errno> {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, socket_with};
+    let family = if addr.is_ipv4() {
+        AddressFamily::INET
+    } else {
+        AddressFamily::INET6
+    };
+    #[cfg(target_vendor = "apple")]
+    {
+        socket_with(family, SocketType::STREAM, SocketFlags::empty(), None).and_then(|fd| {
+            rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+            rustix::fs::fcntl_setfl(&fd, rustix::fs::OFlags::NONBLOCK)?;
+            Ok(fd)
+        })
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        socket_with(
+            family,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+    }
+}
+
+#[cfg(unix)]
+struct NetConnGuard {
+    open_connections: Arc<crate::HandleCounter>,
+    active: bool,
+}
+
+#[cfg(unix)]
+impl NetConnGuard {
+    fn acquire(open_connections: &Arc<crate::HandleCounter>) -> Result<Self, NetErr> {
+        open_connections
+            .reserve(
+                MO_LIMIT_OPEN_CONNECTIONS,
+                "too many connections open at once",
+            )
+            .map_err(|_| NetErr::Broken("too many connections open at once".to_string()))?;
+        Ok(Self {
+            open_connections: Arc::clone(open_connections),
+            active: true,
+        })
+    }
+
+    fn into_lease(mut self, transport: RealTransport) -> SocketLease {
+        self.active = false;
+        SocketLease {
+            transport,
+            open_connections: Arc::clone(&self.open_connections),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NetConnGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.open_connections.release();
+        }
+    }
+}
+
+#[cfg(unix)]
+enum NetConnectPhase {
+    Tcp {
+        addrs: Vec<SocketAddr>,
+        next_idx: usize,
+        connecting: Option<rustix::fd::OwnedFd>,
+        last_err: NetErr,
+    },
+    Tls {
+        tls: Box<RealTls>,
+        is_ip: bool,
+    },
+    Done,
+}
+
+#[cfg(unix)]
+struct NetConnectOp {
+    host: String,
+    secure: bool,
+    started: Instant,
+    idle_timeout: Duration,
+    deadline: Instant,
+    peer: Peer,
+    cancel: Arc<AtomicBool>,
+    guard: Option<NetConnGuard>,
+    phase: NetConnectPhase,
+    result: Option<Result<SocketLease, NetErr>>,
+    on_done: Option<Box<dyn FnOnce(AsyncNetConnectOutput) + Send + 'static>>,
+}
+
+#[cfg(unix)]
+impl NetConnectOp {
+    fn abort_phase(&mut self, reg: &mut OpReg<'_>) {
+        let prev = std::mem::replace(&mut self.phase, NetConnectPhase::Done);
+        match prev {
+            NetConnectPhase::Tcp {
+                connecting: Some(fd),
+                ..
+            } => {
+                reg.will_close_fd(fd.as_raw_fd());
+                drop(fd);
+            }
+            NetConnectPhase::Tls { tls, .. } => {
+                reg.will_close_fd(tls.stream.as_raw_fd());
+                drop(tls);
+            }
+            NetConnectPhase::Tcp {
+                connecting: None, ..
+            }
+            | NetConnectPhase::Done => {}
+        }
+    }
+
+    fn finish_with_transport(&mut self, transport: RealTransport) -> StepStatus {
+        self.phase = NetConnectPhase::Done;
+        let Some(guard) = self.guard.take() else {
+            self.result = Some(Err(NetErr::Closed));
+            return StepStatus::Done;
+        };
+        self.result = Some(Ok(guard.into_lease(transport)));
+        StepStatus::Done
+    }
+
+    fn enter_tls(&mut self, stream: TcpStream, reg: &mut OpReg<'_>) -> Result<(), NetErr> {
+        let root_store = match load_root_store() {
+            Ok(store) => store,
+            Err(err) => {
+                reg.will_close_fd(stream.as_raw_fd());
+                drop(stream);
+                return Err(err);
+            }
+        };
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = match ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        {
+            Ok(b) => b.with_root_certificates(root_store).with_no_client_auth(),
+            Err(e) => {
+                reg.will_close_fd(stream.as_raw_fd());
+                drop(stream);
+                return Err(NetErr::Broken(e.to_string()));
+            }
+        };
+        let server_name = match ServerName::try_from(self.host.clone()) {
+            Ok(sn) => sn,
+            Err(_) => {
+                reg.will_close_fd(stream.as_raw_fd());
+                drop(stream);
+                return Err(NetErr::Broken("TLS host setup failed".to_string()));
+            }
+        };
+        let is_ip = matches!(server_name, ServerName::IpAddress(_));
+        let conn = match ClientConnection::new(Arc::new(config), server_name) {
+            Ok(c) => c,
+            Err(e) => {
+                reg.will_close_fd(stream.as_raw_fd());
+                drop(stream);
+                return Err(NetErr::Broken(e.to_string()));
+            }
+        };
+        self.phase = NetConnectPhase::Tls {
+            tls: Box::new(RealTls { stream, conn }),
+            is_ip,
+        };
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl ReactorOp for NetConnectOp {
+    fn step(&mut self, reg: &mut OpReg<'_>, now: Instant) -> StepStatus {
+        use mio::Interest;
+        use rustix::io::Errno;
+        use rustix::net::{connect, sockopt};
+
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                self.abort_phase(reg);
+                self.result = Some(Err(NetErr::Closed));
+                return StepStatus::Done;
+            }
+            if now >= self.deadline {
+                self.abort_phase(reg);
+                self.result = Some(Err(NetErr::TimedOut));
+                return StepStatus::Done;
+            }
+
+            match &mut self.phase {
+                NetConnectPhase::Tcp {
+                    addrs,
+                    next_idx,
+                    connecting,
+                    last_err,
+                } => {
+                    if let Some(fd) = connecting.take() {
+                        match sockopt::socket_error(&fd) {
+                            Ok(Ok(())) => {
+                                let stream = TcpStream::from(fd);
+                                if self.secure {
+                                    if let Err(err) = self.enter_tls(stream, reg) {
+                                        self.result = Some(Err(err));
+                                        return StepStatus::Done;
+                                    }
+                                    continue;
+                                }
+                                return self.finish_with_transport(RealTransport::Plain(stream));
+                            }
+                            Ok(Err(Errno::INPROGRESS)) => {
+                                let raw = fd.as_raw_fd();
+                                *connecting = Some(fd);
+                                return StepStatus::Pending {
+                                    fd: raw,
+                                    interest: Interest::WRITABLE,
+                                    deadline: Some(self.deadline),
+                                };
+                            }
+                            Ok(Err(Errno::CONNREFUSED)) => {
+                                reg.will_close_fd(fd.as_raw_fd());
+                                drop(fd);
+                                *last_err = NetErr::Refused;
+                            }
+                            Ok(Err(err)) | Err(err) => {
+                                reg.will_close_fd(fd.as_raw_fd());
+                                drop(fd);
+                                *last_err = NetErr::Broken(err.to_string());
+                            }
+                        }
+                    }
+
+                    let mut connected_stream = None;
+                    while *next_idx < addrs.len() {
+                        let address = addrs[*next_idx];
+                        *next_idx += 1;
+                        let fd = match open_nonblocking_socket(&address) {
+                            Ok(fd) => fd,
+                            Err(err) => {
+                                *last_err = NetErr::Broken(err.to_string());
+                                continue;
+                            }
+                        };
+                        match connect(&fd, &address) {
+                            Ok(()) => {
+                                connected_stream = Some(TcpStream::from(fd));
+                                break;
+                            }
+                            Err(Errno::INPROGRESS | Errno::INTR) => {
+                                let raw = fd.as_raw_fd();
+                                *connecting = Some(fd);
+                                return StepStatus::Pending {
+                                    fd: raw,
+                                    interest: Interest::WRITABLE,
+                                    deadline: Some(self.deadline),
+                                };
+                            }
+                            Err(Errno::CONNREFUSED) => {
+                                drop(fd);
+                                *last_err = NetErr::Refused;
+                            }
+                            Err(err) => {
+                                drop(fd);
+                                *last_err = NetErr::Broken(err.to_string());
+                            }
+                        }
+                    }
+                    if let Some(stream) = connected_stream {
+                        if self.secure {
+                            if let Err(err) = self.enter_tls(stream, reg) {
+                                self.result = Some(Err(err));
+                                return StepStatus::Done;
+                            }
+                            continue;
+                        }
+                        return self.finish_with_transport(RealTransport::Plain(stream));
+                    }
+                    let err = match std::mem::replace(&mut self.phase, NetConnectPhase::Done) {
+                        NetConnectPhase::Tcp { last_err, .. } => last_err,
+                        _ => NetErr::Refused,
+                    };
+                    self.result = Some(Err(err));
+                    return StepStatus::Done;
+                }
+                NetConnectPhase::Tls { tls, is_ip } => {
+                    let is_ip = *is_ip;
+                    for _ in 0..NET_TLS_STEP_BUDGET {
+                        if tls.conn.wants_write() {
+                            match tls.conn.write_tls(&mut tls.stream) {
+                                Ok(0) => {
+                                    self.abort_phase(reg);
+                                    self.result = Some(Err(NetErr::Closed));
+                                    return StepStatus::Done;
+                                }
+                                Ok(_) => continue,
+                                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                    let interest = if tls.conn.wants_read() {
+                                        Interest::READABLE | Interest::WRITABLE
+                                    } else {
+                                        Interest::WRITABLE
+                                    };
+                                    return StepStatus::Pending {
+                                        fd: tls.stream.as_raw_fd(),
+                                        interest,
+                                        deadline: Some(self.deadline),
+                                    };
+                                }
+                                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                                    ) =>
+                                {
+                                    self.abort_phase(reg);
+                                    self.result = Some(Err(NetErr::Closed));
+                                    return StepStatus::Done;
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    self.abort_phase(reg);
+                                    self.result = Some(Err(NetErr::Broken(msg)));
+                                    return StepStatus::Done;
+                                }
+                            }
+                        }
+                        if !tls.conn.is_handshaking() {
+                            let prev = std::mem::replace(&mut self.phase, NetConnectPhase::Done);
+                            let NetConnectPhase::Tls { tls, .. } = prev else {
+                                self.result = Some(Err(NetErr::Closed));
+                                return StepStatus::Done;
+                            };
+                            return self.finish_with_transport(RealTransport::Tls(tls));
+                        }
+                        if tls.conn.wants_read() {
+                            match tls.conn.read_tls(&mut tls.stream) {
+                                Ok(0) => {
+                                    self.abort_phase(reg);
+                                    self.result = Some(Err(NetErr::Closed));
+                                    return StepStatus::Done;
+                                }
+                                Ok(_) => {
+                                    if let Err(err) = tls.conn.process_new_packets() {
+                                        let mapped = map_rustls_error_for_host(err, is_ip);
+                                        self.abort_phase(reg);
+                                        self.result = Some(Err(mapped));
+                                        return StepStatus::Done;
+                                    }
+                                }
+                                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                    let interest = if tls.conn.wants_write() {
+                                        Interest::READABLE | Interest::WRITABLE
+                                    } else {
+                                        Interest::READABLE
+                                    };
+                                    return StepStatus::Pending {
+                                        fd: tls.stream.as_raw_fd(),
+                                        interest,
+                                        deadline: Some(self.deadline),
+                                    };
+                                }
+                                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        ErrorKind::ConnectionReset
+                                            | ErrorKind::BrokenPipe
+                                            | ErrorKind::UnexpectedEof
+                                    ) =>
+                                {
+                                    self.abort_phase(reg);
+                                    self.result = Some(Err(NetErr::Closed));
+                                    return StepStatus::Done;
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    self.abort_phase(reg);
+                                    self.result = Some(Err(NetErr::Broken(msg)));
+                                    return StepStatus::Done;
+                                }
+                            }
+                        }
+                    }
+                    return StepStatus::Yield {
+                        deadline: Some(self.deadline),
+                    };
+                }
+                NetConnectPhase::Done => return StepStatus::Done,
+            }
+        }
+    }
+
+    fn should_wake_on_control(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    fn finish_done(mut self: Box<Self>) {
+        if let Some(cb) = self.on_done.take() {
+            cb(AsyncNetConnectOutput {
+                started: self.started,
+                idle_timeout: self.idle_timeout,
+                deadline: self.deadline,
+                peer: self.peer,
+                result: self.result.take().unwrap_or(Err(NetErr::Closed)),
+            });
+        }
+    }
+
+    fn finish_cancelled(mut self: Box<Self>) {
+        if let Some(cb) = self.on_done.take() {
+            cb(AsyncNetConnectOutput {
+                started: self.started,
+                idle_timeout: self.idle_timeout,
+                deadline: self.deadline,
+                peer: self.peer,
+                result: Err(NetErr::Closed),
+            });
+        }
+    }
 }
 
 pub(crate) fn prepare_async_connect(
@@ -2919,7 +3481,7 @@ pub(crate) fn prepare_async_connect(
         port: port_u16,
         secure,
     };
-    if pool.borrow().idle.iter().any(|(p, _, _)| *p == peer) {
+    if pool.borrow_mut().has_reusable(&peer) {
         return Ok(None);
     }
     if u64::from(open_connections.get()) >= MO_LIMIT_OPEN_CONNECTIONS {
@@ -3009,6 +3571,196 @@ impl AsyncConnSend {
             result,
         }
     }
+
+    #[cfg(unix)]
+    pub(crate) fn into_reactor_op(
+        self,
+        on_done: Box<dyn FnOnce(AsyncConnSendOutput) + Send + 'static>,
+    ) -> Box<dyn ReactorOp> {
+        Box::new(NetSendOp {
+            socket: Some(self.socket),
+            bytes: self.bytes,
+            written: 0,
+            deadline: self.deadline,
+            cancel: self.cancel,
+            result: None,
+            on_done: Some(on_done),
+        })
+    }
+}
+
+#[cfg(unix)]
+struct NetSendOp {
+    socket: Option<SocketLease>,
+    bytes: Vec<u8>,
+    written: usize,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+    result: Option<Result<(), NetErr>>,
+    on_done: Option<Box<dyn FnOnce(AsyncConnSendOutput) + Send + 'static>>,
+}
+
+#[cfg(unix)]
+impl ReactorOp for NetSendOp {
+    fn step(&mut self, _reg: &mut OpReg<'_>, now: Instant) -> StepStatus {
+        use mio::Interest;
+        use rustix::io::Errno;
+        use rustix::net::{SendFlags, send};
+
+        if self.cancel.load(Ordering::Acquire) {
+            self.result = Some(Err(NetErr::Closed));
+            return StepStatus::Done;
+        }
+        if now >= self.deadline {
+            self.result = Some(Err(NetErr::TimedOut));
+            return StepStatus::Done;
+        }
+        if self.bytes.is_empty() {
+            self.result = Some(Ok(()));
+            return StepStatus::Done;
+        }
+        let Some(socket) = self.socket.as_mut() else {
+            self.result = Some(Err(NetErr::Closed));
+            return StepStatus::Done;
+        };
+        let fd = transport_raw_fd(&socket.transport);
+        #[cfg(target_os = "linux")]
+        let flags = SendFlags::NOSIGNAL;
+        #[cfg(not(target_os = "linux"))]
+        let flags = SendFlags::empty();
+
+        match &mut socket.transport {
+            RealTransport::Plain(stream) => {
+                while self.written < self.bytes.len() {
+                    match send(stream.as_fd(), &self.bytes[self.written..], flags) {
+                        Ok(0) | Err(Errno::PIPE | Errno::CONNRESET) => {
+                            self.result = Some(Err(NetErr::Closed));
+                            return StepStatus::Done;
+                        }
+                        Ok(sent) => self.written += sent,
+                        Err(Errno::INTR) => continue,
+                        Err(err) if err == Errno::AGAIN || err == Errno::WOULDBLOCK => {
+                            return StepStatus::Pending {
+                                fd,
+                                interest: Interest::WRITABLE,
+                                deadline: Some(self.deadline),
+                            };
+                        }
+                        Err(err) => {
+                            self.result = Some(Err(NetErr::Broken(err.to_string())));
+                            return StepStatus::Done;
+                        }
+                    }
+                }
+                self.result = Some(Ok(()));
+                StepStatus::Done
+            }
+            #[cfg(target_os = "linux")]
+            RealTransport::Unix(stream) => {
+                while self.written < self.bytes.len() {
+                    match send(stream.as_fd(), &self.bytes[self.written..], flags) {
+                        Ok(0) | Err(Errno::PIPE | Errno::CONNRESET) => {
+                            self.result = Some(Err(NetErr::Closed));
+                            return StepStatus::Done;
+                        }
+                        Ok(sent) => self.written += sent,
+                        Err(Errno::INTR) => continue,
+                        Err(err) if err == Errno::AGAIN || err == Errno::WOULDBLOCK => {
+                            return StepStatus::Pending {
+                                fd,
+                                interest: Interest::WRITABLE,
+                                deadline: Some(self.deadline),
+                            };
+                        }
+                        Err(err) => {
+                            self.result = Some(Err(NetErr::Broken(err.to_string())));
+                            return StepStatus::Done;
+                        }
+                    }
+                }
+                self.result = Some(Ok(()));
+                StepStatus::Done
+            }
+            RealTransport::Tls(tls) => {
+                for _ in 0..NET_TLS_STEP_BUDGET {
+                    while tls.conn.wants_write() {
+                        match tls.conn.write_tls(&mut tls.stream) {
+                            Ok(0) => {
+                                self.result = Some(Err(NetErr::Closed));
+                                return StepStatus::Done;
+                            }
+                            Ok(_) => {}
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                return StepStatus::Pending {
+                                    fd,
+                                    interest: Interest::WRITABLE,
+                                    deadline: Some(self.deadline),
+                                };
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                                ) =>
+                            {
+                                self.result = Some(Err(NetErr::Closed));
+                                return StepStatus::Done;
+                            }
+                            Err(e) => {
+                                self.result = Some(Err(NetErr::Broken(e.to_string())));
+                                return StepStatus::Done;
+                            }
+                        }
+                    }
+                    if self.written >= self.bytes.len() {
+                        self.result = Some(Ok(()));
+                        return StepStatus::Done;
+                    }
+                    match tls.conn.writer().write(&self.bytes[self.written..]) {
+                        Ok(0) => {
+                            self.result = Some(Err(NetErr::Closed));
+                            return StepStatus::Done;
+                        }
+                        Ok(n) => self.written += n,
+                        Err(e) => {
+                            self.result = Some(Err(NetErr::Broken(e.to_string())));
+                            return StepStatus::Done;
+                        }
+                    }
+                }
+                StepStatus::Yield {
+                    deadline: Some(self.deadline),
+                }
+            }
+        }
+    }
+
+    fn should_wake_on_control(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    fn finish_done(mut self: Box<Self>) {
+        if let Some(cb) = self.on_done.take()
+            && let Some(socket) = self.socket.take()
+        {
+            cb(AsyncConnSendOutput {
+                socket,
+                result: self.result.take().unwrap_or(Err(NetErr::Closed)),
+            });
+        }
+    }
+
+    fn finish_cancelled(mut self: Box<Self>) {
+        if let Some(cb) = self.on_done.take()
+            && let Some(socket) = self.socket.take()
+        {
+            cb(AsyncConnSendOutput {
+                socket,
+                result: Err(NetErr::Closed),
+            });
+        }
+    }
 }
 
 pub(crate) fn prepare_async_send(
@@ -3078,6 +3830,276 @@ impl AsyncConnRecv {
         AsyncConnRecvOutput {
             socket: self.socket,
             result,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn into_reactor_op(
+        self,
+        on_done: Box<dyn FnOnce(AsyncConnRecvOutput) + Send + 'static>,
+    ) -> Box<dyn ReactorOp> {
+        Box::new(NetRecvOp {
+            socket: Some(self.socket),
+            most: self.most,
+            deadline: self.deadline,
+            cancel: self.cancel,
+            result: None,
+            on_done: Some(on_done),
+        })
+    }
+}
+
+#[cfg(unix)]
+struct NetRecvOp {
+    socket: Option<SocketLease>,
+    most: usize,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+    result: Option<Result<Vec<u8>, NetErr>>,
+    on_done: Option<Box<dyn FnOnce(AsyncConnRecvOutput) + Send + 'static>>,
+}
+
+#[cfg(unix)]
+impl ReactorOp for NetRecvOp {
+    fn step(&mut self, _reg: &mut OpReg<'_>, now: Instant) -> StepStatus {
+        use mio::Interest;
+
+        if self.cancel.load(Ordering::Acquire) {
+            self.result = Some(Err(NetErr::Closed));
+            return StepStatus::Done;
+        }
+        if now >= self.deadline {
+            self.result = Some(Err(NetErr::TimedOut));
+            return StepStatus::Done;
+        }
+        let Some(socket) = self.socket.as_mut() else {
+            self.result = Some(Err(NetErr::Closed));
+            return StepStatus::Done;
+        };
+        let fd = transport_raw_fd(&socket.transport);
+        let mut stack_buf = [0u8; 16384];
+        let mut heap_buf = if self.most > stack_buf.len() {
+            vec![0u8; self.most]
+        } else {
+            Vec::new()
+        };
+        let dst: &mut [u8] = if self.most > stack_buf.len() {
+            &mut heap_buf
+        } else {
+            &mut stack_buf[..self.most]
+        };
+
+        let finish_bytes =
+            |n: usize, stack_buf: &[u8; 16384], mut heap_buf: Vec<u8>, most: usize| {
+                if most > stack_buf.len() {
+                    heap_buf.truncate(n);
+                    heap_buf
+                } else {
+                    stack_buf[..n].to_vec()
+                }
+            };
+
+        match &mut socket.transport {
+            RealTransport::Plain(stream) => loop {
+                match stream.read(dst) {
+                    Ok(n) => {
+                        self.result = Some(Ok(finish_bytes(n, &stack_buf, heap_buf, self.most)));
+                        return StepStatus::Done;
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        return StepStatus::Pending {
+                            fd,
+                            interest: Interest::READABLE,
+                            deadline: Some(self.deadline),
+                        };
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::ConnectionReset => {
+                        self.result = Some(Err(NetErr::Closed));
+                        return StepStatus::Done;
+                    }
+                    Err(e) => {
+                        self.result = Some(Err(NetErr::Broken(e.to_string())));
+                        return StepStatus::Done;
+                    }
+                }
+            },
+            #[cfg(target_os = "linux")]
+            RealTransport::Unix(stream) => loop {
+                match stream.read(dst) {
+                    Ok(n) => {
+                        self.result = Some(Ok(finish_bytes(n, &stack_buf, heap_buf, self.most)));
+                        return StepStatus::Done;
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        return StepStatus::Pending {
+                            fd,
+                            interest: Interest::READABLE,
+                            deadline: Some(self.deadline),
+                        };
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::ConnectionReset => {
+                        self.result = Some(Err(NetErr::Closed));
+                        return StepStatus::Done;
+                    }
+                    Err(e) => {
+                        self.result = Some(Err(NetErr::Broken(e.to_string())));
+                        return StepStatus::Done;
+                    }
+                }
+            },
+            RealTransport::Tls(tls) => {
+                for _ in 0..NET_TLS_STEP_BUDGET {
+                    match tls.conn.reader().read(dst) {
+                        Ok(n) => {
+                            self.result =
+                                Some(Ok(finish_bytes(n, &stack_buf, heap_buf, self.most)));
+                            return StepStatus::Done;
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+                            ) =>
+                        {
+                            self.result = Some(Err(NetErr::Closed));
+                            return StepStatus::Done;
+                        }
+                        Err(e) => {
+                            self.result = Some(Err(NetErr::Broken(e.to_string())));
+                            return StepStatus::Done;
+                        }
+                    }
+
+                    if tls.conn.wants_write() {
+                        match tls.conn.write_tls(&mut tls.stream) {
+                            Ok(0) => {
+                                self.result = Some(Err(NetErr::Closed));
+                                return StepStatus::Done;
+                            }
+                            Ok(_) => continue,
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                let interest = if tls.conn.wants_read() {
+                                    Interest::READABLE | Interest::WRITABLE
+                                } else {
+                                    Interest::WRITABLE
+                                };
+                                return StepStatus::Pending {
+                                    fd,
+                                    interest,
+                                    deadline: Some(self.deadline),
+                                };
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                                ) =>
+                            {
+                                self.result = Some(Err(NetErr::Closed));
+                                return StepStatus::Done;
+                            }
+                            Err(e) => {
+                                self.result = Some(Err(NetErr::Broken(e.to_string())));
+                                return StepStatus::Done;
+                            }
+                        }
+                    }
+
+                    match tls.conn.read_tls(&mut tls.stream) {
+                        Ok(0) => {
+                            if let Err(err) = tls.conn.process_new_packets() {
+                                self.result = Some(Err(map_rustls_error(err)));
+                                return StepStatus::Done;
+                            }
+                            match tls.conn.reader().read(dst) {
+                                Ok(n) => {
+                                    self.result =
+                                        Some(Ok(finish_bytes(n, &stack_buf, heap_buf, self.most)));
+                                }
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        ErrorKind::WouldBlock
+                                            | ErrorKind::UnexpectedEof
+                                            | ErrorKind::ConnectionReset
+                                    ) =>
+                                {
+                                    self.result = Some(Err(NetErr::Closed));
+                                }
+                                Err(e) => {
+                                    self.result = Some(Err(NetErr::Broken(e.to_string())));
+                                }
+                            }
+                            return StepStatus::Done;
+                        }
+                        Ok(_) => {
+                            if let Err(err) = tls.conn.process_new_packets() {
+                                self.result = Some(Err(map_rustls_error(err)));
+                                return StepStatus::Done;
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            let interest = if tls.conn.wants_write() {
+                                Interest::READABLE | Interest::WRITABLE
+                            } else {
+                                Interest::READABLE
+                            };
+                            return StepStatus::Pending {
+                                fd,
+                                interest,
+                                deadline: Some(self.deadline),
+                            };
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+                            ) =>
+                        {
+                            self.result = Some(Err(NetErr::Closed));
+                            return StepStatus::Done;
+                        }
+                        Err(e) => {
+                            self.result = Some(Err(NetErr::Broken(e.to_string())));
+                            return StepStatus::Done;
+                        }
+                    }
+                }
+                StepStatus::Yield {
+                    deadline: Some(self.deadline),
+                }
+            }
+        }
+    }
+
+    fn should_wake_on_control(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    fn finish_done(mut self: Box<Self>) {
+        if let Some(cb) = self.on_done.take()
+            && let Some(socket) = self.socket.take()
+        {
+            cb(AsyncConnRecvOutput {
+                socket,
+                result: self.result.take().unwrap_or(Err(NetErr::Closed)),
+            });
+        }
+    }
+
+    fn finish_cancelled(mut self: Box<Self>) {
+        if let Some(cb) = self.on_done.take()
+            && let Some(socket) = self.socket.take()
+        {
+            cb(AsyncConnRecvOutput {
+                socket,
+                result: Err(NetErr::Closed),
+            });
         }
     }
 }
