@@ -736,3 +736,53 @@ fn recipe_and_kit_manifest_parser_rejects_malformed_and_hostile_inputs()
     let _ = fs::remove_dir_all(&work);
     Ok(())
 }
+
+#[test]
+fn mo_check_recipe_rejects_actor_conflict_and_missing_dir() -> Result<(), Box<dyn Error>> {
+    let root = repo_root();
+    let work = scratch("recipe-conflicts");
+    let slug_recipe = root.join("recipes/slugify");
+    let target = work.join("slugify.mo");
+    fs::write(&target, GOOD_SLUGIFY)?;
+
+    let (status, _, stderr) = run_mo(
+        &work,
+        &[
+            "check",
+            "--recipe",
+            slug_recipe.to_str().ok_or("utf8")?,
+            "--actor",
+            "A",
+            target.to_str().ok_or("utf8")?,
+        ],
+    )?;
+    assert_eq!(
+        status,
+        Some(2),
+        "--recipe with --actor must fail usage: {stderr}"
+    );
+    assert!(
+        stderr.contains("--recipe") || stderr.contains("--actor"),
+        "expected conflict diagnostic on stderr, got: {stderr}"
+    );
+
+    let missing_dir = work.join("no-such-recipe");
+    let (status, stdout, stderr) = run_mo(
+        &work,
+        &[
+            "check",
+            "--recipe",
+            missing_dir.to_str().ok_or("utf8")?,
+            "--json",
+            target.to_str().ok_or("utf8")?,
+        ],
+    )?;
+    assert_eq!(status, Some(1), "missing recipe dir must fail: {stderr}");
+    assert!(
+        stdout.contains("recipe") || stderr.contains("recipe"),
+        "expected recipe error message; stdout={stdout} stderr={stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&work);
+    Ok(())
+}

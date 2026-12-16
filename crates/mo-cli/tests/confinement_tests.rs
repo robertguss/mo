@@ -834,3 +834,91 @@ fn sandbox_subprocess_forwards_program_args_verbatim() {
     assert_eq!(out.stdout, b"Ada|--flag\n");
     fs::remove_dir_all(&folder).unwrap();
 }
+
+#[cfg(all(unix, test))]
+#[test]
+fn sandbox_read_only_forbids_files_and_allows_read_files() {
+    use std::fs;
+    use std::process::Command;
+
+    let folder = std::env::temp_dir().join(format!("mo-sandbox-ro-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let mo = env!("CARGO_BIN_EXE_mo");
+
+    let rw_prog = folder.join("rw.mo");
+    fs::write(
+        &rw_prog,
+        r#"module Rw
+fn main(console: Console, files: Files) : Unit
+  case files.write_text("probe.txt", "data")
+    Ok(_): console.print("wrote")
+    Error(_): console.print("blocked")
+  end
+end
+"#,
+    )
+    .unwrap();
+    let sandbox_ro = Command::new(mo)
+        .args([
+            "run",
+            "--sandbox",
+            "--read-only",
+            "--engine",
+            "vm",
+            "--max-work",
+            "500000",
+            "--json",
+            "--root",
+            &folder.display().to_string(),
+            &rw_prog.display().to_string(),
+        ])
+        .output()
+        .expect("mo run --sandbox --read-only Files");
+    assert_eq!(sandbox_ro.status.code(), Some(3));
+    let ro_stdout = String::from_utf8_lossy(&sandbox_ro.stdout);
+    assert!(
+        ro_stdout.contains("Files capability is forbidden in --read-only mode"),
+        "{ro_stdout}"
+    );
+    assert!(!folder.join("probe.txt").exists());
+
+    let ro_prog = folder.join("ro.mo");
+    fs::write(
+        &ro_prog,
+        r#"module Ro
+fn main(console: Console, rf: ReadFiles) : Unit
+  console.print("exists=#{rf.exists?("ro.mo")}")
+end
+"#,
+    )
+    .unwrap();
+    let sandbox_ro_ok = Command::new(mo)
+        .args([
+            "run",
+            "--sandbox",
+            "--read-only",
+            "--engine",
+            "vm",
+            "--max-work",
+            "500000",
+            "--json",
+            "--root",
+            &folder.display().to_string(),
+            &ro_prog.display().to_string(),
+        ])
+        .output()
+        .expect("mo run --sandbox --read-only ReadFiles");
+    assert!(
+        sandbox_ro_ok.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&sandbox_ro_ok.stdout),
+        String::from_utf8_lossy(&sandbox_ro_ok.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&sandbox_ro_ok.stdout).contains("exists=true"),
+        "{}",
+        String::from_utf8_lossy(&sandbox_ro_ok.stdout)
+    );
+    fs::remove_dir_all(&folder).unwrap();
+}

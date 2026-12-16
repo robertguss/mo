@@ -814,3 +814,201 @@ end
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn diff_migrate_against_populated_data_store_verifies_and_catches_broken_migrator() {
+    let dir = temp_dir("mig-data-store");
+    let v1_dir = dir.join("v1");
+    let v2_dir = dir.join("v2");
+    let data_dir = dir.join("data");
+    for d in [&v1_dir, &v2_dir, &data_dir] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+
+    let v1_file = v1_dir.join("main.mo");
+    let v2_file = v2_dir.join("main.mo");
+    std::fs::write(
+        &v1_file,
+        r#"module Main
+
+struct S
+  n: Int
+end
+
+durable actor Store
+  state S = S(n: 5)
+  calls get
+end
+
+fn get(s: S, _now: Time) : Int
+  s.n
+end
+"#,
+    )
+    .expect("write v1");
+    std::fs::write(
+        &v2_file,
+        r#"module Main
+use UpgradeOld
+
+struct S
+  n: Int
+  label: Text
+end
+
+durable actor Store
+  state S = S(n: 0, label: "init")
+  calls get
+end
+
+fn get(s: S, _now: Time) : Int
+  s.n
+end
+
+fn migrate_s(old: UpgradeOld.S) : S
+  S(n: old.n * 2, label: "migrated")
+end
+
+fn bad_migrate(_old: UpgradeOld.S) : S
+  stop "migrator defect"
+end
+"#,
+    )
+    .expect("write v2");
+
+    let mut store = mo_service::store::ServiceStore::open(Some(&data_dir.join("service.sqlite")))
+        .expect("open migration store");
+    let (bundle, source) = mo_service::binary::bundle::write_bundle(
+        "main.mo",
+        &[mo_service::binary::bundle::BundleFile {
+            path: "main.mo".to_string(),
+            content: std::fs::read(&v1_file).expect("read v1"),
+        }],
+    )
+    .expect("bundle");
+    let (context, context_digest) =
+        mo_service::binary::compile_context::write_compile_context("", &[], None).expect("context");
+    let mut sources = mo_base::SourceMap::new();
+    let mut diags = mo_base::DiagBag::new();
+    let load_opts = mo_check::LoadOptions {
+        library: mo_check::LibraryMode::Embedded {
+            library: mo_check::default_embedded_library(),
+            entry_root: mo_check::default_library_root(),
+        },
+        upgrade: false,
+        syntax_arena_limit: mo_def::limits::MO_CLI_CHECK_SIZE as usize,
+    };
+    let mods = mo_check::load_program_bytes(
+        &mut sources,
+        v1_file.as_os_str().as_encoded_bytes(),
+        &load_opts,
+        &mut diags,
+    )
+    .expect("load v1");
+    let checked = mo_check::check_program(Some(&sources), mods, &mut diags).expect("check v1");
+    let lowered = mo_lower::lower_services(&checked, Some(&sources), &mut diags).expect("lower v1");
+    let wire = mo_codegen::compile_services(
+        &lowered.arena,
+        &lowered.program,
+        Some(&lowered.services),
+        &mut diags,
+    )
+    .expect("compile v1");
+    let bc = mo_bytecode::load(&wire).expect("bc v1");
+    let img = mo_vm::Image::init(bc, mo_vm::Limits::default()).expect("img v1");
+    let svc_def = &img.file().services[0];
+    let mut proc = mo_vm::Process::new(
+        &img,
+        mo_vm::Limits::default(),
+        mo_host::HostContext::stdio(Vec::new(), Vec::new()),
+    );
+    let init_val = match proc.call_with_budget(svc_def.start, Vec::new(), 100_000).0 {
+        mo_vm::Outcome::Returned(v) => Some(v),
+        _ => None,
+    }
+    .expect("start outcome");
+    let mut state_bytes = Vec::new();
+    mo_heap::saved::encode_value(
+        &img.file().types,
+        svc_def.state_type,
+        &init_val,
+        &mut state_bytes,
+    )
+    .expect("encode init state");
+    let mut schema_buf = Vec::new();
+    mo_heap::saved::write_schema(&img.file().types, svc_def.state_type, &mut schema_buf)
+        .expect("write schema");
+    let schema = mo_service::binary::sha256_bytes(&schema_buf);
+    let prog_rec = mo_service::store::programs::StoredProgram {
+        ordinal: 0,
+        source,
+        image: img.file().program_checksum,
+        build: [0u8; 32],
+        schema,
+        bundle,
+        context,
+        context_digest,
+    };
+    let snap_rec = mo_service::store::StoreRecord {
+        kind: mo_service::store::StoreRecordKind::State,
+        sequence: 0,
+        image: img.file().program_checksum,
+        bytes: state_bytes,
+    };
+    store
+        .record_program(&prog_rec, &snap_rec)
+        .expect("record v1 program");
+    drop(store);
+
+    let ok_mig = Command::new(mo_bin())
+        .args([
+            "diff",
+            "--migrate",
+            "Main.migrate_s",
+            "--data",
+            &data_dir.display().to_string(),
+            "--json",
+            &v1_file.display().to_string(),
+            &v2_file.display().to_string(),
+        ])
+        .output()
+        .expect("mo diff --migrate Main.migrate_s --data --json");
+    let ok_stdout = String::from_utf8_lossy(&ok_mig.stdout);
+    assert_eq!(
+        ok_mig.status.code(),
+        Some(0),
+        "valid migrator against populated store must exit 0: stdout={ok_stdout} stderr={}",
+        String::from_utf8_lossy(&ok_mig.stderr)
+    );
+    assert!(ok_stdout.contains("\"verified\":true"), "{ok_stdout}");
+    assert!(ok_stdout.contains("\"alarms\":[]"), "{ok_stdout}");
+    assert!(!ok_stdout.contains("could not read store"), "{ok_stdout}");
+
+    let bad_mig = Command::new(mo_bin())
+        .args([
+            "diff",
+            "--migrate",
+            "Main.bad_migrate",
+            "--data",
+            &data_dir.display().to_string(),
+            "--json",
+            &v1_file.display().to_string(),
+            &v2_file.display().to_string(),
+        ])
+        .output()
+        .expect("mo diff --migrate Main.bad_migrate --data --json");
+    let bad_stdout = String::from_utf8_lossy(&bad_mig.stdout);
+    assert_eq!(
+        bad_mig.status.code(),
+        Some(3),
+        "broken migrator against populated store must exit 3: stdout={bad_stdout} stderr={}",
+        String::from_utf8_lossy(&bad_mig.stderr)
+    );
+    assert!(
+        bad_stdout.contains("\"kind\":\"migration_unverified\""),
+        "{bad_stdout}"
+    );
+    assert!(!bad_stdout.contains("\"verified\":true"), "{bad_stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

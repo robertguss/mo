@@ -108,8 +108,9 @@ pub(super) fn rehearse_migration(
         return fail_rehearsal(alarms, mig_name, true, "none", Some(mig_name), msg);
     };
 
+    let store_actor = actor_selector.map(|s| s.rsplit_once('.').map_or(s, |(_, name)| name));
     let (source_kind, old_state_bytes) = if let Some(dir) = inp.data_dir {
-        let db_path = match resolve_offline_actor_store(dir, actor_selector) {
+        let db_path = match resolve_offline_actor_store(dir, store_actor) {
             Ok(p) => p,
             Err(e) => {
                 return fail_rehearsal(
