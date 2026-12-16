@@ -15,7 +15,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use mo_bytecode::types::TypeTable;
@@ -422,13 +422,13 @@ pub struct MailboxHandle {
     pub mailbox_id: u64,
     pub owner_pid: u64,
     pub scheduler_id: u64,
-    pub closed: Rc<Cell<bool>>,
+    pub closed: Arc<AtomicBool>,
     pub on_drop: Rc<RefCell<Vec<u64>>>,
 }
 
 impl Drop for MailboxHandle {
     fn drop(&mut self) {
-        if !self.closed.replace(true) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
             self.on_drop.borrow_mut().push(self.mailbox_id);
         }
     }

@@ -1,16 +1,20 @@
-use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::time::Instant;
 
 use mo_bytecode::Capability;
 use mo_def::HostOpId;
 use mo_def::limits::{MO_LIMIT_DEFECT_TEXT_SIZE, MO_LIMIT_PROCESS_MAX_CHILDREN};
 use mo_heap::{Heap, HeapError, Value};
+use mo_host::http_server::AcceptedExchange;
 use mo_host::{BlockingIoDone, PendingBlockingIo};
 
 use crate::rewind::{InspectedValue, RewindValue, StepSnapshot};
+use crate::spawn_seed::{SendWorkerClosureSeed, WorkerClosureSeed};
+use crate::upgrade_bridge::DrainOutcome;
 use crate::{ControlledOutcome, Limits, VmStack};
 
 static NEXT_BUDGET_ID: AtomicU64 = AtomicU64::new(1);
@@ -19,6 +23,7 @@ pub(crate) const SIM_PREEMPT_TICK_US: u64 = 100;
 pub(crate) const SIM_JITTER_MIN_REDUCTIONS: u64 = 16;
 pub(crate) const SIM_JITTER_SPAN_REDUCTIONS: u64 = 241;
 pub(crate) const REAL_CANCEL_POLL_MS: u64 = 5;
+pub(crate) const MAX_PENDING_SPAWNS: usize = MO_LIMIT_PROCESS_MAX_CHILDREN as usize;
 
 pub(crate) const SEND_ERR_FULL: u32 = 0;
 pub(crate) const SEND_ERR_DEAD: u32 = 1;
@@ -105,14 +110,6 @@ impl ChildBudget {
             cursor = node.parent.as_deref();
         }
         true
-    }
-
-    pub(crate) fn reserve(&self) {
-        let mut cursor = Some(self);
-        while let Some(node) = cursor {
-            node.used.fetch_add(1, Ordering::AcqRel);
-            cursor = node.parent.as_deref();
-        }
     }
 
     pub(crate) fn try_reserve(&self) -> bool {
@@ -369,7 +366,7 @@ pub(crate) struct MailboxSlot {
     pub(crate) queue: VecDeque<MailboxEntry>,
     pub(crate) data_count: usize,
     pub(crate) signal_count: usize,
-    pub(crate) closed: Rc<Cell<bool>>,
+    pub(crate) closed: Arc<AtomicBool>,
     pub(crate) send_waiters: VecDeque<SendWaiter>,
     pub(crate) recv_waiter: Option<RecvWaiter>,
     pub(crate) attached_monitors: BTreeSet<u64>,
@@ -387,6 +384,152 @@ pub(crate) struct StopWaiter {
     pub(crate) result_ty: u32,
     pub(crate) next_pc: u32,
     pub(crate) timer_id: u64,
+}
+
+pub(crate) struct PendingDrain {
+    pub(crate) deadline: Instant,
+    pub(crate) force_purge: bool,
+    pub(crate) reply: SyncSender<Result<DrainOutcome, Vec<u64>>>,
+}
+
+pub(crate) enum MetaWait {
+    None,
+    Receive {
+        mailbox_id: u64,
+        timer_id: u64,
+    },
+    SendWait {
+        mailbox_id: u64,
+        waiter_id: u64,
+        timer_id: u64,
+    },
+    Stopping {
+        target_pid: u64,
+        timer_id: u64,
+    },
+}
+
+pub(crate) struct ProcMeta {
+    pub(crate) generation: u64,
+    pub(crate) owner_worker: Option<usize>,
+    pub(crate) wait: MetaWait,
+    pub(crate) owned_mailboxes: Vec<u64>,
+    pub(crate) trap_exits_mailboxes: Vec<u64>,
+    pub(crate) links: BTreeSet<u64>,
+    pub(crate) outgoing_monitors: BTreeSet<u64>,
+    pub(crate) incoming_monitors: BTreeSet<u64>,
+    pub(crate) stop_waiters: Vec<StopWaiter>,
+    pub(crate) budget: Option<Arc<ChildBudget>>,
+    pub(crate) pending_events: VecDeque<WorkerEvent>,
+}
+
+impl ProcMeta {
+    pub(crate) fn new(
+        generation: u64,
+        owner_worker: Option<usize>,
+        owned_mailboxes: Vec<u64>,
+        links: BTreeSet<u64>,
+        budget: Option<Arc<ChildBudget>>,
+    ) -> Self {
+        Self {
+            generation,
+            owner_worker,
+            wait: MetaWait::None,
+            owned_mailboxes,
+            trap_exits_mailboxes: Vec::new(),
+            links,
+            outgoing_monitors: BTreeSet::new(),
+            incoming_monitors: BTreeSet::new(),
+            stop_waiters: Vec::new(),
+            budget,
+            pending_events: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn active_trap_mailbox(&self) -> Option<u64> {
+        self.trap_exits_mailboxes.last().copied()
+    }
+}
+
+pub(crate) enum WorkerEvent {
+    WakeReceive {
+        pid: u64,
+        mailbox_id: u64,
+        want_signals: bool,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+        timer_id: u64,
+    },
+    ReceiveClosed {
+        pid: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+        timer_id: u64,
+    },
+    SendWaitDone {
+        pid: u64,
+        waiter_id: u64,
+        timer_id: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+        ok: bool,
+    },
+    StopWaitDone {
+        pid: u64,
+        timer_id: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+    },
+    DropLocalProc {
+        pid: u64,
+    },
+    RootKilled {
+        reason: String,
+    },
+    WorkExhausted,
+    IoComplete(IoCompletion),
+    SyncCodeServer,
+    ReclaimOld,
+    FlushAndAck {
+        epoch: u64,
+    },
+}
+
+pub(crate) enum SpawnKind {
+    Process {
+        mailbox_id: u64,
+        closed: Arc<AtomicBool>,
+        seed: Option<SendWorkerClosureSeed>,
+    },
+    HttpExchange {
+        accepted: AcceptedExchange,
+        seed: Option<SendWorkerClosureSeed>,
+    },
+}
+
+pub(crate) struct SpawnJob {
+    pub(crate) pid: u64,
+    pub(crate) generation: u64,
+    pub(crate) child_heap_limit: usize,
+    pub(crate) kind: SpawnKind,
+}
+
+pub(crate) enum ChildSeed {
+    Local(WorkerClosureSeed),
+    Send(SendWorkerClosureSeed),
+}
+
+pub(crate) enum ChildArg {
+    Mailbox {
+        child_pid: u64,
+        mailbox_id: u64,
+        closed: Arc<AtomicBool>,
+    },
+    HttpExchange(AcceptedExchange),
 }
 
 pub(crate) enum TimerEvent {
@@ -407,8 +550,6 @@ pub(crate) enum TimerEvent {
     },
     SleepWake {
         pid: u64,
-        clock_val: Option<Value>,
-        target_fake_time_us: Option<i64>,
         dest_reg: u32,
         next_pc: u32,
     },
@@ -436,7 +577,7 @@ pub(crate) enum FakeHttpOp {
     AcceptSpawn {
         listener: Value,
         budget: Arc<ChildBudget>,
-        seed: Option<crate::spawn_seed::WorkerClosureSeed>,
+        seed: Option<WorkerClosureSeed>,
         child_heap_limit: usize,
         result_ty: u32,
     },
@@ -459,13 +600,11 @@ pub(crate) enum FakeHttpOp {
     },
 }
 
-pub(crate) enum WaitState {
+pub(crate) enum LocalWait {
     Receive {
-        mailbox_id: u64,
         timer_id: u64,
     },
     SendWait {
-        mailbox_id: u64,
         waiter_id: u64,
         timer_id: u64,
     },
@@ -473,7 +612,6 @@ pub(crate) enum WaitState {
         timer_id: u64,
     },
     Stopping {
-        target_pid: u64,
         timer_id: u64,
     },
     HostIo {
@@ -487,7 +625,7 @@ pub(crate) enum WaitState {
         io_id: u64,
         cancel: Arc<AtomicBool>,
         budget: Arc<ChildBudget>,
-        seed: Option<crate::spawn_seed::WorkerClosureSeed>,
+        seed: Option<WorkerClosureSeed>,
         child_heap_limit: usize,
         dest_reg: u32,
         result_ty: u32,
@@ -507,7 +645,7 @@ pub(crate) enum WaitState {
     },
 }
 
-pub(crate) enum ProcState {
+pub(crate) enum LocalProcState {
     Runnable,
     CompletingReceive {
         mailbox_id: u64,
@@ -516,7 +654,7 @@ pub(crate) enum ProcState {
         result_ty: u32,
         next_pc: u32,
     },
-    Waiting(WaitState),
+    Waiting(LocalWait),
 }
 
 pub(crate) enum ProcHeap<'a> {
@@ -533,27 +671,13 @@ impl ProcHeap<'_> {
     }
 }
 
-pub(crate) struct ProcessVm<'a> {
+pub(crate) struct LocalProc<'a> {
     pub(crate) generation: u64,
-    pub(crate) code_swap_pending: bool,
     pub(crate) heap: ProcHeap<'a>,
     pub(crate) limits: Limits,
     pub(crate) stack: VmStack,
     pub(crate) stack_bytes: usize,
-    pub(crate) state: ProcState,
-    pub(crate) owned_mailboxes: Vec<u64>,
-    pub(crate) trap_exits_mailboxes: Vec<u64>,
-    pub(crate) links: BTreeSet<u64>,
-    pub(crate) outgoing_monitors: BTreeSet<u64>,
-    pub(crate) incoming_monitors: BTreeSet<u64>,
-    pub(crate) stop_waiters: Vec<StopWaiter>,
-    pub(crate) budget: Option<Arc<ChildBudget>>,
-}
-
-impl ProcessVm<'_> {
-    pub(crate) fn active_trap_mailbox(&self) -> Option<u64> {
-        self.trap_exits_mailboxes.last().copied()
-    }
+    pub(crate) state: LocalProcState,
 }
 
 pub(crate) struct RewindTarget {
@@ -566,3 +690,12 @@ pub(crate) struct RewindCapture {
     pub(crate) inspected: Option<InspectedValue>,
     pub(crate) value: Option<RewindValue>,
 }
+
+fn assert_send<T: Send>() {}
+
+const _: fn() = || {
+    assert_send::<SpawnJob>();
+    assert_send::<WorkerEvent>();
+    assert_send::<MailboxSlot>();
+    assert_send::<ProcMeta>();
+};

@@ -7,25 +7,24 @@ use std::time::Duration;
 use mo_bytecode::Capability;
 use mo_def::HostOpId;
 use mo_def::limits::MO_LIMIT_PROCESS_MAX_CHILDREN;
-use mo_heap::Heap;
+use mo_heap::{Heap, Value};
 use mo_host::http_server::{
-    AcceptedExchange, FakePoll, HttpServerErr, alloc_accepted_exchange, is_fake_listener,
-    make_http_err, poll_fake_body_reader, poll_fake_open, poll_fake_ws, poll_fake_ws_receive,
-    prepare_real_accept, start_fake_open, start_fake_ws, try_fake_accept,
+    AcceptedExchange, FakePoll, HttpServerErr, is_fake_listener, make_http_err,
+    poll_fake_body_reader, poll_fake_open, poll_fake_ws, poll_fake_ws_receive, prepare_real_accept,
+    start_fake_open, start_fake_ws, try_fake_accept,
 };
-use mo_host::{BlockingIoWork, HostError};
+use mo_host::{BlockingIoDone, BlockingIoWork, HostError};
 
+use crate::Limits;
 use crate::spawn_seed::{SpawnSeedError, WorkerClosureSeed};
-use crate::{Limits, RegState, VmStack, frame_size_bytes};
 
-use super::Scheduler;
-use super::sim::SchedulerDriver;
+use super::WorkerRuntime;
 use super::types::{
-    ChildBudget, ExitReason, FakeHttpOp, ProcHeap, ProcState, ProcessOpRequest, ProcessVm,
-    TimerEvent, WaitState,
+    ChildArg, ChildBudget, ChildSeed, ExitReason, FakeHttpOp, LocalProc, LocalProcState, LocalWait,
+    ProcHeap, ProcMeta, ProcessOpRequest, SpawnJob, SpawnKind, TimerEvent,
 };
 
-impl Scheduler<'_, '_, '_> {
+impl WorkerRuntime<'_, '_, '_> {
     pub(super) fn handle_http_scheduler_op(&mut self, pid: u64, req: ProcessOpRequest) {
         match req.op {
             HostOpId::HttpListenerAcceptSpawn => self.op_http_accept_spawn(pid, req),
@@ -44,7 +43,7 @@ impl Scheduler<'_, '_, '_> {
         result_ty: u32,
         next_pc: u32,
         err: &HttpServerErr,
-        trace_args: Option<(&[u32], &[mo_heap::Value])>,
+        trace_args: Option<(&[u32], &[Value])>,
     ) {
         let Some(proc_gen) = self.procs.get(&pid).map(|p| p.generation) else {
             return;
@@ -119,6 +118,16 @@ impl Scheduler<'_, '_, '_> {
             return;
         };
         let is_fake = is_fake_listener(&req.args[0]);
+        if is_fake && (self.worker_id != 0 || self.driver.active_workers() > 1) {
+            self.finish_http_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                &HttpServerErr::ConnectionClosed,
+            );
+            return;
+        }
         let child_heap_limit = self.root_limits.heap_size;
         let Some(parent_gen) = self.procs.get(&pid).map(|p| p.generation) else {
             return;
@@ -192,11 +201,17 @@ impl Scheduler<'_, '_, '_> {
             return;
         }
 
-        let rec_arg_types: Vec<u32> = req.arg_types.iter().take(3).copied().collect();
-        let rec_args: Vec<mo_heap::Value> = req.args.iter().take(3).cloned().collect();
+        if !is_fake && cap.simulated_seed.is_none() {
+            self.maybe_start_workers();
+        }
 
-        if self.live_children >= MO_LIMIT_PROCESS_MAX_CHILDREN as usize || !cap.budget.can_reserve()
-        {
+        let rec_arg_types: Vec<u32> = req.arg_types.iter().take(3).copied().collect();
+        let rec_args: Vec<Value> = req.args.iter().take(3).cloned().collect();
+
+        let at_cap = self.driver.read_coord(|st| {
+            st.live_children >= MO_LIMIT_PROCESS_MAX_CHILDREN as usize || !cap.budget.can_reserve()
+        });
+        if at_cap {
             if !is_fake && !self.driver.is_simulated() && timeout_us > 0 {
                 let backoff_us = (timeout_us as u64).min(5_000);
                 let deadline = self.driver.now_us().saturating_add(backoff_us);
@@ -212,7 +227,7 @@ impl Scheduler<'_, '_, '_> {
                     },
                 );
                 if let Some(proc) = self.procs.get_mut(&pid) {
-                    proc.state = ProcState::Waiting(WaitState::HttpBackoff { timer_id });
+                    proc.state = LocalProcState::Waiting(LocalWait::HttpBackoff { timer_id });
                 }
                 return;
             }
@@ -292,10 +307,9 @@ impl Scheduler<'_, '_, '_> {
             );
             return;
         };
-        let io_id = self.next_io_id;
-        self.next_io_id += 1;
+        let io_id = self.driver.next_io_id();
         if let Some(proc) = self.procs.get_mut(&pid) {
-            proc.state = ProcState::Waiting(WaitState::HttpAccept {
+            proc.state = LocalProcState::Waiting(LocalWait::HttpAccept {
                 io_id,
                 cancel,
                 budget: Arc::clone(&cap.budget),
@@ -308,8 +322,7 @@ impl Scheduler<'_, '_, '_> {
                 recorded_args: rec_args,
             });
         }
-        self.driver
-            .submit_io(pid, io_id, BlockingIoWork::from_http(work));
+        self.submit_io(pid, io_id, BlockingIoWork::from_http(work));
     }
 
     #[expect(
@@ -326,28 +339,90 @@ impl Scheduler<'_, '_, '_> {
         dest_reg: u32,
         result_ty: u32,
         next_pc: u32,
-        trace_args: Option<(&[u32], &[mo_heap::Value])>,
+        trace_args: Option<(&[u32], &[Value])>,
     ) {
-        if self.live_children >= MO_LIMIT_PROCESS_MAX_CHILDREN as usize || !budget.can_reserve() {
-            self.finish_http_err_recorded(
-                pid,
-                dest_reg,
-                result_ty,
-                next_pc,
-                &HttpServerErr::TooManyConnections,
-                trace_args,
-            );
-            return;
-        }
         let Some(parent_gen) = self.procs.get(&pid).map(|p| p.generation) else {
             return;
         };
-        let child_pid = self.next_pid;
-        self.next_pid += 1;
+        let remote_seed = match seed_opt {
+            None => Ok(None),
+            Some(seed) => {
+                if self.driver.active_workers() > 1 {
+                    match seed.try_into_send() {
+                        Ok(s) => Ok(Some(s)),
+                        Err(local) => Err(local),
+                    }
+                } else {
+                    Err(seed)
+                }
+            }
+        };
+        let can_queue_remote = remote_seed.is_ok() && self.try_reserve_spawn_slot();
+
+        let child_pid = self.driver.with_coord(|st, sim| {
+            if !st.procs.contains_key(&pid) {
+                return Err(None);
+            }
+            if st.live_children >= MO_LIMIT_PROCESS_MAX_CHILDREN as usize || !budget.try_reserve() {
+                return Err(Some(()));
+            }
+            let cpid = st.next_pid;
+            st.next_pid += 1;
+            st.live_children += 1;
+            if parent_gen != st.current_gen_id {
+                st.old_process_count += 1;
+            }
+            st.procs.insert(
+                cpid,
+                ProcMeta::new(
+                    parent_gen,
+                    if can_queue_remote {
+                        None
+                    } else {
+                        Some(self.worker_id)
+                    },
+                    Vec::new(),
+                    BTreeSet::new(),
+                    Some(Arc::clone(&budget)),
+                ),
+            );
+            if let Some(sim) = sim {
+                sim.log(format!("http_accept_spawn p{cpid} from=p{pid}"));
+            }
+            Ok(cpid)
+        });
+        let child_pid = match child_pid {
+            Ok(cpid) => cpid,
+            Err(None) => {
+                if can_queue_remote {
+                    self.release_spawn_slot();
+                }
+                return;
+            }
+            Err(Some(())) => {
+                if can_queue_remote {
+                    self.release_spawn_slot();
+                }
+                self.finish_http_err_recorded(
+                    pid,
+                    dest_reg,
+                    result_ty,
+                    next_pc,
+                    &HttpServerErr::TooManyConnections,
+                    trace_args,
+                );
+                return;
+            }
+        };
+
         let types = &self.file_for_gen(parent_gen).types;
         let ok_pid_ty = types.get(result_ty).cases[0].fields[0].ty;
         let parent_result = {
             let Some(proc) = self.procs.get(&pid) else {
+                if can_queue_remote {
+                    self.release_spawn_slot();
+                }
+                self.rollback_unstarted_child(pid, child_pid, None, &budget);
                 return;
             };
             let heap = proc.heap.as_heap();
@@ -357,6 +432,10 @@ impl Scheduler<'_, '_, '_> {
         let parent_val = match parent_result {
             Ok(v) => v,
             Err(_) => {
+                if can_queue_remote {
+                    self.release_spawn_slot();
+                }
+                self.rollback_unstarted_child(pid, child_pid, None, &budget);
                 self.handle_oom(pid);
                 return;
             }
@@ -374,12 +453,25 @@ impl Scheduler<'_, '_, '_> {
             );
         }
 
-        budget.reserve();
-        self.live_children += 1;
-        if parent_gen != self.code_server.current_id() {
-            self.old_process_count += 1;
-        }
         self.trace_scheduling = true;
+
+        if can_queue_remote {
+            let send_seed = match remote_seed {
+                Ok(s) => s,
+                Err(_) => unreachable!("can_queue_remote implies remote_seed is Ok"),
+            };
+            self.finish_op_ok(pid, dest_reg, next_pc, parent_val);
+            self.push_spawn_job_reserved(SpawnJob {
+                pid: child_pid,
+                generation: parent_gen,
+                child_heap_limit,
+                kind: SpawnKind::HttpExchange {
+                    accepted,
+                    seed: send_seed,
+                },
+            });
+            return;
+        }
 
         let child_limits = Limits {
             stack_size: self.root_limits.stack_size,
@@ -387,117 +479,56 @@ impl Scheduler<'_, '_, '_> {
             heap_size: child_heap_limit,
         };
         let child_heap = Heap::new_with_hash_key(child_heap_limit, self.root_hash_key);
-
-        let child_init = match seed_opt {
-            None => Err(ExitReason::OutOfMemory),
-            Some(seed) => {
-                self.init_http_child_stack(parent_gen, seed, &child_heap, child_limits, accepted)
-            }
+        let child_seed = match remote_seed {
+            Ok(None) => None,
+            Ok(Some(s)) => Some(ChildSeed::Send(s)),
+            Err(local) => Some(ChildSeed::Local(local)),
         };
-        if let SchedulerDriver::Simulated(sim) = &mut self.driver {
-            sim.log(format!("http_accept_spawn p{child_pid} from=p{pid}"));
-        }
-
+        let child_init = match child_seed {
+            None => Err(ExitReason::OutOfMemory),
+            Some(seed) => self.init_child_stack(
+                parent_gen,
+                seed,
+                &child_heap,
+                child_limits,
+                ChildArg::HttpExchange(accepted),
+            ),
+        };
         match child_init {
             Ok((stack, stack_bytes)) => {
                 self.procs.insert(
                     child_pid,
-                    ProcessVm {
+                    LocalProc {
                         generation: parent_gen,
-                        code_swap_pending: false,
                         heap: ProcHeap::Owned(child_heap),
                         limits: child_limits,
                         stack,
                         stack_bytes,
-                        state: ProcState::Runnable,
-                        owned_mailboxes: Vec::new(),
-                        trap_exits_mailboxes: Vec::new(),
-                        links: BTreeSet::new(),
-                        outgoing_monitors: BTreeSet::new(),
-                        incoming_monitors: BTreeSet::new(),
-                        stop_waiters: Vec::new(),
-                        budget: Some(budget),
+                        state: LocalProcState::Runnable,
                     },
                 );
-                self.ready_queue.push_back(child_pid);
+                self.ready.push_back(child_pid);
                 self.finish_op_ok(pid, dest_reg, next_pc, parent_val);
             }
             Err(reason) => {
-                self.procs.insert(
-                    child_pid,
-                    ProcessVm {
-                        generation: parent_gen,
-                        code_swap_pending: false,
-                        heap: ProcHeap::Owned(child_heap),
-                        limits: child_limits,
-                        stack: VmStack {
-                            frames: Vec::new(),
-                            regs: Vec::new(),
-                            states: Vec::new(),
-                            scratch_args: Vec::new(),
-                        },
-                        stack_bytes: 0,
-                        state: ProcState::Runnable,
-                        owned_mailboxes: Vec::new(),
-                        trap_exits_mailboxes: Vec::new(),
-                        links: BTreeSet::new(),
-                        outgoing_monitors: BTreeSet::new(),
-                        incoming_monitors: BTreeSet::new(),
-                        stop_waiters: Vec::new(),
-                        budget: Some(budget),
-                    },
-                );
                 self.finish_op_ok(pid, dest_reg, next_pc, parent_val);
                 self.terminate_process(child_pid, reason);
             }
         }
     }
 
-    fn init_http_child_stack(
-        &mut self,
-        parent_gen: u64,
-        seed: WorkerClosureSeed,
-        child_heap: &Heap,
-        child_limits: Limits,
-        accepted: AcceptedExchange,
-    ) -> Result<(VmStack, usize), ExitReason> {
-        let seed_fn = seed.function;
-        let img = self.code_server.image_for(parent_gen);
-        if let Some(ref cell) = img.trace {
-            let mut tr = cell.borrow_mut();
-            if let Some(ref mut entered) = tr.entered
-                && let Some(slot) = entered.get_mut(seed_fn as usize)
-            {
-                *slot = true;
-            }
+    fn require_single_worker_for_fake_http(&mut self, pid: u64) -> bool {
+        if self.worker_id != 0 || self.driver.active_workers() > 1 {
+            self.fail_bug(pid, "fake HTTP operations require single-worker execution");
+            return false;
         }
-        let fn_def = &img.file.functions[seed_fn as usize];
-        let stack_bytes = frame_size_bytes(fn_def.register_types.len());
-        if child_limits.call_depth < 1 || stack_bytes > child_limits.stack_size {
-            return Err(ExitReason::stopped("out of stack"));
-        }
-        let exchange_ty = fn_def.parameters[0].ty;
-        let exchange_val = alloc_accepted_exchange(child_heap, exchange_ty, accepted)
-            .map_err(|_| ExitReason::OutOfMemory)?;
-        let closure_val = seed
-            .restore(child_heap, &img.file.types, self.host)
-            .map_err(|err| match err {
-                SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
-                    ExitReason::OutOfMemory
-                }
-                _ => ExitReason::stopped("failed to restore HTTP handler closure"),
-            })?;
-        let mut stack =
-            VmStack::with_initial_frame(&img.file, seed_fn, vec![exchange_val], stack_bytes);
-        let env_slot = fn_def.parameters.len();
-        if env_slot < stack.regs.len() {
-            stack.regs[env_slot] = closure_val;
-            stack.states[env_slot] = RegState::Owned;
-        }
-        Ok((stack, stack_bytes))
+        true
     }
 
     fn op_http_fake_open(&mut self, pid: u64, req: ProcessOpRequest) {
+        if !self.require_single_worker_for_fake_http(pid) {
+            return;
+        }
         let timeout_us = req.args[7].as_duration();
         if timeout_us < 0 {
             self.finish_http_err(
@@ -558,6 +589,9 @@ impl Scheduler<'_, '_, '_> {
     }
 
     fn op_http_fake_ws(&mut self, pid: u64, req: ProcessOpRequest) {
+        if !self.require_single_worker_for_fake_http(pid) {
+            return;
+        }
         let timeout_us = req.args[7].as_duration();
         if timeout_us < 0 {
             self.finish_http_err(
@@ -618,6 +652,9 @@ impl Scheduler<'_, '_, '_> {
     }
 
     fn op_http_fake_body_next(&mut self, pid: u64, req: ProcessOpRequest) {
+        if !self.require_single_worker_for_fake_http(pid) {
+            return;
+        }
         let timeout_us = req.args[2].as_duration();
         if timeout_us < 0 {
             self.handle_host_error(
@@ -675,6 +712,9 @@ impl Scheduler<'_, '_, '_> {
     }
 
     fn op_http_fake_ws_recv(&mut self, pid: u64, req: ProcessOpRequest) {
+        if !self.require_single_worker_for_fake_http(pid) {
+            return;
+        }
         let timeout_us = req.args[1].as_duration();
         if timeout_us < 0 {
             self.handle_host_error(
@@ -732,8 +772,11 @@ impl Scheduler<'_, '_, '_> {
         result_ty: u32,
         next_pc: u32,
     ) {
-        let waiter_id = self.next_waiter_id;
-        self.next_waiter_id += 1;
+        let waiter_id = self.driver.with_coord(|st, _| {
+            let id = st.next_waiter_id;
+            st.next_waiter_id += 1;
+            id
+        });
         let deadline = self.driver.now_us().saturating_add(timeout_us);
         let timer_id = self.schedule_timer(
             deadline,
@@ -746,7 +789,7 @@ impl Scheduler<'_, '_, '_> {
             },
         );
         if let Some(proc) = self.procs.get_mut(&pid) {
-            proc.state = ProcState::Waiting(WaitState::HttpFake {
+            proc.state = LocalProcState::Waiting(LocalWait::HttpFake {
                 waiter_id,
                 timer_id,
                 op: Box::new(op),
@@ -766,18 +809,17 @@ impl Scheduler<'_, '_, '_> {
         let mut remaining = Vec::with_capacity(self.fake_http_waiters.len());
         let candidates = std::mem::take(&mut self.fake_http_waiters);
         for pid in candidates {
-            let is_waiting = self
-                .procs
-                .get(&pid)
-                .is_some_and(|p| matches!(p.state, ProcState::Waiting(WaitState::HttpFake { .. })));
+            let is_waiting = self.procs.get(&pid).is_some_and(|p| {
+                matches!(p.state, LocalProcState::Waiting(LocalWait::HttpFake { .. }))
+            });
             if !is_waiting {
                 continue;
             }
             let Some(proc) = self.procs.get_mut(&pid) else {
                 continue;
             };
-            let prev = std::mem::replace(&mut proc.state, ProcState::Runnable);
-            let ProcState::Waiting(WaitState::HttpFake {
+            let prev = std::mem::replace(&mut proc.state, LocalProcState::Runnable);
+            let LocalProcState::Waiting(LocalWait::HttpFake {
                 waiter_id,
                 timer_id,
                 op,
@@ -798,7 +840,7 @@ impl Scheduler<'_, '_, '_> {
                 } => match try_fake_accept(&listener) {
                     FakePoll::Pending => {
                         if let Some(p) = self.procs.get_mut(&pid) {
-                            p.state = ProcState::Waiting(WaitState::HttpFake {
+                            p.state = LocalProcState::Waiting(LocalWait::HttpFake {
                                 waiter_id,
                                 timer_id,
                                 op: Box::new(FakeHttpOp::AcceptSpawn {
@@ -844,7 +886,7 @@ impl Scheduler<'_, '_, '_> {
                     match poll {
                         FakePoll::Pending => {
                             if let Some(p) = self.procs.get_mut(&pid) {
-                                p.state = ProcState::Waiting(WaitState::HttpFake {
+                                p.state = LocalProcState::Waiting(LocalWait::HttpFake {
                                     waiter_id,
                                     timer_id,
                                     op: Box::new(FakeHttpOp::FakeOpen { waiter, result_ty }),
@@ -875,7 +917,7 @@ impl Scheduler<'_, '_, '_> {
                     match poll {
                         FakePoll::Pending => {
                             if let Some(p) = self.procs.get_mut(&pid) {
-                                p.state = ProcState::Waiting(WaitState::HttpFake {
+                                p.state = LocalProcState::Waiting(LocalWait::HttpFake {
                                     waiter_id,
                                     timer_id,
                                     op: Box::new(FakeHttpOp::FakeWs { waiter, result_ty }),
@@ -916,7 +958,7 @@ impl Scheduler<'_, '_, '_> {
                     match poll {
                         FakePoll::Pending => {
                             if let Some(p) = self.procs.get_mut(&pid) {
-                                p.state = ProcState::Waiting(WaitState::HttpFake {
+                                p.state = LocalProcState::Waiting(LocalWait::HttpFake {
                                     waiter_id,
                                     timer_id,
                                     op: Box::new(FakeHttpOp::BodyReaderNext {
@@ -951,7 +993,7 @@ impl Scheduler<'_, '_, '_> {
                     match poll {
                         FakePoll::Pending => {
                             if let Some(p) = self.procs.get_mut(&pid) {
-                                p.state = ProcState::Waiting(WaitState::HttpFake {
+                                p.state = LocalProcState::Waiting(LocalWait::HttpFake {
                                     waiter_id,
                                     timer_id,
                                     op: Box::new(FakeHttpOp::WsReceive { ws, result_ty }),
@@ -990,8 +1032,8 @@ impl Scheduler<'_, '_, '_> {
         result_ty: u32,
         next_pc: u32,
         arg_types: &[u32],
-        recorded_args: &[mo_heap::Value],
-        done: mo_host::BlockingIoDone,
+        recorded_args: &[Value],
+        done: BlockingIoDone,
     ) {
         match done.into_http_accept() {
             Ok(Ok(accepted)) => {

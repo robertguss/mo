@@ -1,14 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
-use std::sync::mpsc;
-use std::time::Instant;
 
-use mo_def::limits::{
-    MO_LIMIT_PROCESS_IO_WORKERS, MO_LIMIT_PROCESS_SIM_STEPS, MO_LIMIT_PROCESS_SIM_TRACE_EVENTS,
-};
-use mo_host::IoPool;
-
-use super::types::IoCompletion;
+use mo_def::limits::{MO_LIMIT_PROCESS_SIM_STEPS, MO_LIMIT_PROCESS_SIM_TRACE_EVENTS};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimConfig {
@@ -111,6 +104,7 @@ pub(crate) struct SimDriver {
     next_fault_index: usize,
     trace: Vec<SimTraceEvent>,
     faults: Vec<SimFaultEvent>,
+    pub(crate) code_swap_sent: HashSet<u64>,
 }
 
 impl SimDriver {
@@ -127,6 +121,7 @@ impl SimDriver {
             next_fault_index: 0,
             trace: Vec::new(),
             faults: Vec::new(),
+            code_swap_sent: HashSet::new(),
         }
     }
 
@@ -190,96 +185,5 @@ impl SimDriver {
             trace: self.trace,
             faults: self.faults,
         }
-    }
-}
-
-pub(crate) enum RealEvent {
-    Io(IoCompletion),
-    UpgradeWake,
-}
-
-pub(crate) enum SchedulerDriver {
-    Real {
-        start: Instant,
-        pool: Option<IoPool>,
-        tx: Option<mpsc::Sender<RealEvent>>,
-        rx: Option<mpsc::Receiver<RealEvent>>,
-        in_flight: usize,
-    },
-    Simulated(SimDriver),
-}
-
-impl SchedulerDriver {
-    pub(crate) fn new_real() -> Self {
-        Self::Real {
-            start: Instant::now(),
-            pool: None,
-            tx: None,
-            rx: None,
-            in_flight: 0,
-        }
-    }
-
-    pub(crate) fn ensure_real_channel(&mut self) -> Option<mpsc::Sender<RealEvent>> {
-        let Self::Real { tx, rx, .. } = self else {
-            return None;
-        };
-        if tx.is_none() {
-            let (sender, receiver) = mpsc::channel();
-            *tx = Some(sender);
-            *rx = Some(receiver);
-        }
-        tx.clone()
-    }
-
-    pub(crate) fn now_us(&self) -> u64 {
-        match self {
-            Self::Real { start, .. } => {
-                u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
-            }
-            Self::Simulated(sim) => sim.virtual_now_us,
-        }
-    }
-
-    pub(crate) fn is_simulated(&self) -> bool {
-        matches!(self, Self::Simulated(_))
-    }
-
-    pub(crate) fn in_flight_io(&self) -> usize {
-        match self {
-            Self::Real { in_flight, .. } => *in_flight,
-            Self::Simulated(_) => 0,
-        }
-    }
-
-    pub(crate) fn submit_io(&mut self, pid: u64, io_id: u64, work: mo_host::BlockingIoWork) {
-        let Self::Real {
-            pool,
-            tx,
-            rx,
-            in_flight,
-            ..
-        } = self
-        else {
-            unreachable!("submit_io only called in Real mode");
-        };
-        if tx.is_none() {
-            let (sender, receiver) = mpsc::channel();
-            *tx = Some(sender);
-            *rx = Some(receiver);
-        }
-        if pool.is_none() {
-            *pool = Some(IoPool::new(MO_LIMIT_PROCESS_IO_WORKERS as usize));
-        }
-        let Some(sender) = tx.as_ref().cloned() else {
-            return;
-        };
-        let Some(io_pool) = pool.as_mut() else {
-            return;
-        };
-        *in_flight += 1;
-        io_pool.submit_blocking(work, move |done| {
-            let _ = sender.send(RealEvent::Io(IoCompletion { pid, io_id, done }));
-        });
     }
 }

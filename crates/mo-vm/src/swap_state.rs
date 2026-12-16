@@ -589,7 +589,7 @@ pub(crate) fn verify_message_schema_equal(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
 
     use mo_bytecode::types::TypeTable;
     use mo_bytecode::{
@@ -927,7 +927,7 @@ mod tests {
                     scheduler_id: 9,
                     owner_pid: 11,
                     mailbox_id: 55,
-                    closed: Rc::new(Cell::new(false)),
+                    closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     on_drop: Rc::new(RefCell::new(Vec::new())),
                 }),
             )
@@ -1068,7 +1068,7 @@ mod tests {
                     scheduler_id: 9,
                     owner_pid: 999,
                     mailbox_id: 1,
-                    closed: Rc::new(Cell::new(false)),
+                    closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     on_drop: Rc::new(RefCell::new(Vec::new())),
                 }),
             )
