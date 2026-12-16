@@ -3,6 +3,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import os
 import pathlib
 import subprocess
 import sys
@@ -55,10 +56,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("driver", type=pathlib.Path)
     parser.add_argument("--count", type=int, default=1000)
+    parser.add_argument(
+        "--seed-start",
+        type=int,
+        default=int(os.environ.get("MO_JIT_DIFF_SEED", "0")),
+    )
     parser.add_argument("--mo", type=pathlib.Path)
     args = parser.parse_args()
     if args.count < 1:
         parser.error("--count must be positive")
+    if args.seed_start < 0:
+        parser.error("--seed-start must be non-negative")
     driver = args.driver.resolve()
     mo = args.mo.resolve() if args.mo else driver.with_name("mo")
     core_fixtures = sorted((ROOT / "tests/differential").glob("*.core"))
@@ -81,8 +89,9 @@ def main():
             path.write_text(split(seed)[0])
             return f"Core seed {seed}", core_results(driver, path)
 
+        seeds = range(args.seed_start, args.seed_start + args.count)
         with ThreadPoolExecutor(max_workers=4) as pool:
-            generated_bad = compare(pool.map(seed_result, range(args.count)), core=True)
+            generated_bad = compare(pool.map(seed_result, seeds), core=True)
             fixtures_bad = compare(
                 pool.map(lambda path: (path.name, core_results(driver, path)), core_fixtures),
                 core=True,
@@ -91,7 +100,11 @@ def main():
                 pool.map(lambda case: (case.name, golden_results(mo, case)), goldens),
                 core=False,
             )
-    print(f"VM vs JIT: {generated_bad}/{args.count} generated Core divergences")
+    seed_end = args.seed_start + args.count - 1
+    print(
+        f"VM vs JIT: {generated_bad}/{args.count} generated Core divergences "
+        f"(seeds {args.seed_start}..{seed_end})"
+    )
     print(f"VM vs JIT: {fixtures_bad}/{len(core_fixtures)} Core fixture divergences")
     print(f"VM vs JIT: {golden_bad}/{len(goldens)} runnable golden divergences")
     return int(bool(generated_bad or fixtures_bad or golden_bad))

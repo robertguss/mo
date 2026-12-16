@@ -1,0 +1,57 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: rust, static, and targeted drivers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      CI: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install system tools (bison, python3, gcc for Bison grammar & tree-sitter)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y build-essential python3 bison
+
+      - name: Install Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl -sSfL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component rustfmt,clippy
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          else
+            rustup component add rustfmt clippy
+          fi
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run rust and static groups
+        run: bash ci/check.sh rust static
+
+      - name: Run targeted drivers and repository tools smoke
+        run: |
+          python3 ci/check_errors.py target/release/mo
+          python3 ci/check_golden.py target/release/mo
+          python3 ci/check_lib.py target/release/mo --seconds 2
+          python3 ci/check_cli.py target/release/mo
+          python3 ci/check_tools.py target/release/mo --no-hidden

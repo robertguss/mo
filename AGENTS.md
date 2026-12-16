@@ -93,12 +93,18 @@ A PR that changes a Mo program under `lib/`, `examples/` or `services/task-queue
 `target/release/mo test` on each changed program and puts its last line in the PR body. For the task
 queue the program is `services/task-queue/queue-tests.mo`.
 
-The `nightly` GitHub Actions workflow checks `main` daily at 07:17 UTC and on manual dispatch,
-never on pull requests or pushes. It runs `rust`, `static`, `drivers`, `bench`, `lean`, and
-`models` with `CI=1` in parallel jobs, plus a 1,000-seed VM-vs-JIT differential check
-(`ci/check_jit_differential.py target/release/mo-fe`) and a rotating 1,000-seed Rust-VM-vs-Lean
-Core differential check (`ci/check_core_differential.py target/release/mo-fe`).
-A red nightly is the next PR, before any feature.
+The `ci` GitHub Actions workflow (`.github/workflows/ci.yml`) runs on every pull request and push
+to `main` with `CI=1`: `bash ci/check.sh rust static` plus targeted `drivers` and tools smoke
+(`ci/check_errors.py`, `ci/check_golden.py`, `ci/check_lib.py --seconds 2`, `ci/check_cli.py`,
+`ci/check_tools.py --no-hidden`).
+
+The `nightly` GitHub Actions workflow (`.github/workflows/nightly.yml`) checks `main` daily at
+07:17 UTC and on manual dispatch. It runs `rust` (with `MO_FUZZ_SCALE=10`), `static`, `drivers`,
+`bench`, `lean`, and `models` with `CI=1` in parallel jobs, plus a rotating 1,000-seed VM-vs-JIT
+differential check (`ci/check_jit_differential.py target/release/mo-fe --count 1000 --seed-start ...`)
+and a rotating 1,000-seed Rust-VM-vs-Lean Core differential check
+(`ci/check_core_differential.py target/release/mo-fe`). A red nightly is the next PR, before any
+feature.
 
 `main` requires no status check (only force-pushes are blocked). A PR gets one review and merges
 when Robert says so; he lets agents merge routine Markdown-only doc PRs (never

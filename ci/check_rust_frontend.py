@@ -1151,6 +1151,11 @@ def main() -> None:
         help="Run only workspace lint/safety policy audit and binary linkage check",
     )
     parser.add_argument(
+        "--grammar-only",
+        action="store_true",
+        help="Run only Bison vs mo-syntax grammar corpus parity (requires Bison)",
+    )
+    parser.add_argument(
         "--lean-only",
         action="store_true",
         help="Run only Lean MoCore differential parity checks (fixtures, Core checker, generated Core, lowering)",
@@ -1195,6 +1200,17 @@ def main() -> None:
         lowered, _, _, _, _ = check_rust_lowering_and_lean_parity(None, mo_fe, None, args.jobs)
         print(f"Rust frontend: {runs} Core fixtures, {seeds} seeds, {verdicts} verdicts, "
               f"{generated} generated programs, {grammar} grammar fixtures, {lowered} lowered programs passed")
+        return
+
+    if args.grammar_only:
+        mo_fe = find_or_build_mo_fe(args.mo_fe, args.skip_build)
+        mo_grammar = find_or_build_mo_grammar(args.mo_grammar, args.skip_build, require_bison=True)
+        gram_n, gram_good, gram_bad = check_grammar_corpus_parity(mo_fe, mo_grammar)
+        print(
+            f"Grammar corpus parity: {gram_n} grammar fixtures "
+            f"({gram_good} good, {gram_bad} bad) matched Bison; "
+            f"{time.monotonic() - started:.2f}s"
+        )
         return
 
     crates_n, entries_n = check_workspace_lint_policy()

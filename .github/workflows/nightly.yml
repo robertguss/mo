@@ -24,6 +24,7 @@ jobs:
         include:
           - name: rust and static
             groups: rust static
+            fuzz_scale: '10'
           - name: drivers
             groups: drivers
           - name: bench
@@ -81,11 +82,16 @@ jobs:
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  build/models/tla2tools.jar" | sha256sum -c -
 
       - name: Run the checks
+        env:
+          MO_FUZZ_SCALE: ${{ matrix.fuzz_scale || '1' }}
         run: bash ci/check.sh ${{ matrix.groups }}
 
       - name: Compare VM and Cranelift JIT on Core and runnable goldens
         if: matrix.groups == 'drivers'
-        run: python3 ci/check_jit_differential.py target/release/mo-fe --count 1000
+        run: |
+          day=$(( $(date -u +%s) / 86400 ))
+          export MO_JIT_DIFF_SEED=$(( day * 1000 ))
+          python3 ci/check_jit_differential.py target/release/mo-fe --count 1000 --seed-start "$MO_JIT_DIFF_SEED"
 
       - name: Compare a fresh Core differential seed range against Lean
         if: matrix.lean
