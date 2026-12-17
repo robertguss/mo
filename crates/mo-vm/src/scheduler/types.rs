@@ -1,14 +1,14 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::time::Instant;
 
 use mo_bytecode::Capability;
 use mo_def::HostOpId;
 use mo_def::limits::{MO_LIMIT_DEFECT_TEXT_SIZE, MO_LIMIT_PROCESS_MAX_CHILDREN};
-use mo_heap::{Heap, HeapError, Value};
+use mo_heap::{BudgetLease, ChargedBytes, Heap, HeapBudget, HeapError, Value};
 use mo_host::http_server::AcceptedExchange;
 use mo_host::{BlockingIoDone, PendingBlockingIo};
 
@@ -291,12 +291,27 @@ pub(crate) struct BlockingIoSuspend {
     pub(crate) next_pc: u32,
 }
 
+pub(crate) struct SimCallSuspend {
+    pub(crate) target: crate::simulation::AsyncSimTarget,
+    pub(crate) descriptor: u32,
+    pub(crate) tool: u32,
+    pub(crate) tool_name: String,
+    pub(crate) encoded_args: Vec<Vec<u8>>,
+    pub(crate) dest_reg: u32,
+    pub(crate) result_ty: u32,
+    pub(crate) next_pc: u32,
+    pub(crate) record_boundary: bool,
+    pub(crate) arg_types: Vec<u32>,
+    pub(crate) recorded_args: Vec<Value>,
+}
+
 pub(crate) enum StepOutcome {
     Done(ControlledOutcome),
     Yielded,
     ProcessOp(ProcessOpRequest),
     ClockSleep(ClockSleepRequest),
     BlockingIo(BlockingIoSuspend),
+    SimCall(SimCallSuspend),
 }
 
 pub(crate) struct IoCompletion {
@@ -305,23 +320,100 @@ pub(crate) struct IoCompletion {
     pub(crate) done: BlockingIoDone,
 }
 
+pub(crate) struct SimCompletion {
+    pub(crate) pid: u64,
+    pub(crate) call_id: u64,
+    pub(crate) reply: crate::simulation::ActorCallReply,
+}
+
+pub(crate) struct SimFlightToken {
+    counter: Arc<AtomicUsize>,
+    released: AtomicBool,
+}
+
+impl SimFlightToken {
+    pub(crate) fn acquire(counter: &Arc<AtomicUsize>) -> Arc<Self> {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Arc::new(Self {
+            counter: Arc::clone(counter),
+            released: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn release(&self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            self.counter.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+pub(crate) struct ChargedExitReason {
+    pub(crate) reason: ExitReason,
+    lease: Option<BudgetLease>,
+}
+
+impl ChargedExitReason {
+    pub(crate) fn charge(budget: &HeapBudget, reason: ExitReason) -> Self {
+        match reason {
+            ExitReason::Stopped(msg) if !msg.is_empty() => {
+                match BudgetLease::acquire(budget, msg.len()) {
+                    Ok(lease) => Self {
+                        reason: ExitReason::Stopped(msg),
+                        lease: Some(lease),
+                    },
+                    Err(_) => Self {
+                        reason: ExitReason::Stopped(String::new()),
+                        lease: None,
+                    },
+                }
+            }
+            other => Self {
+                reason: other,
+                lease: None,
+            },
+        }
+    }
+
+    pub(crate) fn charged_bytes(&self) -> usize {
+        self.lease.as_ref().map_or(0, BudgetLease::bytes)
+    }
+}
+
 pub(crate) enum SignalKind {
     Down {
         monitor_id: u64,
         target_pid: u64,
-        reason: ExitReason,
+        reason: ChargedExitReason,
     },
     Exit {
         from_pid: u64,
-        reason: ExitReason,
+        reason: ChargedExitReason,
     },
     CodeSwap,
 }
 
-#[derive(Clone)]
 pub(crate) enum MessageEncoding {
-    SameGen(Vec<u8>),
-    CrossGen(Vec<u8>),
+    SameGen(ChargedBytes),
+    CrossGen(ChargedBytes),
+}
+
+impl MessageEncoding {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::SameGen(b) | Self::CrossGen(b) => b.as_slice(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub(crate) fn try_clone(&self) -> Result<Self, HeapError> {
+        match self {
+            Self::SameGen(b) => b.try_clone().map(Self::SameGen),
+            Self::CrossGen(b) => b.try_clone().map(Self::CrossGen),
+        }
+    }
 }
 
 pub(crate) enum MailboxEntry {
@@ -492,6 +584,7 @@ pub(crate) enum WorkerEvent {
     },
     WorkExhausted,
     IoComplete(IoCompletion),
+    SimComplete(SimCompletion),
     SyncCodeServer,
     ReclaimOld,
     FlushAndAck {
@@ -515,6 +608,7 @@ pub(crate) struct SpawnJob {
     pub(crate) pid: u64,
     pub(crate) generation: u64,
     pub(crate) child_heap_limit: usize,
+    pub(crate) seed_lease: Option<BudgetLease>,
     pub(crate) kind: SpawnKind,
 }
 
@@ -570,6 +664,10 @@ pub(crate) enum TimerEvent {
         next_pc: u32,
         arg_types: Vec<u32>,
         recorded_args: Vec<Value>,
+    },
+    SimCallTimeout {
+        pid: u64,
+        call_id: u64,
     },
 }
 
@@ -642,6 +740,21 @@ pub(crate) enum LocalWait {
         op: Box<FakeHttpOp>,
         dest_reg: u32,
         next_pc: u32,
+    },
+    SimCall {
+        call_id: u64,
+        timer_id: u64,
+        cancel: Arc<AtomicBool>,
+        flight: Arc<SimFlightToken>,
+        descriptor: u32,
+        tool: u32,
+        tool_name: String,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+        record_boundary: bool,
+        arg_types: Vec<u32>,
+        recorded_args: Vec<Value>,
     },
 }
 

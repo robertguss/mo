@@ -9,7 +9,9 @@ use mo_host::{BlockingIoWork, IoPool};
 
 use super::coord::CoordState;
 use super::sim::SimDriver;
-use super::types::{IoCompletion, MAX_PENDING_SPAWNS, SpawnJob, WorkerEvent};
+use super::types::{
+    IoCompletion, MAX_PENDING_SPAWNS, SimCompletion, SimFlightToken, SpawnJob, WorkerEvent,
+};
 
 struct WakeState {
     events: VecDeque<WorkerEvent>,
@@ -159,6 +161,52 @@ pub(crate) enum WorkSliceReserve {
     Exhausted,
 }
 
+struct SimReplyBridge {
+    worker_id: usize,
+    pid: u64,
+    call_id: u64,
+    cancel: Arc<AtomicBool>,
+    flight: Arc<SimFlightToken>,
+    wakes: Arc<Vec<WorkerWake>>,
+    pending_events: Arc<AtomicUsize>,
+    sent: bool,
+}
+
+impl SimReplyBridge {
+    fn deliver(mut self, reply: crate::simulation::ActorCallReply) {
+        self.sent = true;
+        self.pending_events.fetch_add(1, Ordering::AcqRel);
+        self.wakes[self.worker_id].push(WorkerEvent::SimComplete(SimCompletion {
+            pid: self.pid,
+            call_id: self.call_id,
+            reply,
+        }));
+        self.flight.release();
+    }
+}
+
+impl Drop for SimReplyBridge {
+    fn drop(&mut self) {
+        if self.sent {
+            return;
+        }
+        if !self.cancel.load(Ordering::Acquire) {
+            self.pending_events.fetch_add(1, Ordering::AcqRel);
+            self.wakes[self.worker_id].push(WorkerEvent::SimComplete(SimCompletion {
+                pid: self.pid,
+                call_id: self.call_id,
+                reply: crate::simulation::ActorCallReply::Down,
+            }));
+        } else {
+            self.wakes[self.worker_id].nudge();
+            if self.worker_id != 0 {
+                self.wakes[0].nudge();
+            }
+        }
+        self.flight.release();
+    }
+}
+
 pub(crate) struct RealHub {
     pub(crate) max_workers: usize,
     pub(crate) active_workers: AtomicUsize,
@@ -177,7 +225,8 @@ pub(crate) struct RealHub {
     pub(crate) next_timer_id: AtomicU64,
     pub(crate) total_timers: AtomicUsize,
     pub(crate) next_io_id: AtomicU64,
-    pub(crate) total_in_flight_io: AtomicUsize,
+    pub(crate) total_in_flight_io: Arc<AtomicUsize>,
+    pub(crate) actor_call_timeout: Duration,
     pub(crate) idle_mask: AtomicU64,
     pub(crate) shutdown: AtomicBool,
     pub(crate) cancel: Arc<AtomicBool>,
@@ -192,6 +241,7 @@ impl RealHub {
         max_workers: usize,
         work_remaining: Option<u64>,
         coord: CoordState,
+        actor_call_timeout: Duration,
     ) -> Arc<Self> {
         let slots = max_workers.max(1);
         let mut spawn_deques = Vec::with_capacity(slots);
@@ -218,7 +268,8 @@ impl RealHub {
             next_timer_id: AtomicU64::new(1),
             total_timers: AtomicUsize::new(0),
             next_io_id: AtomicU64::new(1),
-            total_in_flight_io: AtomicUsize::new(0),
+            total_in_flight_io: Arc::new(AtomicUsize::new(0)),
+            actor_call_timeout,
             idle_mask: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -340,6 +391,41 @@ impl RealHub {
             pending_events.fetch_add(1, Ordering::AcqRel);
             wakes[worker_id].push(WorkerEvent::IoComplete(IoCompletion { pid, io_id, done }));
         });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "async actor call dispatch binds worker, caller pid, call id, cancellation, flight token, and target"
+    )]
+    pub(crate) fn submit_sim_call(
+        &self,
+        worker_id: usize,
+        pid: u64,
+        call_id: u64,
+        cancel: Arc<AtomicBool>,
+        flight: Arc<SimFlightToken>,
+        target: crate::simulation::AsyncSimTarget,
+        tool: u32,
+        tool_name: &str,
+        encoded_args: Vec<Vec<u8>>,
+    ) {
+        let bridge = SimReplyBridge {
+            worker_id,
+            pid,
+            call_id,
+            cancel: Arc::clone(&cancel),
+            flight,
+            wakes: Arc::clone(&self.wakes),
+            pending_events: Arc::clone(&self.pending_events),
+            sent: false,
+        };
+        target.call_async(
+            tool,
+            tool_name,
+            encoded_args,
+            cancel,
+            Box::new(move |reply| bridge.deliver(reply)),
+        );
     }
 
     pub(crate) fn reserve_work_slice(&self, cap: u64) -> WorkSliceReserve {

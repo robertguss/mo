@@ -21,6 +21,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 pub use coverage::{CoverageCollector, FunctionCoverage};
 pub use engine::{Engine, EngineError};
@@ -28,8 +29,8 @@ pub use scheduler::{
     SimConfig, SimFaultEvent, SimReport, SimTraceEvent, make_simulated_processes_capability,
 };
 pub use simulation::{
-    ActorBackend, ActorCallReply, ActorInspectInfo, ExportedActorState, SharedActorRuntime,
-    inspect_actor_state,
+    ActorBackend, ActorCallReply, ActorInspectInfo, ActorReplySink, ExportedActorState,
+    SharedActorRuntime, inspect_actor_state,
 };
 pub use upgrade_bridge::{
     CodeUpgradeHandle, CodeUpgradeReceiver, DrainOutcome, PendingActivateHandle,
@@ -37,7 +38,9 @@ pub use upgrade_bridge::{
 };
 
 use crate::decode::DecodedCache;
-use crate::scheduler::{BlockingIoSuspend, ClockSleepRequest, ProcessOpRequest, StepOutcome};
+use crate::scheduler::{
+    BlockingIoSuspend, ClockSleepRequest, ProcessOpRequest, SimCallSuspend, StepOutcome,
+};
 use mo_bytecode::{
     AnchorExpectation, BytecodeFile, Capability, CaseShape, ConstantValue, FunctionKind,
     LayoutKind, ParamOwnership, TypeKind, VerifiedBytecode,
@@ -610,6 +613,7 @@ pub struct UpgradableMainConfig {
     pub external_actors: HashMap<u32, Arc<dyn ActorBackend>>,
     pub limits: Limits,
     pub scheduler_workers: usize,
+    pub actor_call_timeout: Option<Duration>,
 }
 
 pub(crate) fn build_main_entry_stack(
@@ -809,6 +813,7 @@ fn run_init_function(
         reductions_left: None,
         can_suspend: false,
         offload_blocking_io: false,
+        offload_sim_calls: false,
         keep_running: None,
         trace: image.trace.as_ref(),
         observer: None,
@@ -848,6 +853,7 @@ pub struct Process<'a> {
     last_sim_report: Option<SimReport>,
     external_actors: HashMap<u32, Arc<dyn ActorBackend>>,
     scheduler_workers: usize,
+    actor_call_timeout: Option<Duration>,
 }
 
 impl<'a> Process<'a> {
@@ -862,7 +868,12 @@ impl<'a> Process<'a> {
             last_sim_report: None,
             external_actors: HashMap::new(),
             scheduler_workers: 1,
+            actor_call_timeout: None,
         }
+    }
+
+    pub fn set_actor_call_timeout(&mut self, timeout: Duration) {
+        self.actor_call_timeout = Some(timeout);
     }
 
     pub fn set_engine(&mut self, engine: Engine) -> Result<(), EngineError> {
@@ -1135,6 +1146,7 @@ impl<'a> Process<'a> {
             keep_running,
             upgrade_rx,
             scheduler_workers: cfg.scheduler_workers.max(1),
+            actor_call_timeout: cfg.actor_call_timeout,
         });
         outcome
     }
@@ -1245,6 +1257,7 @@ impl<'a> Process<'a> {
             observer: observer.as_deref_mut(),
             sim_config: self.sim_config.clone(),
             scheduler_workers: self.scheduler_workers,
+            actor_call_timeout: self.actor_call_timeout,
         });
         self.last_sim_report = sim_report;
         if let Some(obs) = observer {
@@ -1444,6 +1457,7 @@ impl<'a> Process<'a> {
             reductions_left: None,
             can_suspend: false,
             offload_blocking_io: false,
+            offload_sim_calls: false,
             keep_running: None,
             trace: None,
             observer: None,
@@ -1629,6 +1643,7 @@ pub(crate) struct ExecCtx<'a, 'k, 'f> {
     pub(crate) reductions_left: Option<u64>,
     pub(crate) can_suspend: bool,
     pub(crate) offload_blocking_io: bool,
+    pub(crate) offload_sim_calls: bool,
     pub(crate) keep_running: Option<&'k mut (dyn FnMut() -> bool + 'f)>,
     pub(crate) trace: Option<&'a RefCell<VmTrace>>,
     pub(crate) observer: Option<&'a mut CallObserver>,
@@ -1841,7 +1856,8 @@ impl ExecCtx<'_, '_, '_> {
             StepOutcome::Yielded
             | StepOutcome::ProcessOp(_)
             | StepOutcome::ClockSleep(_)
-            | StepOutcome::BlockingIo(_) => ControlledOutcome::Stopped(self.build_defect(
+            | StepOutcome::BlockingIo(_)
+            | StepOutcome::SimCall(_) => ControlledOutcome::Stopped(self.build_defect(
                 "process operations require a running process scheduler".to_string(),
                 None,
                 0,
@@ -2714,7 +2730,7 @@ impl ExecCtx<'_, '_, '_> {
                             result_ty,
                             args: &self.stack.scratch_args,
                             arg_types: &arg_types,
-                            heap_limit: self.limits.heap_size,
+                            heap_budget: self.heap.budget().clone(),
                             cancel: Arc::clone(&cancel),
                         },
                     );
@@ -2792,6 +2808,47 @@ impl ExecCtx<'_, '_, '_> {
                         result_ty,
                     )
                 } else {
+                    if self.can_suspend && self.offload_sim_calls {
+                        match simulation::prepare_async_sim_send(
+                            self.file,
+                            sim_op,
+                            descriptor,
+                            tool,
+                            &self.stack.scratch_args,
+                        ) {
+                            Ok(Some(prepared)) => {
+                                let (arg_types, recorded_args) =
+                                    if record_boundary && self.host.trace_recorder().is_some() {
+                                        let mut arg_types = Vec::with_capacity(arg_regs.len());
+                                        for &reg in arg_regs {
+                                            arg_types.push(fn_def.register_types[reg as usize]);
+                                        }
+                                        (arg_types, self.stack.scratch_args.clone())
+                                    } else {
+                                        (Vec::new(), Vec::new())
+                                    };
+                                self.stack.scratch_args.clear();
+                                return Some(StepOutcome::SimCall(SimCallSuspend {
+                                    target: prepared.target,
+                                    descriptor,
+                                    tool,
+                                    tool_name: prepared.tool_name,
+                                    encoded_args: prepared.encoded_args,
+                                    dest_reg: a[0],
+                                    result_ty,
+                                    next_pc,
+                                    record_boundary,
+                                    arg_types,
+                                    recorded_args,
+                                }));
+                            }
+                            Ok(None) => {}
+                            Err(report) => {
+                                self.stack.scratch_args.clear();
+                                return Some(self.stop(report, None, 0, None));
+                            }
+                        }
+                    }
                     let prog = simulation::ProgramView {
                         #[cfg(feature = "jit")]
                         native: self.native,
@@ -3603,6 +3660,7 @@ mod tests {
             reductions_left: Some(17),
             can_suspend: true,
             offload_blocking_io: false,
+            offload_sim_calls: false,
             keep_running: None,
             trace: None,
             observer: None,

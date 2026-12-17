@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
 
 use mo_bytecode::{BytecodeFile, Capability};
 use mo_def::limits::{
-    MO_DEFAULT_STACK_SIZE, MO_LIMIT_PROCESS_REDUCTIONS, MO_LIMIT_PROCESS_SIM_STEPS,
+    MO_DEFAULT_STACK_SIZE, MO_LIMIT_ACTOR_CALL_TIMEOUT_MS, MO_LIMIT_PROCESS_REDUCTIONS,
+    MO_LIMIT_PROCESS_SIM_STEPS,
 };
-use mo_heap::{Heap, HeapObj, Value};
+use mo_heap::{Heap, HeapBudget, HeapObj, Value};
 use mo_host::trace::{TRACE_WAKE_STEP, TRACE_WAKE_TIMER};
 use mo_host::{BlockingIoWork, HostContext, WorkerHost};
 
@@ -35,8 +36,8 @@ use crate::{
 pub use sim::{SimConfig, SimFaultEvent, SimReport, SimTraceEvent};
 pub use types::make_simulated_processes_capability;
 pub(crate) use types::{
-    BlockingIoSuspend, ClockSleepRequest, ProcessOpRequest, ProcessesCap, StepOutcome,
-    is_process_host_op, make_real_processes_capability,
+    BlockingIoSuspend, ClockSleepRequest, ProcessOpRequest, ProcessesCap, SimCallSuspend,
+    StepOutcome, is_process_host_op, make_real_processes_capability,
 };
 
 use coord::CoordState;
@@ -75,6 +76,7 @@ pub(crate) struct WorkerRuntime<'a, 'k, 'f> {
     pub(crate) upgrade_rx: Option<CodeUpgradeReceiver>,
     pub(crate) host: &'a mut HostContext,
     pub(crate) root_limits: Limits,
+    pub(crate) root_budget: HeapBudget,
     pub(crate) root_hash_key: [u64; 2],
     pub(crate) keep_running: Option<&'k mut (dyn FnMut() -> bool + 'f)>,
     pub(crate) observer: Option<&'a mut CallObserver>,
@@ -107,6 +109,7 @@ pub(crate) struct RunRootRequest<'a, 'k, 'f> {
     pub(crate) observer: Option<&'a mut CallObserver>,
     pub(crate) sim_config: Option<SimConfig>,
     pub(crate) scheduler_workers: usize,
+    pub(crate) actor_call_timeout: Option<Duration>,
 }
 
 pub(crate) struct RunRootUpgradableRequest<'a, 'k, 'f> {
@@ -119,6 +122,7 @@ pub(crate) struct RunRootUpgradableRequest<'a, 'k, 'f> {
     pub(crate) keep_running: Option<&'k mut (dyn FnMut() -> bool + 'f)>,
     pub(crate) upgrade_rx: CodeUpgradeReceiver,
     pub(crate) scheduler_workers: usize,
+    pub(crate) actor_call_timeout: Option<Duration>,
 }
 
 pub(crate) fn run_root_upgradable(
@@ -209,6 +213,7 @@ pub(crate) fn run_rewind(rreq: RunRewindRequest<'_>) -> RewindRun {
         observer: None,
         sim_config: None,
         scheduler_workers: 1,
+        actor_call_timeout: None,
     };
     let target = RewindTarget {
         step: target_step,
@@ -310,8 +315,10 @@ impl<'a, 'k, 'f> WorkerRuntime<'a, 'k, 'f> {
             observer,
             sim_config,
             scheduler_workers,
+            actor_call_timeout,
         } = req;
         let scheduler_id = NEXT_SCHEDULER_ID.fetch_add(1, Ordering::Relaxed);
+        let root_budget = root_heap.budget().clone();
         let root_hash_key = root_heap.hash_key();
         let forced_sim = sim_config.is_some();
         let allow_multi = !forced_sim
@@ -324,10 +331,12 @@ impl<'a, 'k, 'f> WorkerRuntime<'a, 'k, 'f> {
         } else {
             1
         };
-        let coord = CoordState::new(1, max_workers);
+        let timeout = actor_call_timeout
+            .unwrap_or_else(|| Duration::from_millis(MO_LIMIT_ACTOR_CALL_TIMEOUT_MS));
+        let coord = CoordState::new(1, max_workers, root_budget.clone());
         let driver = match sim_config {
             Some(cfg) => ExecDriver::new_sim(coord, SimDriver::with_config(cfg), work_remaining),
-            None => ExecDriver::new_real(RealHub::new(max_workers, work_remaining, coord)),
+            None => ExecDriver::new_real(RealHub::new(max_workers, work_remaining, coord, timeout)),
         };
         let mut procs = HashMap::new();
         procs.insert(
@@ -351,6 +360,7 @@ impl<'a, 'k, 'f> WorkerRuntime<'a, 'k, 'f> {
             upgrade_rx: None,
             host,
             root_limits: limits,
+            root_budget,
             root_hash_key,
             keep_running,
             observer,
@@ -382,8 +392,10 @@ impl<'a, 'k, 'f> WorkerRuntime<'a, 'k, 'f> {
             keep_running,
             upgrade_rx,
             scheduler_workers,
+            actor_call_timeout,
         } = req;
         let scheduler_id = NEXT_SCHEDULER_ID.fetch_add(1, Ordering::Relaxed);
+        let root_budget = root_heap.budget().clone();
         let root_hash_key = root_heap.hash_key();
         let cur_gen_id = code_server.current_id();
         let engine = code_server.current().image().engine();
@@ -393,8 +405,10 @@ impl<'a, 'k, 'f> WorkerRuntime<'a, 'k, 'f> {
         } else {
             1
         };
-        let coord = CoordState::new(cur_gen_id, max_workers);
-        let hub = RealHub::new(max_workers, None, coord);
+        let timeout = actor_call_timeout
+            .unwrap_or_else(|| Duration::from_millis(MO_LIMIT_ACTOR_CALL_TIMEOUT_MS));
+        let coord = CoordState::new(cur_gen_id, max_workers, root_budget.clone());
+        let hub = RealHub::new(max_workers, None, coord, timeout);
         let wakes_for_upgrade = Arc::clone(&hub.wakes);
         upgrade_rx.wake.set_waker(move || {
             wakes_for_upgrade[0].nudge();
@@ -421,6 +435,7 @@ impl<'a, 'k, 'f> WorkerRuntime<'a, 'k, 'f> {
             upgrade_rx: Some(upgrade_rx),
             host,
             root_limits: limits,
+            root_budget,
             root_hash_key,
             keep_running,
             observer: None,
@@ -499,6 +514,7 @@ impl<'a, 'k, 'f> WorkerRuntime<'a, 'k, 'f> {
             let cur_s = Arc::clone(&shared_cur);
             let old_s = shared_old.clone();
             let limits = self.root_limits;
+            let root_budget = self.root_budget.clone();
             let root_hash_key = self.root_hash_key;
             let scheduler_id = self.scheduler_id;
             let engine = self.engine;
@@ -523,6 +539,7 @@ impl<'a, 'k, 'f> WorkerRuntime<'a, 'k, 'f> {
                         cur_s,
                         old_s,
                         limits,
+                        root_budget,
                         root_hash_key,
                     );
                 }) {
@@ -979,7 +996,9 @@ impl<'a, 'k, 'f> WorkerRuntime<'a, 'k, 'f> {
         let active_main = self.active_main_pid;
         if let Some(root) = self.procs.get(&active_main)
             && let LocalProcState::Waiting(
-                LocalWait::HostIo { cancel, .. } | LocalWait::HttpAccept { cancel, .. },
+                LocalWait::HostIo { cancel, .. }
+                | LocalWait::HttpAccept { cancel, .. }
+                | LocalWait::SimCall { cancel, .. },
             ) = &root.state
         {
             cancel.store(true, Ordering::Release);
@@ -995,7 +1014,9 @@ impl<'a, 'k, 'f> WorkerRuntime<'a, 'k, 'f> {
         for &pid in &child_pids {
             if let Some(proc) = self.procs.get(&pid)
                 && let LocalProcState::Waiting(
-                    LocalWait::HostIo { cancel, .. } | LocalWait::HttpAccept { cancel, .. },
+                    LocalWait::HostIo { cancel, .. }
+                    | LocalWait::HttpAccept { cancel, .. }
+                    | LocalWait::SimCall { cancel, .. },
                 ) = &proc.state
             {
                 cancel.store(true, Ordering::Release);
@@ -1177,8 +1198,10 @@ impl<'a, 'k, 'f> WorkerRuntime<'a, 'k, 'f> {
         } else {
             Some(MO_LIMIT_PROCESS_REDUCTIONS)
         };
-        let offload_io = (live_children > 0 || total_procs > 1 || active_workers > 1)
-            && !self.driver.is_simulated();
+        let is_simulated = self.driver.is_simulated();
+        let offload_io =
+            (live_children > 0 || total_procs > 1 || active_workers > 1) && !is_simulated;
+        let offload_sim = !is_simulated;
 
         let (slice_work, held_real_work) = match &mut self.driver {
             ExecDriver::Sim(state) => (state.work_remaining, false),
@@ -1214,8 +1237,6 @@ impl<'a, 'k, 'f> WorkerRuntime<'a, 'k, 'f> {
         } else {
             0
         };
-        #[cfg(feature = "jit")]
-        let is_simulated = self.driver.is_simulated();
 
         let (step_outcome, executed, work_left, captured) = {
             let img = self.code_server.image_for(proc.generation);
@@ -1245,6 +1266,7 @@ impl<'a, 'k, 'f> WorkerRuntime<'a, 'k, 'f> {
                 reductions_left: reductions,
                 can_suspend: true,
                 offload_blocking_io: offload_io,
+                offload_sim_calls: offload_sim,
                 keep_running: if self.worker_id == 0 {
                     self.keep_running.as_deref_mut()
                 } else {
@@ -1317,6 +1339,9 @@ impl<'a, 'k, 'f> WorkerRuntime<'a, 'k, 'f> {
             StepOutcome::BlockingIo(suspend) => {
                 self.handle_blocking_io(pid, suspend);
             }
+            StepOutcome::SimCall(suspend) => {
+                self.handle_sim_call(pid, suspend);
+            }
             StepOutcome::Done(outcome) => {
                 self.handle_process_done(pid, outcome, work_exhausted);
             }
@@ -1382,6 +1407,7 @@ fn run_remote_worker(
     cur_s: Arc<SharedCodeGen>,
     old_s: Option<Arc<SharedCodeGen>>,
     limits: Limits,
+    root_budget: HeapBudget,
     root_hash_key: [u64; 2],
 ) {
     let finish_worker = |h: &RealHub, already_idle: bool| {
@@ -1422,6 +1448,7 @@ fn run_remote_worker(
         upgrade_rx: None,
         host: &mut worker_host_ctx,
         root_limits: limits,
+        root_budget,
         root_hash_key,
         keep_running: None,
         observer: None,

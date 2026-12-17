@@ -7,7 +7,7 @@ use std::time::Duration;
 use mo_bytecode::Capability;
 use mo_def::HostOpId;
 use mo_def::limits::MO_LIMIT_PROCESS_MAX_CHILDREN;
-use mo_heap::{Heap, Value};
+use mo_heap::{BudgetLease, Heap, Value};
 use mo_host::http_server::{
     AcceptedExchange, FakePoll, HttpServerErr, is_fake_listener, make_http_err,
     poll_fake_body_reader, poll_fake_open, poll_fake_ws, poll_fake_ws_receive, prepare_real_accept,
@@ -460,15 +460,22 @@ impl WorkerRuntime<'_, '_, '_> {
                 Ok(s) => s,
                 Err(_) => unreachable!("can_queue_remote implies remote_seed is Ok"),
             };
+            let (seed, seed_lease) = match send_seed {
+                Some(s) if s.estimated_bytes > 0 => {
+                    match BudgetLease::acquire(&self.root_budget, s.estimated_bytes) {
+                        Ok(lease) => (Some(s), Some(lease)),
+                        Err(_) => (None, None),
+                    }
+                }
+                other => (other, None),
+            };
             self.finish_op_ok(pid, dest_reg, next_pc, parent_val);
             self.push_spawn_job_reserved(SpawnJob {
                 pid: child_pid,
                 generation: parent_gen,
                 child_heap_limit,
-                kind: SpawnKind::HttpExchange {
-                    accepted,
-                    seed: send_seed,
-                },
+                seed_lease,
+                kind: SpawnKind::HttpExchange { accepted, seed },
             });
             return;
         }
@@ -478,7 +485,10 @@ impl WorkerRuntime<'_, '_, '_> {
             call_depth: self.root_limits.call_depth,
             heap_size: child_heap_limit,
         };
-        let child_heap = Heap::new_with_hash_key(child_heap_limit, self.root_hash_key);
+        let child_heap = Heap::with_budget_and_hash_key(
+            self.root_budget.child(child_heap_limit),
+            self.root_hash_key,
+        );
         let child_seed = match remote_seed {
             Ok(None) => None,
             Ok(Some(s)) => Some(ChildSeed::Send(s)),

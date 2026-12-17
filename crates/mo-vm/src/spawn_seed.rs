@@ -102,6 +102,7 @@ pub(crate) struct WorkerClosureSeed {
     pub(crate) layout: u32,
     pub(crate) function: u32,
     pub(crate) captures: Vec<SpawnSeed>,
+    pub(crate) estimated_bytes: usize,
 }
 
 struct SnapshotBudget {
@@ -173,6 +174,7 @@ impl WorkerClosureSeed {
             layout: *layout,
             function: *function,
             captures: seeded,
+            estimated_bytes: budget.bytes,
         })
     }
 
@@ -784,6 +786,7 @@ pub(crate) struct SendWorkerClosureSeed {
     pub(crate) layout: u32,
     pub(crate) function: u32,
     pub(crate) captures: Vec<SendSpawnSeed>,
+    pub(crate) estimated_bytes: usize,
 }
 
 impl WorkerClosureSeed {
@@ -793,11 +796,13 @@ impl WorkerClosureSeed {
                 layout: self.layout,
                 function: self.function,
                 captures,
+                estimated_bytes: self.estimated_bytes,
             }),
             Err(captures) => Err(Self {
                 layout: self.layout,
                 function: self.function,
                 captures,
+                estimated_bytes: self.estimated_bytes,
             }),
         }
     }

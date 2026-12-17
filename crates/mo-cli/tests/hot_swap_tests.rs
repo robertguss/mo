@@ -483,6 +483,7 @@ end
             external_actors: HashMap::new(),
             limits: Limits::default(),
             scheduler_workers,
+            actor_call_timeout: None,
         };
         match Process::run_main_upgradable(cfg, &mut host, upgrade_rx, Some(&mut keep)) {
             ControlledOutcome::Returned(_) | ControlledOutcome::Cancelled => Ok(()),
@@ -680,6 +681,7 @@ end
             external_actors: HashMap::new(),
             limits: Limits::default(),
             scheduler_workers,
+            actor_call_timeout: None,
         };
         match Process::run_main_upgradable(cfg, &mut host, upgrade_rx, Some(&mut keep)) {
             ControlledOutcome::Returned(_) | ControlledOutcome::Cancelled => Ok(()),

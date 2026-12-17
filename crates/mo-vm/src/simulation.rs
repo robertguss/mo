@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -289,6 +290,7 @@ fn invoke_service_fn(
         reductions_left: None,
         can_suspend: false,
         offload_blocking_io: false,
+        offload_sim_calls: false,
         keep_running: None,
         trace: prog.trace,
         observer: None,
@@ -1175,11 +1177,72 @@ pub enum ActorCallReply {
     Other(String),
 }
 
+pub enum ActorReplySink {
+    Channel(SyncSender<ActorCallReply>),
+    Callback(Box<dyn FnOnce(ActorCallReply) + Send + 'static>),
+}
+
+impl ActorReplySink {
+    pub fn send(self, reply: ActorCallReply) {
+        match self {
+            Self::Channel(tx) => {
+                let _ = tx.send(reply);
+            }
+            Self::Callback(cb) => cb(reply),
+        }
+    }
+}
+
 pub trait ActorBackend: Send + Sync + 'static {
     fn call(&self, tool: u32, tool_name: &str, encoded_args: Vec<Vec<u8>>) -> ActorCallReply;
 
+    fn call_async(
+        &self,
+        tool: u32,
+        tool_name: &str,
+        encoded_args: Vec<Vec<u8>>,
+        cancel: Arc<AtomicBool>,
+        on_reply: Box<dyn FnOnce(ActorCallReply) + Send + 'static>,
+    ) {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        on_reply(self.call(tool, tool_name, encoded_args));
+    }
+
     fn is_running(&self) -> bool {
         true
+    }
+}
+
+pub(crate) enum AsyncSimTarget {
+    Shared {
+        descriptor: u32,
+        runtime: Arc<SharedActorRuntime>,
+    },
+    External {
+        backend: Arc<dyn ActorBackend>,
+    },
+}
+
+impl AsyncSimTarget {
+    pub(crate) fn call_async(
+        self,
+        tool: u32,
+        tool_name: &str,
+        encoded_args: Vec<Vec<u8>>,
+        cancel: Arc<AtomicBool>,
+        on_reply: Box<dyn FnOnce(ActorCallReply) + Send + 'static>,
+    ) {
+        match self {
+            Self::Shared {
+                descriptor,
+                runtime,
+            } => runtime.call_async(descriptor, tool, encoded_args, cancel, on_reply),
+            Self::External { backend } => {
+                backend.call_async(tool, tool_name, encoded_args, cancel, on_reply);
+            }
+        }
     }
 }
 
@@ -1206,7 +1269,8 @@ enum ActorRuntimeMsg {
         descriptor: u32,
         tool: u32,
         encoded_args: Vec<Vec<u8>>,
-        reply: SyncSender<ActorCallReply>,
+        cancel: Arc<AtomicBool>,
+        reply: ActorReplySink,
     },
     Inspect {
         reply: SyncSender<Vec<ActorInspectInfo>>,
@@ -1284,13 +1348,46 @@ impl SharedActorRuntime {
                 descriptor,
                 tool,
                 encoded_args,
-                reply: reply_tx,
+                cancel: Arc::new(AtomicBool::new(false)),
+                reply: ActorReplySink::Channel(reply_tx),
             })
             .is_err()
         {
             return ActorCallReply::Down;
         }
         reply_rx.recv().unwrap_or(ActorCallReply::Down)
+    }
+
+    pub(crate) fn call_async(
+        &self,
+        descriptor: u32,
+        tool: u32,
+        encoded_args: Vec<Vec<u8>>,
+        cancel: Arc<AtomicBool>,
+        on_reply: Box<dyn FnOnce(ActorCallReply) + Send + 'static>,
+    ) {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let sender = {
+            let guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        let Some(tx) = sender else {
+            on_reply(ActorCallReply::Down);
+            return;
+        };
+        if let Err(mpsc::SendError(ActorRuntimeMsg::Call { reply, .. })) =
+            tx.send(ActorRuntimeMsg::Call {
+                descriptor,
+                tool,
+                encoded_args,
+                cancel,
+                reply: ActorReplySink::Callback(on_reply),
+            })
+        {
+            reply.send(ActorCallReply::Down);
+        }
     }
 
     #[must_use]
@@ -1543,6 +1640,7 @@ fn eval_actor_moldable_state(
         reductions_left: None,
         can_suspend: false,
         offload_blocking_io: false,
+        offload_sim_calls: false,
         keep_running: None,
         trace: prog.trace,
         observer: None,
@@ -1663,8 +1761,12 @@ fn shared_actor_thread_main(
                 descriptor,
                 tool,
                 encoded_args,
+                cancel,
                 reply,
             } => {
+                if cancel.load(Ordering::Acquire) {
+                    continue;
+                }
                 let res = match actors.get_mut(&descriptor) {
                     Some(slot) => {
                         let out =
@@ -1676,7 +1778,7 @@ fn shared_actor_thread_main(
                         "Actor call selected mismatched actor descriptor".to_string(),
                     ),
                 };
-                let _ = reply.send(res);
+                reply.send(res);
             }
             ActorRuntimeMsg::Inspect { reply } => {
                 let mut keys: Vec<u32> = actors.keys().copied().collect();
@@ -2809,25 +2911,16 @@ fn decode_mutating_reply(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared remote actor call marshaling helper"
-)]
-fn call_remote_actor(
+fn encode_remote_actor_args(
     file: &BytecodeFile,
-    caller_heap: &Heap,
-    sim_op: SimOpId,
     descriptor: u32,
     expected_descriptor: u32,
     tool: u32,
-    result_type: u32,
     args: &[Value],
-    dispatch: impl FnOnce(&str, Vec<Vec<u8>>) -> ActorCallReply,
-) -> Result<Value, String> {
-    debug_assert_eq!(sim_op, SimOpId::Send);
+) -> Result<(String, Vec<Vec<u8>>), String> {
     let service = &file.services[descriptor as usize];
     let handler = &service.tools[tool as usize];
-    let tool_name = file.string(handler.name);
+    let tool_name = file.string(handler.name).to_string();
     if descriptor != expected_descriptor {
         return Err("Actor call selected mismatched actor descriptor".to_string());
     }
@@ -2852,8 +2945,21 @@ fn call_remote_actor(
             "Actor admission: aggregate message is {message_bytes} bytes, exceeding MO_LIMIT_SAVED_BYTES ({MO_LIMIT_SAVED_BYTES})"
         ));
     }
+    Ok((tool_name, encoded_args))
+}
 
-    match dispatch(tool_name, encoded_args) {
+pub(crate) fn decode_remote_actor_reply(
+    file: &BytecodeFile,
+    caller_heap: &Heap,
+    descriptor: u32,
+    tool: u32,
+    result_type: u32,
+    reply: ActorCallReply,
+) -> Result<Value, String> {
+    let service = &file.services[descriptor as usize];
+    let handler = &service.tools[tool as usize];
+    let tool_name = file.string(handler.name);
+    match reply {
         ActorCallReply::Ok {
             bytes,
             result_type: _remote_result_type,
@@ -2910,6 +3016,81 @@ fn call_remote_actor(
         )),
         ActorCallReply::Other(msg) => Err(msg),
     }
+}
+
+pub(crate) struct PreparedAsyncSimSend {
+    pub(crate) target: AsyncSimTarget,
+    pub(crate) tool_name: String,
+    pub(crate) encoded_args: Vec<Vec<u8>>,
+}
+
+pub(crate) fn prepare_async_sim_send(
+    file: &BytecodeFile,
+    sim_op: SimOpId,
+    descriptor: u32,
+    tool: u32,
+    args: &[Value],
+) -> Result<Option<PreparedAsyncSimSend>, String> {
+    if sim_op != SimOpId::Send || args.is_empty() {
+        return Ok(None);
+    }
+    let Some(handle) = args[0].as_capability().inner.downcast_ref::<SimHandle>() else {
+        return Ok(None);
+    };
+    match handle {
+        SimHandle::SharedActor {
+            descriptor: actor_descriptor,
+            runtime,
+        } => {
+            let (tool_name, encoded_args) =
+                encode_remote_actor_args(file, descriptor, *actor_descriptor, tool, args)?;
+            Ok(Some(PreparedAsyncSimSend {
+                target: AsyncSimTarget::Shared {
+                    descriptor,
+                    runtime: Arc::clone(runtime),
+                },
+                tool_name,
+                encoded_args,
+            }))
+        }
+        SimHandle::ExternalActor {
+            descriptor: actor_descriptor,
+            backend,
+        } => {
+            let (tool_name, encoded_args) =
+                encode_remote_actor_args(file, descriptor, *actor_descriptor, tool, args)?;
+            Ok(Some(PreparedAsyncSimSend {
+                target: AsyncSimTarget::External {
+                    backend: Arc::clone(backend),
+                },
+                tool_name,
+                encoded_args,
+            }))
+        }
+        SimHandle::Simulation(_) | SimHandle::LiveActor(_) => Ok(None),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared remote actor call marshaling helper"
+)]
+fn call_remote_actor(
+    file: &BytecodeFile,
+    caller_heap: &Heap,
+    sim_op: SimOpId,
+    descriptor: u32,
+    expected_descriptor: u32,
+    tool: u32,
+    result_type: u32,
+    args: &[Value],
+    dispatch: impl FnOnce(&str, Vec<Vec<u8>>) -> ActorCallReply,
+) -> Result<Value, String> {
+    debug_assert_eq!(sim_op, SimOpId::Send);
+    let (tool_name, encoded_args) =
+        encode_remote_actor_args(file, descriptor, expected_descriptor, tool, args)?;
+    let reply = dispatch(&tool_name, encoded_args);
+    decode_remote_actor_reply(file, caller_heap, descriptor, tool, result_type, reply)
 }
 
 fn make_sim_send_error(

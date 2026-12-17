@@ -9,8 +9,8 @@ use mo_def::limits::{
     MO_LIMIT_PROCESS_MAX_CHILDREN, MO_LIMIT_PROCESS_MAX_LINKS, MO_LIMIT_PROCESS_MAX_MAILBOX,
     MO_LIMIT_PROCESS_MAX_MAILBOXES, MO_LIMIT_PROCESS_MAX_MONITORS, MO_LIMIT_PROCESS_MAX_MSG_BYTES,
 };
-use mo_heap::saved::{SavedError, encode_message, encode_process_message};
-use mo_heap::{Heap, HeapError, MailboxHandle, ProcessPid, Value};
+use mo_heap::saved::{SavedError, encode_message_charged, encode_process_message_charged};
+use mo_heap::{BudgetLease, Heap, HeapError, MailboxHandle, ProcessPid, Value};
 use mo_host::HostError;
 use mo_host::http_server::alloc_accepted_exchange;
 
@@ -23,15 +23,15 @@ use crate::{ControlledOutcome, Defect, Limits, RegState, VmStack, frame_size_byt
 
 use super::mailbox::{commit_mailbox_transcode, validate_mailbox_transcode};
 use super::types::{
-    ChildArg, ChildBudget, ChildSeed, ExitReason, LocalProc, LocalProcState, LocalWait,
-    MailboxEntry, MailboxSlot, MessageEncoding, MetaWait, MonitorEntry, PROC_ERR_INVALID_TIMEOUT,
-    PROC_ERR_NOT_ALIVE, PROC_ERR_NOT_OWNER, PROC_ERR_TOO_MANY_LINKS, PROC_ERR_TOO_MANY_MONITORS,
-    ProcHeap, ProcMeta, ProcessOpRequest, ProcessesCap, RECV_ERR_CLOSED, RECV_ERR_TIMED_OUT,
-    RecvWaiter, SEND_ERR_DEAD, SEND_ERR_FULL, SEND_ERR_TOO_LARGE, SPAWN_ERR_INVALID_OPTIONS,
-    SPAWN_ERR_SHUTDOWN, SPAWN_ERR_TOO_MANY_CHILDREN, SPAWN_ERR_TOO_MANY_MAILBOXES,
-    SWAP_ERR_ENTRY_NOT_FOUND, SWAP_ERR_NOT_OWNER, SWAP_ERR_SCHEMA_MISMATCH,
-    SWAP_ERR_UNTRANSFERABLE_STATE, SendWaiter, SignalKind, SpawnJob, SpawnKind, StopWaiter,
-    TimerEvent,
+    ChargedExitReason, ChildArg, ChildBudget, ChildSeed, ExitReason, LocalProc, LocalProcState,
+    LocalWait, MailboxEntry, MailboxSlot, MessageEncoding, MetaWait, MonitorEntry,
+    PROC_ERR_INVALID_TIMEOUT, PROC_ERR_NOT_ALIVE, PROC_ERR_NOT_OWNER, PROC_ERR_TOO_MANY_LINKS,
+    PROC_ERR_TOO_MANY_MONITORS, ProcHeap, ProcMeta, ProcessOpRequest, ProcessesCap,
+    RECV_ERR_CLOSED, RECV_ERR_TIMED_OUT, RecvWaiter, SEND_ERR_DEAD, SEND_ERR_FULL,
+    SEND_ERR_TOO_LARGE, SPAWN_ERR_INVALID_OPTIONS, SPAWN_ERR_SHUTDOWN, SPAWN_ERR_TOO_MANY_CHILDREN,
+    SPAWN_ERR_TOO_MANY_MAILBOXES, SWAP_ERR_ENTRY_NOT_FOUND, SWAP_ERR_NOT_OWNER,
+    SWAP_ERR_SCHEMA_MISMATCH, SWAP_ERR_UNTRANSFERABLE_STATE, SendWaiter, SignalKind, SpawnJob,
+    SpawnKind, StopWaiter, TimerEvent,
 };
 use super::{WorkerRuntime, complete_host_op};
 
@@ -575,15 +575,25 @@ impl WorkerRuntime<'_, '_, '_> {
                 Ok(s) => s,
                 Err(_) => unreachable!("can_queue_remote implies remote_seed is Ok"),
             };
+            let (seed, seed_lease) = match send_seed {
+                Some(s) if s.estimated_bytes > 0 => {
+                    match BudgetLease::acquire(&self.root_budget, s.estimated_bytes) {
+                        Ok(lease) => (Some(s), Some(lease)),
+                        Err(_) => (None, None),
+                    }
+                }
+                other => (other, None),
+            };
             self.finish_op_ok(pid, req.dest_reg, req.next_pc, parent_val);
             self.push_spawn_job_reserved(SpawnJob {
                 pid: child_pid,
                 generation: parent_gen,
                 child_heap_limit,
+                seed_lease,
                 kind: SpawnKind::Process {
                     mailbox_id,
                     closed,
-                    seed: send_seed,
+                    seed,
                 },
             });
             return;
@@ -594,7 +604,10 @@ impl WorkerRuntime<'_, '_, '_> {
             call_depth: self.root_limits.call_depth,
             heap_size: child_heap_limit,
         };
-        let child_heap = Heap::new_with_hash_key(child_heap_limit, self.root_hash_key);
+        let child_heap = Heap::with_budget_and_hash_key(
+            self.root_budget.child(child_heap_limit),
+            self.root_hash_key,
+        );
         let child_seed = match remote_seed {
             Ok(None) => None,
             Ok(Some(s)) => Some(ChildSeed::Send(s)),
@@ -851,15 +864,16 @@ impl WorkerRuntime<'_, '_, '_> {
                 let reason = st
                     .last_exit_reasons
                     .get(&target_pid)
-                    .cloned()
+                    .map(|c| c.reason.clone())
                     .unwrap_or(ExitReason::Killed);
+                let charged = ChargedExitReason::charge(&st.root_budget, reason);
                 if let Err(overflow_pid) = st.try_enqueue_signal(
                     &mut wakes,
                     mailbox_id,
                     SignalKind::Down {
                         monitor_id,
                         target_pid,
-                        reason,
+                        reason: charged,
                     },
                 ) {
                     let mut q = VecDeque::new();
@@ -1077,12 +1091,14 @@ impl WorkerRuntime<'_, '_, '_> {
             if let Some(mbox_id) = trap_mbox
                 && let Some(timer_id) = reserved_timer_id
             {
+                let charged =
+                    ChargedExitReason::charge(&st.root_budget, ExitReason::stopped("shutdown"));
                 if let Err(overflow_pid) = st.try_enqueue_signal(
                     &mut wakes,
                     mbox_id,
                     SignalKind::Exit {
                         from_pid: pid,
-                        reason: ExitReason::stopped("shutdown"),
+                        reason: charged,
                     },
                 ) {
                     let mut q = VecDeque::new();
@@ -1199,7 +1215,8 @@ impl WorkerRuntime<'_, '_, '_> {
     ) -> Result<MessageEncoding, SavedError> {
         let sender_types = &self.file_for_gen(sender_gen).types;
         if sender_gen == target_gen {
-            encode_message(
+            encode_message_charged(
+                &self.root_budget,
                 sender_types,
                 arg_ty,
                 val,
@@ -1207,7 +1224,8 @@ impl WorkerRuntime<'_, '_, '_> {
             )
             .map(MessageEncoding::SameGen)
         } else {
-            encode_process_message(
+            encode_process_message_charged(
+                &self.root_budget,
                 sender_types,
                 arg_ty,
                 val,
@@ -1257,6 +1275,10 @@ impl WorkerRuntime<'_, '_, '_> {
                         req.next_pc,
                         SEND_ERR_TOO_LARGE,
                     );
+                    return;
+                }
+                Err(SavedError::Memory) => {
+                    self.handle_oom(pid);
                     return;
                 }
                 Err(_) => {
@@ -1354,6 +1376,10 @@ impl WorkerRuntime<'_, '_, '_> {
                         req.next_pc,
                         SEND_ERR_TOO_LARGE,
                     );
+                    return;
+                }
+                Err(SavedError::Memory) => {
+                    self.handle_oom(pid);
                     return;
                 }
                 Err(_) => {
@@ -1837,7 +1863,10 @@ impl WorkerRuntime<'_, '_, '_> {
             return;
         }
 
-        let new_heap = Heap::new_with_hash_key(proc_limits.heap_size, self.root_hash_key);
+        let new_heap = Heap::with_budget_and_hash_key(
+            self.root_budget.child(proc_limits.heap_size),
+            self.root_hash_key,
+        );
         let new_inbox = match new_heap.alloc_capability(
             Capability::Mailbox,
             cur_mbox_ty,

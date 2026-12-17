@@ -821,7 +821,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Bytes,
         maximum: usize::MAX as u64,
-        commands: cmd_mask(&[Command::Run, Command::Test, Command::Query]),
+        commands: cmd_mask(&[Command::Run, Command::Test, Command::Query, Command::Serve]),
     },
     FlagSpec {
         id: FlagId::Calls,

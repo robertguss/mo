@@ -11,7 +11,8 @@ use super::WorkerRuntime;
 use super::coord::CoordState;
 use super::driver::ExecDriver;
 use super::types::{
-    LocalProc, LocalProcState, LocalWait, MailboxEntry, MailboxSlot, MetaWait, ProcMeta, TimerEvent,
+    LocalProc, LocalProcState, LocalWait, MailboxEntry, MailboxSlot, MetaWait, ProcMeta,
+    SignalKind, TimerEvent,
 };
 
 pub(super) type TimerSnapshot<'t> = (&'t BTreeMap<(u64, u64), TimerEvent>, &'t HashMap<u64, u64>);
@@ -73,8 +74,42 @@ pub(super) fn check_coord_invariants(
 
     let mut mbox_ids: Vec<u64> = coord.mailboxes.keys().copied().collect();
     mbox_ids.sort_unstable();
+    let mut charged_coord_bytes = 0usize;
     for mbox_id in mbox_ids {
-        check_mailbox_invariant(coord, mbox_id, &coord.mailboxes[&mbox_id], timer_deadlines)?;
+        let slot = &coord.mailboxes[&mbox_id];
+        check_mailbox_invariant(coord, mbox_id, slot, timer_deadlines)?;
+        for entry in &slot.queue {
+            match entry {
+                MailboxEntry::Data { bytes, .. } => {
+                    charged_coord_bytes = charged_coord_bytes.saturating_add(bytes.len());
+                }
+                MailboxEntry::Signal(
+                    SignalKind::Down { reason, .. } | SignalKind::Exit { reason, .. },
+                ) => {
+                    charged_coord_bytes =
+                        charged_coord_bytes.saturating_add(reason.charged_bytes());
+                }
+                MailboxEntry::Signal(SignalKind::CodeSwap) => {}
+            }
+        }
+        for waiter in &slot.send_waiters {
+            charged_coord_bytes = charged_coord_bytes.saturating_add(waiter.bytes.len());
+        }
+    }
+    for reason in coord.last_exit_reasons.values() {
+        charged_coord_bytes = charged_coord_bytes.saturating_add(reason.charged_bytes());
+    }
+    let root_used = coord.root_budget.used();
+    let root_limit = coord.root_budget.limit();
+    if charged_coord_bytes > root_used {
+        return Err(format!(
+            "coord charged bytes {charged_coord_bytes} exceeded root_budget.used() {root_used}"
+        ));
+    }
+    if root_used > root_limit {
+        return Err(format!(
+            "root_budget.used() {root_used} exceeded root_budget.limit() {root_limit}"
+        ));
     }
 
     let mut mon_ids: Vec<u64> = coord.monitors.keys().copied().collect();
@@ -392,6 +427,13 @@ fn check_proc_invariant(
                     ));
                 }
             }
+            LocalWait::SimCall { timer_id, .. } => {
+                if !deadlines.contains_key(timer_id) {
+                    return Err(format!(
+                        "p{pid} waiting on sim actor call with missing timer {timer_id}"
+                    ));
+                }
+            }
             LocalWait::HostIo { .. } | LocalWait::HttpAccept { .. } => {}
         }
     }
@@ -509,11 +551,12 @@ mod tests {
             upgrade_rx: None,
             host,
             root_limits: Limits::default(),
+            root_budget: heap.budget().clone(),
             root_hash_key: heap.hash_key(),
             keep_running: None,
             observer: None,
             driver: ExecDriver::new_sim(
-                CoordState::new(1, 1),
+                CoordState::new(1, 1, heap.budget().clone()),
                 SimDriver::with_config(SimConfig::basic(1)),
                 None,
             ),
@@ -607,28 +650,30 @@ mod tests {
         );
 
         rt.driver.with_coord(|c, _| {
+            let budget = c.root_budget.clone();
             let m = c.mailboxes.get_mut(&1).expect("m1");
             m.signal_count = 0;
             m.queue.push_back(MailboxEntry::Data {
                 sender: 0,
-                bytes: MessageEncoding::SameGen(vec![]),
+                bytes: MessageEncoding::SameGen(mo_heap::ChargedBytes::new(budget.clone())),
             });
             m.queue.push_back(MailboxEntry::Data {
                 sender: 0,
-                bytes: MessageEncoding::SameGen(vec![]),
+                bytes: MessageEncoding::SameGen(mo_heap::ChargedBytes::new(budget)),
             });
             m.data_count = 2;
         });
         assert!(rt.check_invariants().unwrap_err().contains("overflow"));
 
         rt.driver.with_coord(|c, _| {
+            let budget = c.root_budget.clone();
             let m = c.mailboxes.get_mut(&1).expect("m1");
             m.queue.clear();
             m.data_count = 0;
             m.send_waiters.push_back(SendWaiter {
                 waiter_id: 1,
                 sender_pid: 0,
-                bytes: MessageEncoding::SameGen(vec![]),
+                bytes: MessageEncoding::SameGen(mo_heap::ChargedBytes::new(budget)),
                 dest_reg: 0,
                 result_ty: 0,
                 next_pc: 0,

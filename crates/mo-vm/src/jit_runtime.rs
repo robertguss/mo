@@ -300,7 +300,8 @@ impl State<'_, '_, '_, '_> {
                     StepOutcome::Yielded => JitExit::Yielded,
                     StepOutcome::ProcessOp(_)
                     | StepOutcome::ClockSleep(_)
-                    | StepOutcome::BlockingIo(_) => JitExit::Suspend,
+                    | StepOutcome::BlockingIo(_)
+                    | StepOutcome::SimCall(_) => JitExit::Suspend,
                 };
                 s.outcome = Some(outcome);
                 return -i64::from(status as u32) - 1;

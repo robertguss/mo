@@ -1,4 +1,5 @@
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mo_def::HostOpId;
 use mo_heap::{Heap, Value};
@@ -11,7 +12,8 @@ use super::driver::ExecDriver;
 use super::types::{
     BlockingIoSuspend, ChildArg, ChildSeed, ClockSleepRequest, ExitReason, IoCompletion, LocalProc,
     LocalProcState, LocalWait, MetaWait, ProcHeap, RECV_ERR_CLOSED, RECV_ERR_TIMED_OUT,
-    SEND_ERR_DEAD, SEND_ERR_FULL, SpawnJob, SpawnKind, TimerEvent, WorkerEvent,
+    SEND_ERR_DEAD, SEND_ERR_FULL, SimCallSuspend, SimCompletion, SimFlightToken, SpawnJob,
+    SpawnKind, TimerEvent, WorkerEvent,
 };
 use super::{WorkerRuntime, complete_host_op};
 
@@ -202,6 +204,9 @@ impl WorkerRuntime<'_, '_, '_> {
                 }
                 self.apply_io_completion(done);
             }
+            WorkerEvent::SimComplete(done) => {
+                self.apply_sim_completion(done);
+            }
             WorkerEvent::SyncCodeServer | WorkerEvent::ReclaimOld => {
                 self.sync_code_server();
             }
@@ -237,6 +242,16 @@ impl WorkerRuntime<'_, '_, '_> {
                 self.cancel_timer(timer_id);
                 self.fake_http_waiters.retain(|&p| p != pid);
             }
+            LocalWait::SimCall {
+                timer_id,
+                cancel,
+                flight,
+                ..
+            } => {
+                cancel.store(true, Ordering::Release);
+                self.cancel_timer(timer_id);
+                flight.release();
+            }
         }
     }
 
@@ -260,7 +275,11 @@ impl WorkerRuntime<'_, '_, '_> {
             call_depth: self.root_limits.call_depth,
             heap_size: job.child_heap_limit,
         };
-        let child_heap = Heap::new_with_hash_key(job.child_heap_limit, self.root_hash_key);
+        let child_heap = Heap::with_budget_and_hash_key(
+            self.root_budget.child(job.child_heap_limit),
+            self.root_hash_key,
+        );
+        let seed_lease = job.seed_lease;
         let init = match job.kind {
             SpawnKind::Process {
                 mailbox_id,
@@ -291,6 +310,7 @@ impl WorkerRuntime<'_, '_, '_> {
                 ),
             },
         };
+        drop(seed_lease);
         match init {
             Ok((stack, stack_bytes)) => {
                 self.procs.insert(
@@ -399,6 +419,140 @@ impl WorkerRuntime<'_, '_, '_> {
             });
         }
         self.submit_io(pid, io_id, work);
+    }
+
+    pub(super) fn handle_sim_call(&mut self, pid: u64, suspend: SimCallSuspend) {
+        let ExecDriver::Real { ref hub } = self.driver else {
+            self.fail_internal(pid, "async actor call requires real scheduler");
+            return;
+        };
+        let hub = Arc::clone(hub);
+        let call_id = self.driver.next_io_id();
+        let timeout_us = u64::try_from(hub.actor_call_timeout.as_micros()).unwrap_or(u64::MAX);
+        let deadline = self.driver.now_us().saturating_add(timeout_us);
+        let timer_id = self.schedule_timer(deadline, TimerEvent::SimCallTimeout { pid, call_id });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flight = SimFlightToken::acquire(&hub.total_in_flight_io);
+        let SimCallSuspend {
+            target,
+            descriptor,
+            tool,
+            tool_name,
+            encoded_args,
+            dest_reg,
+            result_ty,
+            next_pc,
+            record_boundary,
+            arg_types,
+            recorded_args,
+        } = suspend;
+        if let Some(proc) = self.procs.get_mut(&pid) {
+            proc.state = LocalProcState::Waiting(LocalWait::SimCall {
+                call_id,
+                timer_id,
+                cancel: Arc::clone(&cancel),
+                flight: Arc::clone(&flight),
+                descriptor,
+                tool,
+                tool_name: tool_name.clone(),
+                dest_reg,
+                result_ty,
+                next_pc,
+                record_boundary,
+                arg_types,
+                recorded_args,
+            });
+        } else {
+            cancel.store(true, Ordering::Release);
+            self.cancel_timer(timer_id);
+            flight.release();
+            return;
+        }
+        hub.submit_sim_call(
+            self.worker_id,
+            pid,
+            call_id,
+            cancel,
+            flight,
+            target,
+            tool,
+            &tool_name,
+            encoded_args,
+        );
+    }
+
+    pub(super) fn apply_sim_completion(&mut self, completion: SimCompletion) {
+        let matches_call = self.procs.get(&completion.pid).is_some_and(|p| {
+            matches!(
+                &p.state,
+                LocalProcState::Waiting(LocalWait::SimCall { call_id, .. })
+                    if *call_id == completion.call_id
+            )
+        });
+        if !matches_call {
+            return;
+        }
+        let Some(proc) = self.procs.get_mut(&completion.pid) else {
+            return;
+        };
+        let LocalProcState::Waiting(LocalWait::SimCall {
+            timer_id,
+            flight,
+            descriptor,
+            tool,
+            tool_name,
+            dest_reg,
+            result_ty,
+            next_pc,
+            record_boundary,
+            arg_types,
+            recorded_args,
+            ..
+        }) = std::mem::replace(&mut proc.state, LocalProcState::Runnable)
+        else {
+            return;
+        };
+        let proc_gen = proc.generation;
+        self.cancel_timer(timer_id);
+        flight.release();
+        let file = self.code_server.file_for(proc_gen);
+        let Some(proc) = self.procs.get_mut(&completion.pid) else {
+            return;
+        };
+        let res = crate::simulation::decode_remote_actor_reply(
+            file,
+            proc.heap.as_heap(),
+            descriptor,
+            tool,
+            result_ty,
+            completion.reply,
+        );
+        if record_boundary && let Some(recorder) = self.host.trace_recorder() {
+            let (status, reply) = match &res {
+                Ok(v) => (0u8, Some(v)),
+                Err(_) => (1u8, None),
+            };
+            recorder.record_actor_call(
+                &file.types,
+                descriptor,
+                tool,
+                tool_name,
+                &arg_types,
+                &recorded_args,
+                status,
+                result_ty,
+                reply,
+            );
+        }
+        match res {
+            Ok(val) => {
+                complete_host_op(file, proc, dest_reg, next_pc, val);
+                self.ready.push_back(completion.pid);
+            }
+            Err(report) => {
+                self.fail_bug(completion.pid, &report);
+            }
+        }
     }
 
     pub(super) fn handle_clock_sleep(&mut self, pid: u64, req: ClockSleepRequest) {
@@ -729,6 +883,29 @@ impl WorkerRuntime<'_, '_, '_> {
                     &mo_host::http_server::HttpServerErr::TooManyConnections,
                     Some((&arg_types, &recorded_args)),
                 );
+            }
+            TimerEvent::SimCallTimeout { pid, call_id } => {
+                let still_waiting = self.procs.get(&pid).is_some_and(|p| {
+                    matches!(
+                        p.state,
+                        LocalProcState::Waiting(LocalWait::SimCall {
+                            call_id: cid,
+                            timer_id: tid,
+                            ..
+                        }) if cid == call_id && tid == timer_id
+                    )
+                });
+                if !still_waiting {
+                    return;
+                }
+                if let Some(proc) = self.procs.get_mut(&pid)
+                    && let LocalProcState::Waiting(LocalWait::SimCall { cancel, flight, .. }) =
+                        std::mem::replace(&mut proc.state, LocalProcState::Runnable)
+                {
+                    cancel.store(true, Ordering::Release);
+                    flight.release();
+                }
+                self.fail_bug(pid, "actor call timed out");
             }
         }
     }

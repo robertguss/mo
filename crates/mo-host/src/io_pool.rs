@@ -6,8 +6,8 @@ use std::thread;
 use mo_bytecode::types::TypeTable;
 use mo_def::HostOpId;
 use mo_def::limits::{MO_LIMIT_PROCESS_IO_WORKERS, MO_LIMIT_SAVED_BYTES};
-use mo_heap::saved::{SavedError, decode_message, encode_message};
-use mo_heap::{Heap, Value};
+use mo_heap::saved::{SavedError, decode_message, encode_message_charged};
+use mo_heap::{ChargedBytes, Heap, HeapBudget, Value};
 
 use crate::network::{
     AsyncConnRecv, AsyncConnRecvOutput, AsyncConnSend, AsyncConnSendOutput, AsyncNetConnect,
@@ -279,7 +279,7 @@ enum ReturnedLoan {
 }
 
 enum PureIoPayload {
-    Message(Vec<u8>),
+    Message(ChargedBytes),
     #[cfg(unix)]
     OpenedFile(crate::real_files::OpenedRealFile),
     OpenedDatabase(crate::sqlite::OpenedRealDatabase),
@@ -294,8 +294,8 @@ struct PureHostIo {
     op: HostOpId,
     result_ty: u32,
     arg_types: Vec<u32>,
-    encoded_args: Vec<Vec<u8>>,
-    heap_limit: usize,
+    encoded_args: Vec<ChargedBytes>,
+    heap_budget: HeapBudget,
     cancel: Arc<AtomicBool>,
 }
 
@@ -378,6 +378,7 @@ impl PendingBlockingIo {
 }
 
 fn extract_pure_payload(
+    budget: &HeapBudget,
     op: HostOpId,
     types: &TypeTable,
     result_ty: u32,
@@ -400,23 +401,23 @@ fn extract_pure_payload(
     {
         return Ok(PureIoPayload::SpawnedProcess(spawned));
     }
-    let out =
-        encode_message(types, result_ty, val, IO_TRANSFER_BYTES).map_err(|err| match err {
+    let out = encode_message_charged(budget, types, result_ty, val, IO_TRANSFER_BYTES).map_err(
+        |err| match err {
             SavedError::Memory => HostError::OutOfMemory {
                 value_bytes_limit: false,
             },
             _ => HostError::Internal {
                 reason: "could not encode blocking host operation result",
             },
-        })?;
+        },
+    )?;
     Ok(PureIoPayload::Message(out))
 }
 
 fn run_pure_host_io(
     mut pure: PureHostIo,
 ) -> (Option<ReturnedLoan>, Result<PureIoPayload, HostError>) {
-    let worker_limit = pure.heap_limit.max(IO_TRANSFER_BYTES);
-    let heap = Heap::new(worker_limit);
+    let heap = Heap::with_budget(pure.heap_budget.clone());
     let mut returned_loan = None;
     let serialize_db_close = matches!(&pure.cap, WorkerCapSource::Database { .. });
     let mut cap_holder: Option<Value> = None;
@@ -437,16 +438,20 @@ fn run_pure_host_io(
         let mut args = Vec::with_capacity(1 + pure.encoded_args.len());
         args.push(cap_val);
         for (bytes, &ty) in pure.encoded_args.iter().zip(pure.arg_types.iter().skip(1)) {
-            let v = decode_message(&heap, &pure.types, ty, bytes).map_err(|err| match err {
-                SavedError::Memory => HostError::OutOfMemory {
-                    value_bytes_limit: false,
-                },
-                _ => HostError::Internal {
-                    reason: "could not decode blocking host operation argument",
-                },
-            })?;
+            let v =
+                decode_message(&heap, &pure.types, ty, bytes.as_slice()).map_err(
+                    |err| match err {
+                        SavedError::Memory => HostError::OutOfMemory {
+                            value_bytes_limit: false,
+                        },
+                        _ => HostError::Internal {
+                            reason: "could not decode blocking host operation argument",
+                        },
+                    },
+                )?;
             args.push(v);
         }
+        pure.encoded_args.clear();
         let val = worker_host.call_typed(
             &heap,
             &pure.types,
@@ -455,7 +460,13 @@ fn run_pure_host_io(
             &args,
             &pure.arg_types,
         )?;
-        extract_pure_payload(pure.op, &pure.types, pure.result_ty, &val)
+        extract_pure_payload(
+            &pure.heap_budget,
+            pure.op,
+            &pure.types,
+            pure.result_ty,
+            &val,
+        )
     })();
 
     if let Some(ref cap_val) = cap_holder {
@@ -515,7 +526,7 @@ pub struct BlockingIoRequest<'a> {
     pub result_ty: u32,
     pub args: &'a [Value],
     pub arg_types: &'a [u32],
-    pub heap_limit: usize,
+    pub heap_budget: HeapBudget,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -581,7 +592,7 @@ pub fn prepare_blocking_io(
         result_ty,
         args,
         arg_types,
-        heap_limit,
+        heap_budget,
         cancel,
     } = req;
     if host.trace_mode.is_some() || host.chaos.is_some() {
@@ -687,11 +698,19 @@ pub fn prepare_blocking_io(
             };
             let mut encoded_args = Vec::with_capacity(args.len().saturating_sub(1));
             for (val, &ty) in args.iter().skip(1).zip(arg_types.iter().skip(1)) {
-                let Ok(bytes) = encode_message(types, ty, val, IO_TRANSFER_BYTES) else {
-                    restore_loan_on_abort(&loaned_cap, cap_src);
-                    return Ok(None);
-                };
-                encoded_args.push(bytes);
+                match encode_message_charged(&heap_budget, types, ty, val, IO_TRANSFER_BYTES) {
+                    Ok(bytes) => encoded_args.push(bytes),
+                    Err(SavedError::Memory) => {
+                        restore_loan_on_abort(&loaned_cap, cap_src);
+                        return Err(HostError::OutOfMemory {
+                            value_bytes_limit: false,
+                        });
+                    }
+                    Err(_) => {
+                        restore_loan_on_abort(&loaned_cap, cap_src);
+                        return Ok(None);
+                    }
+                }
             }
             Ok(Some(PendingBlockingIo {
                 work: Some(BlockingIoWork(BlockingIoWorkInner::PureHostOp(Box::new(
@@ -703,7 +722,7 @@ pub fn prepare_blocking_io(
                         result_ty,
                         arg_types: arg_types.to_vec(),
                         encoded_args,
-                        heap_limit,
+                        heap_budget,
                         cancel,
                     },
                 )))),
@@ -796,7 +815,7 @@ pub fn finish_blocking_io(
             }
             match result? {
                 PureIoPayload::Message(bytes) => {
-                    decode_message(heap, types, pending.result_ty, &bytes).map_err(
+                    decode_message(heap, types, pending.result_ty, bytes.as_slice()).map_err(
                         |err| match err {
                             SavedError::Memory => HostError::OutOfMemory {
                                 value_bytes_limit: false,

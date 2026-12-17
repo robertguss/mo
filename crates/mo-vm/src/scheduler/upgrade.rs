@@ -321,7 +321,10 @@ impl WorkerRuntime<'_, '_, '_> {
         let Some(main_fn) = cur.main_fn else {
             return Err("new code generation has no main entry".to_string());
         };
-        let new_heap = Heap::new_with_hash_key(self.root_limits.heap_size, self.root_hash_key);
+        let new_heap = Heap::with_budget_and_hash_key(
+            self.root_budget.child(self.root_limits.heap_size),
+            self.root_hash_key,
+        );
         let built = crate::build_main_entry_stack(
             cur.image(),
             main_fn,

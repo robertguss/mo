@@ -23,7 +23,7 @@ flags = {
     "--receipt": ([], {"test"}),
     "--max-stack": (["1MiB"], {"run", "test", "query"}),
     "--max-depth": (["100"], {"run", "test", "query", "statechart"}),
-    "--max-heap": (["1GiB"], {"run", "test", "query"}),
+    "--max-heap": (["1GiB"], {"run", "test", "query", "serve"}),
     "--calls": (["30"], {"test"}),
     "--seconds": (["3"], {"test"}),
     "--mutants": ([], {"test"}),

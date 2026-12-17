@@ -90,10 +90,15 @@ fn make_test_runtime<'a>(
         upgrade_rx: None,
         host,
         root_limits: limits,
+        root_budget: root_heap.budget().clone(),
         root_hash_key: root_heap.hash_key(),
         keep_running: None,
         observer: None,
-        driver: ExecDriver::new_sim(CoordState::new(1, 1), SimDriver::with_config(config), None),
+        driver: ExecDriver::new_sim(
+            CoordState::new(1, 1, root_heap.budget().clone()),
+            SimDriver::with_config(config),
+            None,
+        ),
         forced_sim: true,
         trace_scheduling: false,
         procs,
@@ -170,7 +175,10 @@ fn spawn_synthetic_child(
         child_pid,
         LocalProc {
             generation: 1,
-            heap: ProcHeap::Owned(Heap::new(65536)),
+            heap: ProcHeap::Owned(Heap::with_budget_and_hash_key(
+                rt.root_budget.child(65536),
+                rt.root_hash_key,
+            )),
             limits: rt.root_limits,
             stack: empty_stack(),
             stack_bytes: 0,
@@ -256,7 +264,11 @@ fn run_fuzz_seed(
                     if has_room {
                         let seq = sent_seq.entry((mbox_id, sender)).or_insert(0);
                         *seq += 1;
-                        let payload = seq.to_le_bytes().to_vec();
+                        let payload = mo_heap::ChargedBytes::from_vec(
+                            rt.root_budget.clone(),
+                            seq.to_le_bytes().to_vec(),
+                        )
+                        .map_err(|_| std::io::Error::other("oom"))?;
                         let mut wakes = Vec::new();
                         rt.driver.with_coord(|st, sim| {
                             st.enqueue_data(
@@ -286,10 +298,7 @@ fn run_fuzz_seed(
                                     !seen_down.contains(&(mbox_id, sender)),
                                     "data from p{sender} delivered after Down on m{mbox_id}"
                                 );
-                                let raw = match &bytes {
-                                    super::types::MessageEncoding::SameGen(b)
-                                    | super::types::MessageEncoding::CrossGen(b) => b,
-                                };
+                                let raw = bytes.as_slice();
                                 let mut arr = [0u8; 8];
                                 arr.copy_from_slice(&raw[..8]);
                                 let seq = u64::from_le_bytes(arr);
@@ -380,10 +389,11 @@ fn run_fuzz_seed(
                 let non_root: Vec<u64> = live_pids.into_iter().filter(|&p| p != 0).collect();
                 if !non_root.is_empty() {
                     let victim = non_root[rng.pick(non_root.len())];
-                    let reason = match rng.pick(4) {
+                    let reason = match rng.pick(5) {
                         0 => ExitReason::Normal,
                         1 => ExitReason::Killed,
                         2 => ExitReason::OutOfMemory,
+                        3 => ExitReason::stopped("synthetic-vopr-stop"),
                         _ => ExitReason::SimulatedCrash,
                     };
                     rt.terminate_process(victim, reason);
@@ -417,6 +427,7 @@ fn run_fuzz_seed(
         ExecDriver::Sim(state) => state.sim.into_report().render_trace(),
         ExecDriver::Real { .. } => unreachable!("test uses simulated driver"),
     };
+    assert_eq!(root_heap.budget().used(), 0);
     Ok((trace, deliveries))
 }
 
@@ -455,12 +466,17 @@ fn vopr_per_sender_fifo_holds_while_cross_sender_order_varies() -> Result<(), Bo
         for seq in 0u64..6 {
             for sender in 1u64..=4 {
                 let mut wakes = Vec::new();
+                let payload = mo_heap::ChargedBytes::from_vec(
+                    rt.root_budget.clone(),
+                    seq.to_le_bytes().to_vec(),
+                )
+                .map_err(|_| std::io::Error::other("oom"))?;
                 rt.driver.with_coord(|st, sim| {
                     st.enqueue_data(
                         &mut wakes,
                         mbox_id,
                         sender,
-                        super::types::MessageEncoding::SameGen(seq.to_le_bytes().to_vec()),
+                        super::types::MessageEncoding::SameGen(payload),
                         sim,
                     );
                 });
@@ -476,10 +492,7 @@ fn vopr_per_sender_fifo_holds_while_cross_sender_order_varies() -> Result<(), Bo
             let MailboxEntry::Data { sender, bytes } = entry else {
                 return Err("unexpected signal".into());
             };
-            let raw = match &bytes {
-                super::types::MessageEncoding::SameGen(b)
-                | super::types::MessageEncoding::CrossGen(b) => b,
-            };
+            let raw = bytes.as_slice();
             let mut arr = [0u8; 8];
             arr.copy_from_slice(&raw[..8]);
             let seq = u64::from_le_bytes(arr);

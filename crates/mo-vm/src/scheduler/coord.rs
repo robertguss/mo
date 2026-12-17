@@ -3,16 +3,18 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use mo_def::limits::{MO_LIMIT_PROCESS_EXIT_HISTORY, MO_LIMIT_PROCESS_MAILBOX_SIGNALS};
+use mo_heap::HeapBudget;
 
 use crate::code_server::SharedCodeGen;
 
 use super::sim::SimDriver;
 use super::types::{
-    ExitReason, MailboxEntry, MailboxSlot, MessageEncoding, MetaWait, MonitorEntry, PendingDrain,
-    ProcMeta, ProcessesCap, SignalKind, WorkerEvent,
+    ChargedExitReason, ExitReason, MailboxEntry, MailboxSlot, MessageEncoding, MetaWait,
+    MonitorEntry, PendingDrain, ProcMeta, ProcessesCap, SignalKind, WorkerEvent,
 };
 
 pub(crate) struct CoordState {
+    pub(crate) root_budget: HeapBudget,
     pub(crate) current_gen_id: u64,
     pub(crate) has_old_gen: bool,
     pub(crate) shared_current_gen: Option<Arc<SharedCodeGen>>,
@@ -23,7 +25,7 @@ pub(crate) struct CoordState {
     pub(crate) active_main_pid: u64,
     pub(crate) mailboxes: HashMap<u64, MailboxSlot>,
     pub(crate) monitors: HashMap<u64, MonitorEntry>,
-    pub(crate) last_exit_reasons: HashMap<u64, ExitReason>,
+    pub(crate) last_exit_reasons: HashMap<u64, ChargedExitReason>,
     pub(crate) exit_history_order: VecDeque<u64>,
     pub(crate) bound_caps: Vec<Arc<ProcessesCap>>,
     pub(crate) live_children: usize,
@@ -36,7 +38,7 @@ pub(crate) struct CoordState {
 }
 
 impl CoordState {
-    pub(crate) fn new(current_gen_id: u64, max_workers: usize) -> Self {
+    pub(crate) fn new(current_gen_id: u64, max_workers: usize, root_budget: HeapBudget) -> Self {
         let slots = max_workers.max(1);
         let mut worker_idle = vec![true; slots];
         worker_idle[0] = false;
@@ -46,6 +48,7 @@ impl CoordState {
             ProcMeta::new(current_gen_id, Some(0), Vec::new(), BTreeSet::new(), None),
         );
         Self {
+            root_budget,
             current_gen_id,
             has_old_gen: false,
             shared_current_gen: None,
@@ -70,7 +73,8 @@ impl CoordState {
     }
 
     pub(crate) fn take_for_sim(&mut self) -> Self {
-        std::mem::replace(self, Self::new(self.current_gen_id, 1))
+        let budget = self.root_budget.clone();
+        std::mem::replace(self, Self::new(self.current_gen_id, 1, budget))
     }
 
     pub(crate) fn track_bound_cap(&mut self, cap: &Arc<ProcessesCap>) {
@@ -97,7 +101,8 @@ impl CoordState {
         {
             self.last_exit_reasons.remove(&oldest);
         }
-        self.last_exit_reasons.insert(pid, reason);
+        let charged = ChargedExitReason::charge(&self.root_budget, reason);
+        self.last_exit_reasons.insert(pid, charged);
         self.exit_history_order.push_back(pid);
     }
 
@@ -267,8 +272,8 @@ impl CoordState {
                         .try_inject_fault(|| format!("duplicate(m{mailbox_id},from=p{sender_pid})"))
                         .is_some()
                     && let Some(MailboxEntry::Data { bytes: orig, .. }) = slot.queue.back()
+                    && let Ok(dup_bytes) = orig.try_clone()
                 {
-                    let dup_bytes = orig.clone();
                     slot.queue.push_back(MailboxEntry::Data {
                         sender: sender_pid,
                         bytes: dup_bytes,
@@ -567,13 +572,14 @@ impl CoordState {
                     if let Some(slot) = self.mailboxes.get_mut(&entry.dest_mailbox_id) {
                         slot.attached_monitors.remove(&mon_id);
                     }
+                    let charged = ChargedExitReason::charge(&self.root_budget, reason.clone());
                     if let Err(overflow_pid) = self.try_enqueue_signal(
                         wakes,
                         entry.dest_mailbox_id,
                         SignalKind::Down {
                             monitor_id: mon_id,
                             target_pid: dead_pid,
-                            reason: reason.clone(),
+                            reason: charged,
                         },
                     ) {
                         self.enqueue_overflow_victim(wakes, &mut queue, overflow_pid);
@@ -614,12 +620,13 @@ impl CoordState {
                     continue;
                 };
                 if let Some(mbox_id) = trap_mbox {
+                    let charged = ChargedExitReason::charge(&self.root_budget, reason.clone());
                     if let Err(overflow_pid) = self.try_enqueue_signal(
                         wakes,
                         mbox_id,
                         SignalKind::Exit {
                             from_pid: dead_pid,
-                            reason: reason.clone(),
+                            reason: charged,
                         },
                     ) {
                         self.enqueue_overflow_victim(wakes, &mut queue, overflow_pid);

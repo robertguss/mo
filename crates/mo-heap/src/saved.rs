@@ -9,7 +9,7 @@ use mo_def::limits::{
 };
 
 use crate::table::{MoMap, MoSet};
-use crate::{Heap, HeapObj, ProcessPid, Value};
+use crate::{ChargedBytes, Heap, HeapBudget, HeapObj, ProcessPid, Value};
 
 const SAVED_MAGIC: &[u8; 5] = b"MOSV\x01";
 const MESSAGE_MAGIC: &[u8; 4] = b"MOMS";
@@ -760,6 +760,39 @@ pub fn encode_message(
     Ok(bytes)
 }
 
+pub fn encode_message_charged(
+    budget: &HeapBudget,
+    types: &TypeTable,
+    ty: u32,
+    val: &Value,
+    byte_limit: usize,
+) -> Result<ChargedBytes, SavedError> {
+    let mut bytes = ChargedBytes::new(budget.clone());
+    let mut w = Writer {
+        out: Output::Charged(&mut bytes),
+        limit: byte_limit,
+        track_sharing: false,
+        shared: false,
+        visited: HashSet::new(),
+        allow_process_handles: true,
+        canonical: false,
+        has_nan: false,
+    };
+    w.append(MESSAGE_MAGIC)?;
+    w.write_u32(ty)?;
+    let mut nodes = 0u32;
+    encode_inner(
+        types,
+        ty,
+        val,
+        &mut w,
+        0,
+        &mut nodes,
+        MO_LIMIT_SAVED_NODES as u32,
+    )?;
+    Ok(bytes)
+}
+
 pub fn encode_process_message(
     types: &TypeTable,
     ty: u32,
@@ -772,6 +805,44 @@ pub fn encode_process_message(
     let mut bytes = Vec::new();
     let mut w = Writer {
         out: Output::Plain(&mut bytes),
+        limit: byte_limit,
+        track_sharing: false,
+        shared: false,
+        visited: HashSet::new(),
+        allow_process_handles: true,
+        canonical: false,
+        has_nan: false,
+    };
+    w.append(PROCESS_MESSAGE_MAGIC)?;
+    let shape_len = u32::try_from(shape.len()).map_err(|_| SavedError::TooLarge)?;
+    w.write_u32(shape_len)?;
+    w.append(&shape)?;
+    let mut nodes = 0u32;
+    encode_inner(
+        types,
+        ty,
+        val,
+        &mut w,
+        0,
+        &mut nodes,
+        MO_LIMIT_SAVED_NODES as u32,
+    )?;
+    Ok(bytes)
+}
+
+pub fn encode_process_message_charged(
+    budget: &HeapBudget,
+    types: &TypeTable,
+    ty: u32,
+    val: &Value,
+    byte_limit: usize,
+) -> Result<ChargedBytes, SavedError> {
+    let mut shape = Vec::new();
+    write_process_schema(types, ty, &mut shape)?;
+
+    let mut bytes = ChargedBytes::new(budget.clone());
+    let mut w = Writer {
+        out: Output::Charged(&mut bytes),
         limit: byte_limit,
         track_sharing: false,
         shared: false,

@@ -168,8 +168,10 @@ fn decode_encoded_message(
     bytes: &MessageEncoding,
 ) -> Result<Value, SavedError> {
     match bytes {
-        MessageEncoding::SameGen(raw) => decode_message(heap, types, msg_ty, raw),
-        MessageEncoding::CrossGen(raw) => decode_process_message(heap, types, msg_ty, raw),
+        MessageEncoding::SameGen(raw) => decode_message(heap, types, msg_ty, raw.as_slice()),
+        MessageEncoding::CrossGen(raw) => {
+            decode_process_message(heap, types, msg_ty, raw.as_slice())
+        }
     }
 }
 
@@ -207,7 +209,7 @@ pub(super) fn decode_received_entry(
             let mon = heap
                 .alloc_capability(Capability::MonitorRef, mon_ty, Rc::new(monitor_id))
                 .map_err(|_| SavedError::Memory)?;
-            let r = build_exit_reason(heap, types, reason_ty, &reason)
+            let r = build_exit_reason(heap, types, reason_ty, &reason.reason)
                 .map_err(|_| SavedError::Memory)?;
             heap.make_case(types, item_ty, INBOX_TAG_DOWN, vec![mon, r])
                 .map_err(|_| SavedError::Memory)?
@@ -218,7 +220,7 @@ pub(super) fn decode_received_entry(
             let from = heap
                 .alloc_capability(Capability::ProcessId, from_ty, Rc::new(from_pid))
                 .map_err(|_| SavedError::Memory)?;
-            let r = build_exit_reason(heap, types, reason_ty, &reason)
+            let r = build_exit_reason(heap, types, reason_ty, &reason.reason)
                 .map_err(|_| SavedError::Memory)?;
             heap.make_case(types, item_ty, INBOX_TAG_EXIT, vec![from, r])
                 .map_err(|_| SavedError::Memory)?
@@ -265,18 +267,21 @@ fn validate_encoded_for_swap(
     match bytes {
         MessageEncoding::SameGen(raw) => {
             if slot_gen != cur_gen {
-                if raw.len() < 8 || &raw[..4] != b"MOMS" {
+                let slice = raw.as_slice();
+                if slice.len() < 8 || &slice[..4] != b"MOMS" {
                     return Err(SwapStateError::SchemaMismatch);
                 }
-                let ty = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                let ty = u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
                 if ty != old_msg_ty {
                     return Err(SwapStateError::SchemaMismatch);
                 }
             }
             Ok(())
         }
-        MessageEncoding::CrossGen(raw) => check_process_message_schema(raw, cur_msg_schema)
-            .map_err(|_| SwapStateError::SchemaMismatch),
+        MessageEncoding::CrossGen(raw) => {
+            check_process_message_schema(raw.as_slice(), cur_msg_schema)
+                .map_err(|_| SwapStateError::SchemaMismatch)
+        }
     }
 }
 
@@ -314,12 +319,12 @@ pub(super) fn commit_mailbox_transcode(
                 ..
             } = entry
             {
-                raw[4..8].copy_from_slice(&new_ty_bytes);
+                raw.as_mut_slice()[4..8].copy_from_slice(&new_ty_bytes);
             }
         }
         for waiter in send_waiters.iter_mut() {
             if let MessageEncoding::SameGen(raw) = &mut waiter.bytes {
-                raw[4..8].copy_from_slice(&new_ty_bytes);
+                raw.as_mut_slice()[4..8].copy_from_slice(&new_ty_bytes);
             }
         }
     }

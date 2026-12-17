@@ -34,16 +34,35 @@ pub enum HeapError {
     OutOfMemory,
 }
 
+#[derive(Debug)]
+struct CreditEntry {
+    unused: Weak<AtomicIsize>,
+    owner: Weak<BudgetInner>,
+}
+
 #[derive(Debug, Default)]
 struct BudgetInner {
     used: AtomicUsize,
     reserved: AtomicUsize,
-    credits: Mutex<Vec<Weak<AtomicIsize>>>,
+    credits: Mutex<Vec<CreditEntry>>,
     peak: AtomicUsize,
     limit: AtomicUsize,
     scratch_used: AtomicUsize,
     scratch_peak: AtomicUsize,
     alloc_count: AtomicU64,
+    parent: Option<HeapBudget>,
+}
+
+impl Drop for BudgetInner {
+    fn drop(&mut self) {
+        let mut cursor = self.parent.take();
+        while let Some(budget) = cursor {
+            match Arc::try_unwrap(budget.inner) {
+                Ok(mut inner) => cursor = inner.parent.take(),
+                Err(_) => break,
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -51,14 +70,42 @@ pub struct HeapBudget {
     inner: Arc<BudgetInner>,
 }
 
+impl BudgetInner {
+    fn with_limit(limit: usize, parent: Option<HeapBudget>) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            reserved: AtomicUsize::new(0),
+            credits: Mutex::new(Vec::new()),
+            peak: AtomicUsize::new(0),
+            limit: AtomicUsize::new(limit),
+            scratch_used: AtomicUsize::new(0),
+            scratch_peak: AtomicUsize::new(0),
+            alloc_count: AtomicU64::new(0),
+            parent,
+        }
+    }
+}
+
 impl HeapBudget {
     pub fn new(limit: usize) -> Self {
         Self {
-            inner: Arc::new(BudgetInner {
-                limit: AtomicUsize::new(limit),
-                ..BudgetInner::default()
-            }),
+            inner: Arc::new(BudgetInner::with_limit(limit, None)),
         }
+    }
+
+    pub fn child(&self, limit: usize) -> Self {
+        let clamped = limit.min(self.limit());
+        Self {
+            inner: Arc::new(BudgetInner::with_limit(clamped, Some(self.clone()))),
+        }
+    }
+
+    fn root(&self) -> &Self {
+        let mut cur = self;
+        while let Some(ref parent) = cur.inner.parent {
+            cur = parent;
+        }
+        cur
     }
 
     pub fn same_budget(&self, other: &Self) -> bool {
@@ -79,11 +126,12 @@ impl HeapBudget {
 
     pub fn set_limit(&self, limit: usize) {
         let mut credits = self
+            .root()
             .inner
             .credits
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.reclaim(&mut credits);
+        Self::reclaim_credits(&mut credits);
         self.inner.limit.store(limit, Ordering::Relaxed);
     }
 
@@ -101,49 +149,106 @@ impl HeapBudget {
     }
 
     pub(crate) fn record_alloc(&self) {
-        self.inner.alloc_count.fetch_add(1, Ordering::Relaxed);
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            node.inner.alloc_count.fetch_add(1, Ordering::Relaxed);
+            cur = node.inner.parent.as_ref();
+        }
     }
 
-    fn reserve(&self, bytes: usize, quantum: usize) -> Result<usize, HeapError> {
+    fn max_available_up_chain(&self) -> usize {
+        let mut avail = self
+            .limit()
+            .saturating_sub(self.inner.reserved.load(Ordering::Relaxed));
+        let mut cur = self.inner.parent.as_ref();
+        while let Some(node) = cur {
+            let node_avail = node
+                .limit()
+                .saturating_sub(node.inner.reserved.load(Ordering::Relaxed));
+            avail = avail.min(node_avail);
+            cur = node.inner.parent.as_ref();
+        }
+        avail
+    }
+
+    fn reserve_exact(&self, bytes: usize) -> Result<(), HeapError> {
         let mut current = self.inner.reserved.load(Ordering::Relaxed);
         loop {
             let available = self.limit().saturating_sub(current);
             if bytes > available {
                 return Err(HeapError::OutOfMemory);
             }
-            let grant = available.min(quantum.max(bytes));
             match self.inner.reserved.compare_exchange_weak(
                 current,
-                current + grant,
+                current + bytes,
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return Ok(grant),
+                Ok(_) => break,
                 Err(observed) => current = observed,
             }
         }
+        if let Some(ref parent) = self.inner.parent
+            && let Err(err) = parent.reserve_exact(bytes)
+        {
+            self.inner.reserved.fetch_sub(bytes, Ordering::Relaxed);
+            return Err(err);
+        }
+        Ok(())
     }
 
-    fn reclaim(&self, credits: &mut Vec<Weak<AtomicIsize>>) {
-        credits.retain(|weak| {
-            let Some(credit) = weak.upgrade() else {
+    fn reserve(&self, bytes: usize, quantum: usize) -> Result<usize, HeapError> {
+        let target = quantum.max(bytes);
+        if target > bytes {
+            let avail = self.max_available_up_chain();
+            let desired = avail.min(target);
+            if desired >= bytes && self.reserve_exact(desired).is_ok() {
+                return Ok(desired);
+            }
+        }
+        self.reserve_exact(bytes)?;
+        Ok(bytes)
+    }
+
+    fn release_reserved_inner(start: &BudgetInner, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        start.reserved.fetch_sub(bytes, Ordering::Relaxed);
+        let mut cur = start.parent.as_ref();
+        while let Some(node) = cur {
+            node.inner.reserved.fetch_sub(bytes, Ordering::Relaxed);
+            cur = node.inner.parent.as_ref();
+        }
+    }
+
+    fn release_reserved_up_chain(&self, bytes: usize) {
+        Self::release_reserved_inner(&self.inner, bytes);
+    }
+
+    fn reclaim_credits(credits: &mut Vec<CreditEntry>) {
+        credits.retain(|entry| {
+            let (Some(credit), Some(owner)) = (entry.unused.upgrade(), entry.owner.upgrade())
+            else {
                 return false;
             };
             if let Ok(unused) = credit.try_update(Ordering::Relaxed, Ordering::Relaxed, |unused| {
                 (unused > 0).then_some(0)
             }) {
-                self.inner
-                    .reserved
-                    .fetch_sub(unused as usize, Ordering::Relaxed);
+                Self::release_reserved_inner(&owner, unused as usize);
             }
             true
         });
     }
 
     fn record_charge(&self, bytes: usize) {
-        let next = self.inner.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        if next > self.peak() {
-            self.inner.peak.fetch_max(next, Ordering::Relaxed);
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            let next = node.inner.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            if next > node.peak() {
+                node.inner.peak.fetch_max(next, Ordering::Relaxed);
+            }
+            cur = node.inner.parent.as_ref();
         }
     }
 
@@ -153,11 +258,12 @@ impl HeapBudget {
         }
         if self.reserve(bytes, bytes).is_err() {
             let mut credits = self
+                .root()
                 .inner
                 .credits
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            self.reclaim(&mut credits);
+            Self::reclaim_credits(&mut credits);
             self.reserve(bytes, bytes)?;
         }
         self.record_charge(bytes);
@@ -166,15 +272,59 @@ impl HeapBudget {
 
     pub fn release(&self, bytes: usize) {
         if bytes != 0 {
-            self.inner.used.fetch_sub(bytes, Ordering::Relaxed);
-            self.inner.reserved.fetch_sub(bytes, Ordering::Relaxed);
+            let mut cur = Some(self);
+            while let Some(node) = cur {
+                node.inner.used.fetch_sub(bytes, Ordering::Relaxed);
+                node.inner.reserved.fetch_sub(bytes, Ordering::Relaxed);
+                cur = node.inner.parent.as_ref();
+            }
         }
     }
 
     pub fn can_charge(&self, bytes: usize) -> bool {
-        let used = self.inner.used.load(Ordering::Relaxed);
-        let limit = self.inner.limit.load(Ordering::Relaxed);
-        used.checked_add(bytes).is_some_and(|next| next <= limit)
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            let used = node.inner.used.load(Ordering::Relaxed);
+            let limit = node.inner.limit.load(Ordering::Relaxed);
+            if !used.checked_add(bytes).is_some_and(|next| next <= limit) {
+                return false;
+            }
+            cur = node.inner.parent.as_ref();
+        }
+        true
+    }
+}
+
+#[derive(Debug)]
+pub struct BudgetLease {
+    budget: HeapBudget,
+    bytes: usize,
+}
+
+impl BudgetLease {
+    pub fn acquire(budget: &HeapBudget, bytes: usize) -> Result<Self, HeapError> {
+        budget.charge(bytes)?;
+        Ok(Self {
+            budget: budget.clone(),
+            bytes,
+        })
+    }
+
+    pub fn try_clone(&self) -> Result<Self, HeapError> {
+        Self::acquire(&self.budget, self.bytes)
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.budget.release(self.bytes);
+        }
     }
 }
 
@@ -199,7 +349,10 @@ impl LocalBudget {
 
     #[inline]
     fn is_exclusive(&self) -> bool {
-        !self.registered.get() && !self.exposed.get() && Arc::strong_count(&self.shared.inner) == 1
+        self.shared.inner.parent.is_none()
+            && !self.registered.get()
+            && !self.exposed.get()
+            && Arc::strong_count(&self.shared.inner) == 1
     }
 
     #[inline]
@@ -235,25 +388,28 @@ impl LocalBudget {
 
         let mut credits = self
             .shared
+            .root()
             .inner
             .credits
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let remainder = self.unused.swap(0, Ordering::Relaxed);
-        self.shared
-            .inner
-            .reserved
-            .fetch_sub(remainder as usize, Ordering::Relaxed);
+        if remainder > 0 {
+            self.shared.release_reserved_up_chain(remainder as usize);
+        }
         let grant = match self.shared.reserve(bytes, LOCAL_QUANTUM) {
             Ok(grant) => grant,
             Err(_) => {
-                self.shared.reclaim(&mut credits);
+                HeapBudget::reclaim_credits(&mut credits);
                 self.shared.reserve(bytes, LOCAL_QUANTUM)?
             }
         };
         if grant > bytes && !self.registered.replace(true) {
-            credits.retain(|credit| credit.strong_count() != 0);
-            credits.push(Arc::downgrade(&self.unused));
+            credits.retain(|entry| entry.unused.strong_count() != 0);
+            credits.push(CreditEntry {
+                unused: Arc::downgrade(&self.unused),
+                owner: Arc::downgrade(&self.shared.inner),
+            });
         }
         self.unused
             .store((grant - bytes) as isize, Ordering::Relaxed);
@@ -296,14 +452,13 @@ impl LocalBudget {
 impl Drop for LocalBudget {
     fn drop(&mut self) {
         let unused = self.unused.swap(0, Ordering::Relaxed);
-        self.shared
-            .inner
-            .reserved
-            .fetch_sub(unused as usize, Ordering::Relaxed);
+        if unused > 0 {
+            self.shared.release_reserved_up_chain(unused as usize);
+        }
         if self.registered.get()
-            && let Ok(mut credits) = self.shared.inner.credits.try_lock()
+            && let Ok(mut credits) = self.shared.root().inner.credits.try_lock()
         {
-            credits.retain(|credit| credit.as_ptr() != Arc::as_ptr(&self.unused));
+            credits.retain(|entry| entry.unused.as_ptr() != Arc::as_ptr(&self.unused));
         }
     }
 }
@@ -382,8 +537,35 @@ impl ChargedBytes {
         }
     }
 
+    pub fn from_vec(budget: HeapBudget, bytes: Vec<u8>) -> Result<Self, HeapError> {
+        budget.charge(bytes.len())?;
+        Ok(Self { budget, bytes })
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         &self.bytes
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+
+    pub fn try_clone(&self) -> Result<Self, HeapError> {
+        self.budget.charge(self.bytes.len())?;
+        Ok(Self {
+            budget: self.budget.clone(),
+            bytes: self.bytes.clone(),
+        })
     }
 
     pub fn extend(&mut self, bytes: &[u8]) -> Result<(), HeapError> {
@@ -2813,5 +2995,77 @@ mod tests {
             &sa,
             &sb
         ));
+    }
+
+    #[test]
+    fn hierarchical_budget_enforces_child_and_parent_caps_and_reclaims_quanta() {
+        let root = HeapBudget::new(128 * 1024);
+        let c1_budget = root.child(96 * 1024);
+        let c2_budget = root.child(96 * 1024);
+        assert_eq!(c1_budget.limit(), 96 * 1024);
+        assert_eq!(root.child(256 * 1024).limit(), 128 * 1024);
+
+        let h1 = Heap::with_budget(c1_budget.clone());
+        let h2 = Heap::with_budget(c2_budget.clone());
+
+        assert!(matches!(
+            h1.alloc_bytes(vec![1u8; 100 * 1024]),
+            Err(HeapError::OutOfMemory)
+        ));
+
+        let b1 = h1.alloc_bytes(vec![1u8; 72 * 1024]).unwrap();
+        assert!(c1_budget.used() >= 72 * 1024);
+        assert_eq!(root.used(), c1_budget.used());
+
+        let b2 = h2.alloc_bytes(vec![2u8; 50 * 1024]).unwrap();
+        assert_eq!(root.used(), c1_budget.used() + c2_budget.used());
+        assert!(root.used() <= root.limit());
+
+        assert!(matches!(
+            h2.alloc_bytes(vec![3u8; 16 * 1024]),
+            Err(HeapError::OutOfMemory)
+        ));
+
+        drop(b1);
+        let b3 = h2.alloc_bytes(vec![4u8; 40 * 1024]).unwrap();
+        drop(b2);
+        drop(b3);
+        drop(h1);
+        drop(h2);
+        assert_eq!(root.used(), 0);
+        assert_eq!(c1_budget.used(), 0);
+        assert_eq!(c2_budget.used(), 0);
+
+        let lease = BudgetLease::acquire(&root, 80 * 1024).unwrap();
+        assert_eq!(root.used(), 80 * 1024);
+        assert!(matches!(lease.try_clone(), Err(HeapError::OutOfMemory)));
+        let charged = ChargedBytes::from_vec(root.clone(), vec![7u8; 40 * 1024]).unwrap();
+        assert!(matches!(charged.try_clone(), Err(HeapError::OutOfMemory)));
+        drop(charged);
+        drop(lease);
+        assert_eq!(root.used(), 0);
+
+        let shared_root = HeapBudget::new(256 * 1024);
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let child = shared_root.child(192 * 1024);
+            handles.push(std::thread::spawn(move || {
+                let heap = Heap::with_budget(child);
+                let mut held = Vec::new();
+                for _ in 0..64 {
+                    if let Ok(v) = heap.alloc_bytes(vec![9u8; 4096]) {
+                        held.push(v);
+                    } else {
+                        held.clear();
+                    }
+                }
+                drop(held);
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(shared_root.peak() <= shared_root.limit());
+        assert_eq!(shared_root.used(), 0);
     }
 }

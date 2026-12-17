@@ -1364,6 +1364,7 @@ pub fn run_serve_hybrid(
                             scheduler_workers: opts
                                 .schedulers
                                 .unwrap_or_else(mo_vm::default_scheduler_workers),
+                            actor_call_timeout: None,
                         },
                         &mut host,
                         upgrade_rx,

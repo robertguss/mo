@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use mo_def::limits::{MO_CLI_SERVE_TICK_US, MO_LIMIT_UPGRADE_COMMIT_US, MO_SOURCE_STACK_SIZE};
-use mo_vm::{ActorBackend, ActorCallReply, ActorInspectInfo, inspect_actor_state};
+use mo_vm::{ActorBackend, ActorCallReply, ActorInspectInfo, ActorReplySink, inspect_actor_state};
 
 use crate::listener::{Listener, ListenerInjectHandle};
 use crate::protocol::server::{AdminConfig, ProtocolServer, UpgradeSync};
@@ -21,7 +21,8 @@ enum DurableActorMsg {
         tool: u32,
         tool_name: String,
         encoded_args: Vec<Vec<u8>>,
-        reply: mpsc::SyncSender<ActorCallReply>,
+        cancel: Arc<AtomicBool>,
+        reply: ActorReplySink,
     },
     Inspect {
         reply: mpsc::SyncSender<ActorInspectInfo>,
@@ -84,10 +85,14 @@ fn handle_actor_msg(
             tool,
             tool_name,
             encoded_args,
+            cancel,
             reply,
         } => {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
             let Some(resolved_tool) = server.resolve_external_tool(tool, &tool_name) else {
-                let _ = reply.send(ActorCallReply::Other(format!(
+                reply.send(ActorCallReply::Other(format!(
                     "Actor tool `{tool_name}` is not present in the active generation"
                 )));
                 return;
@@ -95,7 +100,7 @@ fn handle_actor_msg(
             let res = server.dispatch_external_call(resolved_tool, &encoded_args);
             call_count.fetch_add(1, Ordering::Relaxed);
             let out = map_tool_call_reply(server, resolved_tool, res);
-            let _ = reply.send(out);
+            reply.send(out);
         }
         DurableActorMsg::Inspect { reply } => {
             let svc = server.service();
@@ -659,7 +664,8 @@ impl ActorBackend for DurableActorHost {
                 tool,
                 tool_name: tool_name.to_string(),
                 encoded_args,
-                reply: reply_tx,
+                cancel: Arc::new(AtomicBool::new(false)),
+                reply: ActorReplySink::Channel(reply_tx),
             })
             .is_err()
         {
@@ -667,6 +673,44 @@ impl ActorBackend for DurableActorHost {
         }
         self.primary_wake.wake();
         reply_rx.recv().unwrap_or(ActorCallReply::Down)
+    }
+
+    fn call_async(
+        &self,
+        tool: u32,
+        tool_name: &str,
+        encoded_args: Vec<Vec<u8>>,
+        cancel: Arc<AtomicBool>,
+        on_reply: Box<dyn FnOnce(ActorCallReply) + Send + 'static>,
+    ) {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        if self.stopped.load(Ordering::Relaxed) || thread::current().id() == self.owner_thread {
+            on_reply(ActorCallReply::Down);
+            return;
+        }
+        let sender = {
+            let guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        let Some(tx) = sender else {
+            on_reply(ActorCallReply::Down);
+            return;
+        };
+        if let Err(mpsc::SendError(DurableActorMsg::Call { reply, .. })) =
+            tx.send(DurableActorMsg::Call {
+                tool,
+                tool_name: tool_name.to_string(),
+                encoded_args,
+                cancel,
+                reply: ActorReplySink::Callback(on_reply),
+            })
+        {
+            reply.send(ActorCallReply::Down);
+            return;
+        }
+        self.primary_wake.wake();
     }
 
     fn is_running(&self) -> bool {
@@ -701,5 +745,154 @@ fn map_tool_call_reply(
             res.error_message
                 .unwrap_or_else(|| format!("Actor call: {}", service_status_text(other))),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::bundle::{BundleFile, write_bundle};
+    use crate::upgrade::bundle::compile_bundle_for;
+    use mo_base::{DiagBag, SourceMap};
+
+    #[test]
+    fn durable_actor_call_async_skips_cancelled_queued_mutation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "mo-durable-cancel-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let src = r##"module CancelCounter
+
+durable actor Counter
+  state Int = 0
+  calls slow_read, bump, get
+end
+
+fn busy(n: Int) : Int
+  var i = 0
+  var acc = 0
+  while i < n
+    acc = (acc + i) % 1000000
+    i = i + 1
+  end
+  acc
+end
+
+fn slow_read(s: Int, _t: Time) : Text
+  _ = busy(40000)
+  "#{s}"
+end
+
+fn bump(s: Int, _t: Time) : (Int, Int)
+  (s + 1, s + 1)
+end
+
+fn get(s: Int, _t: Time) : Text
+  "#{s}"
+end
+"##;
+        let (bundle, digest) = write_bundle(
+            "main.mo",
+            &[BundleFile {
+                path: "main.mo".to_string(),
+                content: src.as_bytes().to_vec(),
+            }],
+        )
+        .ok_or("write_bundle failed")?;
+        let mut sources = SourceMap::new();
+        let mut diags = DiagBag::new();
+        let compiled = compile_bundle_for(
+            &bundle,
+            None,
+            None,
+            None,
+            None,
+            [0u8; 32],
+            Some("Counter"),
+            &mut diags,
+            &mut sources,
+        )
+        .ok_or_else(|| format!("compile_bundle_for failed: {:?}", diags.items()))?;
+        let abi = actor_call_abi(compiled.image.file(), 0).ok_or("missing abi")?;
+        let db_path = dir.join("counter.sqlite");
+        let cfg = DurableActorStartConfig {
+            bundle_spec: OwnedDurableBundleSpec {
+                engine: mo_vm::Engine::Vm,
+                candidate: Some((bundle, digest)),
+                initial_context: None,
+                actor: Some("Counter".to_string()),
+                db_path,
+                library: None,
+                upgrade: false,
+                adopt: false,
+                migration: None,
+                unconfined: true,
+                limits: mo_vm::Limits::default(),
+                executable: PathBuf::from("/bin/false"),
+                build_digest: [0u8; 32],
+                now_monotonic_us: 0,
+            },
+            actor_name: "Counter".to_string(),
+            module_name: "CancelCounter".to_string(),
+            upgrade_actor_selector: None,
+            descriptor: 0,
+            actor_call_abi: abi,
+            authorities: Vec::new(),
+            admin_listener: None,
+            upgrade_sync: None,
+            on_stop_wake: None,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let host = DurableActorHost::start(cfg, &mut out, &mut err)
+            .map_err(|rc| format!("start failed ({rc}): {}", String::from_utf8_lossy(&err)))?;
+
+        let (slow_tx, slow_rx) = mpsc::sync_channel(1);
+        let slow_cancel = Arc::new(AtomicBool::new(false));
+        host.call_async(
+            0,
+            "slow_read",
+            Vec::new(),
+            slow_cancel,
+            Box::new(move |reply| {
+                let _ = slow_tx.send(reply);
+            }),
+        );
+
+        let (bump_tx, bump_rx) = mpsc::sync_channel(1);
+        let bump_cancel = Arc::new(AtomicBool::new(false));
+        host.call_async(
+            1,
+            "bump",
+            Vec::new(),
+            Arc::clone(&bump_cancel),
+            Box::new(move |reply| {
+                let _ = bump_tx.send(reply);
+            }),
+        );
+        bump_cancel.store(true, Ordering::Release);
+
+        let slow_reply = slow_rx.recv_timeout(Duration::from_secs(10))?;
+        assert!(matches!(slow_reply, ActorCallReply::Ok { .. }));
+        assert!(bump_rx.try_recv().is_err());
+
+        let get_reply = host.call(2, "get", Vec::new());
+        let ActorCallReply::Ok { bytes, .. } = get_reply else {
+            return Err("expected Ok from get".into());
+        };
+        let heap = mo_heap::Heap::new(1024 * 1024);
+        let get_ty = compiled.image.file().services[0].tools[2].result_type;
+        let val = mo_heap::saved::decode_value(&heap, &compiled.image.file().types, get_ty, &bytes)
+            .map_err(|e| e.refusal_message())?;
+        assert_eq!(val.as_text(), "0");
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

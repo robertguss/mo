@@ -115,14 +115,17 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
 
 ### P9. Stack, call depth, and heap are bounded
 
-*Every VM process enforces `--max-stack` (default 8 MiB), `--max-depth` (default 10,000), `--max-heap` (default 1 GiB), and per-value ceilings (`MO_LIMIT_VALUE_BYTES`). Exceeding any limit stops cleanly with a defect report.*
+*Every VM process enforces `--max-stack` (default 8 MiB), `--max-depth` (default 10,000), `--max-heap` (default 1 GiB, accepted by `mo run`, `mo test`, `mo query`, and `mo serve`), and per-value ceilings (`MO_LIMIT_VALUE_BYTES`). Exceeding any limit stops cleanly with a defect report.*
 
-- **Enforced by:** `mo-vm` stack/depth checks and `mo-heap` `HeapBudget` accounting. Service handlers, queries, tests, and `mo run --sandbox` additionally enforce instruction budgets (`MO_LIMIT_SERVICE_WORK`, `--max-work`). `mo run --sandbox` splits execution into two confined/rlimited stages (Stage 1 compiles untrusted source to a private `0700` scratch `.bc` with `Network::Denied` and read-only source access; Stage 2 executes verified bytecode under `Image::init_bounded_remaining` so `--max-work` bounds both global initializers and `main`) and caps parent stdout/stderr capture to `MO_LIMIT_COMMAND_OUTPUT_BYTES` (4 MiB).
-- **Evidence:** `crates/mo-heap`, `crates/mo-vm`, `crates/mo-service`, `crates/mo-cli/tests/confinement_tests.rs`, and `ci/check_cli.py` limit tests.
-- **Not covered (open gaps tracked in Roadmap Phase 1):**
+- **Enforced by:**
+  - `mo-vm` stack/depth checks and hierarchical `mo-heap` `HeapBudget` accounting (`HeapBudget::child` with root-anchored `LOCAL_QUANTUM` reclamation) bounding root, spawned child, HTTP handler, swapped, upgraded, and offloaded `PureHostIo` heaps under one aggregate `--max-heap` ceiling.
+  - Cross-process mailbox messages and parked `send_wait` buffers (`ChargedBytes`), `ExitReason::Stopped` text in signals/exit history (`BudgetLease`), and queued multi-core `SpawnJob` closure seeds (`BudgetLease`) are RAII-charged against the root `HeapBudget` and trigger `OutOfMemory` cleanly when saturated.
+  - Non-blocking `mio` `epoll`/`kqueue` `SocketReactor` (`crates/mo-host/src/reactor.rs`) drives `HttpServer` and outbound `Network` sockets with 0 Hz idle CPU and bounded total write deadlines (`MO_LIMIT_HTTP_SERVER_WRITE_TIMEOUT_MS`), reserving `IoPool` threads strictly for blocking SQLite/file/command/DNS work; `Opcode::Sim` calls into `DurableActorHost` and `SharedActorRuntime` suspend callers with `MO_LIMIT_ACTOR_CALL_TIMEOUT_MS` (30 s) deadlines and pre-dispatch cancellation rather than blocking OS scheduler threads.
+  - Service handlers, queries, tests, and `mo run --sandbox` additionally enforce instruction budgets (`MO_LIMIT_SERVICE_WORK`, `--max-work`). `mo run --sandbox` splits execution into two confined/rlimited stages (Stage 1 compiles untrusted source to a private `0700` scratch `.bc` with `Network::Denied` and read-only source access; Stage 2 executes verified bytecode under `Image::init_bounded_remaining` so `--max-work` bounds both global initializers and `main`) and caps parent stdout/stderr capture to `MO_LIMIT_COMMAND_OUTPUT_BYTES` (4 MiB).
+- **Evidence:** `crates/mo-heap` hierarchical budget tests, `crates/mo-vm` VOPR byte-conservation invariants, `crates/mo-service` durable actor cancellation tests, `crates/mo-cli/tests/{confinement_tests,reactor_http_network_tests,sim_offload_and_memory_tests}.rs`, and `ci/check_cli.py` limit tests.
+- **Not covered:**
   - Default `mo run` enforces no wall-clock or instruction limit.
-  - Spawned BEAM processes each get independent heaps (up to `1024 × --max-heap`) and unbudgeted cross-process mailbox buffers (`Vec<u8>`) with no aggregate process-tree memory cap.
-  - `HttpServer` shares 32 blocking `IoPool` worker threads across all sockets/I/O, allowing 32 stalled connections (Slowloris) to starve the server.
+  - Native allocations outside `mo-heap` (such as SQLite's internal C page cache, TLS session state, and OS thread stacks) are bounded by connection/worker counts and OS `rlimit` rather than counted byte-for-byte in `HeapBudget`.
 
 ### P10. Defects stop cleanly with isolated heaps
 
@@ -170,7 +173,7 @@ These are explicitly not guaranteed today (open P0/P1 audit items are tracked in
 
 1. **Bundled C dependency (SQLite) & Cranelift JIT.** While all 17 non-JIT Mo crates enforce `#![forbid(unsafe_code)]` (with `mo-jit` confining two `unsafe` blocks to its 45-line `trampoline.rs`) and link zero OpenSSL, SQLite itself is C code compiled into `rusqlite` (`bundled` feature), `ring` contains assembly/C cryptographic primitives, and `mo-jit` emits native machine code via Cranelift.
 2. **OS-level confinement applies at the child boundary.** Ordinary `mo run`, `mo test`, and the `mo serve` parent use Mo's capability boundary and safe-Rust runtime. `Command` children and `mo run --sandbox` stages fail closed when OS confinement is unavailable (unless `--unconfined` is explicitly passed to `mo run --sandbox`).
-3. **Open P1 availability & memory-cap items.** 32-connection `HttpServer` Slowloris starvation, `Opcode::Sim` OS-thread blocking on actor replies, and aggregate BEAM process-tree / mailbox memory caps (Roadmap Phase 1) remain open and tracked in [ROADMAP.md](../ROADMAP.md).
+3. **Native allocations outside `HeapBudget`.** Aggregate process-tree VM heaps, mailboxes, exit messages, spawn seeds, and `PureHostIo` buffers are bounded by `--max-heap`, while C/OS allocations (SQLite page cache, TLS buffers, OS thread stacks) rely on connection/worker limits and OS `rlimit`s.
 4. **Verified bytecode, not verified compiler.** A bug in `mo-check`, `mo-lower`, or `mo-codegen` can produce verified bytecode that miscompiles the source semantics; Lean proofs cover pure sequential Core + 28 modeled I/O ops only (120 of 148 `IoOp`s are unmodeled stop stubs).
 5. **Process-kill tests do not prove power-loss durability.** SIGKILL recovery drills validate crash consistency across process death with an intact OS page cache, not arbitrary disk firmware reordering.
 6. **Concurrent external filesystem mutations** are outside P8.

@@ -16,8 +16,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 
 ## Current Position
 
-- **Active Phase:** Phase 1 — Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps (PR 1.1 / Roadmap 1.3 merged `#492`; PR 1.2 / Roadmap 1.1 ready for review; PR 1.3 / Roadmap 1.2 next)
-- **Next Required Action:** Review and merge PR 1.2 (non-blocking `epoll`/`kqueue` reactor for `HttpServer` & `Network`), then execute PR 1.3 (`Opcode::Sim` offload & aggregate memory budgets).
+- **Active Phase:** Phase 1 — Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps (PR 1.1 / Roadmap 1.3 merged `#492`; PR 1.2 / Roadmap 1.1 merged `#493`; PR 1.3 / Roadmap 1.2 ready for review)
+- **Next Required Action:** Review and merge PR 1.3 (`Opcode::Sim` offload & aggregate memory budgets) to close Phase 1, then begin `/plan` for Phase 2 (Architectural Subtraction `[GATE]`).
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -126,11 +126,17 @@ server load.
   - Migrated outbound `Network` client sockets (`Connect`/`Tls`/`Send`/`Recv`) onto `SocketReactor`
     (with DNS-only handoff for non-IP hostnames), reserved `BlockingPool` strictly for `Sqlite`,
     `Files`, `ReadFiles`, `Command`, and blocking DNS, and fixed stale `ConnectionPool` reuse checks.
-- [ ] **1.2 Offload `Opcode::Sim` & Enforce Aggregate Memory Budgets**
-  - Suspend BEAM processes calling `durable actor` / `actor` (`Opcode::Sim`) with explicit
-    deadlines instead of blocking OS scheduler threads on `reply_rx.recv()`.
-  - Enforce aggregate process-tree heap budgets and charge queued mailbox `Vec<u8>` buffers against
-    `--max-heap` ceilings.
+- [x] **1.2 Offload `Opcode::Sim` & Enforce Aggregate Memory Budgets**
+  - Suspended BEAM processes calling `durable actor` / `actor` (`Opcode::Sim` targeting
+    `ExternalActor` or `SharedActor`) across both interpreter and Cranelift JIT with
+    `MO_LIMIT_ACTOR_CALL_TIMEOUT_MS` (30 s) deadlines and pre-dispatch `AtomicBool` cancellation
+    in `DurableActorHost` and `SharedActorRuntime`, preventing OS scheduler thread stalls and
+    late state mutations after timeout.
+  - Enforced hierarchical parent-child `HeapBudget` ceilings with single-root `LOCAL_QUANTUM`
+    reclamation across all child, HTTP handler, swapped, upgraded, and `PureHostIo` heaps; charged
+    mailbox and `send_wait` buffers (`ChargedBytes`), `ExitReason::Stopped` messages, and queued
+    `SpawnJob` seeds (`BudgetLease`) against `--max-heap`; wired `mo serve --max-heap`; and added
+    mailbox-byte conservation invariants to VOPR.
 - [x] **1.3 Collapse Duplicated Schedulers**
   - Unified single-core (`crates/mo-vm/src/scheduler/{mod,ops,http,mailbox}.rs`) and multi-core
     (`crates/mo-vm/src/scheduler/multicore.rs`, 5,378 LOC deleted) into one `CoordState` +
@@ -139,9 +145,10 @@ server load.
     `Process.swap`, `--max-work` under multi-core, dead fake-op scan, `MailboxHandle.closed` atomic
     sharing, `DrainOld` force-purge worker sync, `WakeReceive`/`ReceiveClosed` state guards, and
     lock-free atomic timer counters).
-- [ ] **Exit Gate:** 64-connection Slowloris test leaves concurrent HTTP/SQLite traffic unaffected;
-  slow durable actor calls do not stall sibling processes; aggregate child+mailbox memory stops
-  cleanly at `--max-heap`; `bash ci/check.sh rust drivers` passes.
+- [x] **Exit Gate:** 64-connection Slowloris test leaves concurrent HTTP/SQLite traffic unaffected;
+  slow durable actor calls do not stall sibling processes and timed-out calls cancel before
+  mutating actor state; aggregate child+mailbox memory stops cleanly at `--max-heap` (including
+  `mo serve --max-heap`); `bash ci/check.sh rust drivers` passes.
 
 ---
 
