@@ -8,16 +8,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use mo_def::limits::{
-    MO_LIMIT_EXPORT_PAGE_BYTES, MO_LIMIT_EXPORT_SCRATCH, MO_LIMIT_FETCH_RECEIVE_BYTES,
-    MO_LIMIT_FETCH_US, MO_LIMIT_MCP_RATE, MO_LIMIT_MCP_REQUEST_WORK,
+    MO_LIMIT_EXPORT_PAGE_BYTES, MO_LIMIT_FETCH_RECEIVE_BYTES, MO_LIMIT_FETCH_US, MO_LIMIT_MCP_RATE,
 };
-use mo_host::HostContext;
-use mo_vm::{Image, Limits, Outcome, Process};
 
 use crate::binary::export::{ExportConsumer, ExportPage};
 use crate::binary::{hex_decode_exact, push_json_string};
 use crate::listener::signals::{install_signal_handlers, is_signalled};
-use crate::protocol::{Pf, ProtocolFunctions, build_protocol_image};
+use crate::mcp::{ClientFetchWire, parse_fetch_page_wire};
 
 pub struct AdminRpcClient {
     socket_path: PathBuf,
@@ -141,67 +138,52 @@ enum FetchPageReply {
     Error(String),
 }
 
-fn parse_fetch_page(
-    proto: &Image,
-    fns: &ProtocolFunctions,
-    wire: &[u8],
-) -> Result<FetchPageReply, String> {
+fn parse_fetch_page(wire: &[u8]) -> Result<FetchPageReply, String> {
     let wire_str = std::str::from_utf8(wire).map_err(|_| "non-UTF-8 HTTP response".to_string())?;
-    let limits = Limits {
-        heap_size: MO_LIMIT_EXPORT_SCRATCH as usize,
-        ..Limits::default()
+    let parsed =
+        parse_fetch_page_wire(wire_str).ok_or_else(|| "invalid export reply".to_string())?;
+    let ClientFetchWire::Page(page) = parsed else {
+        return match parsed {
+            ClientFetchWire::RateLimited => Ok(FetchPageReply::RateLimited),
+            ClientFetchWire::Error(err) => Ok(FetchPageReply::Error(err)),
+            ClientFetchWire::Page(_) => Err("invalid export reply".to_string()),
+        };
     };
-    let mut proc = Process::new(proto, limits, HostContext::stdio(Vec::new(), Vec::new()));
-    let arg = proc
-        .heap()
-        .alloc_text(wire_str.to_string())
-        .map_err(|_| "out of memory".to_string())?;
-    let (outcome, _) =
-        proc.call_with_budget(fns.get(Pf::FetchRead), vec![arg], MO_LIMIT_MCP_REQUEST_WORK);
-    let list_val = match outcome {
-        Outcome::Returned(v) => v,
-        Outcome::Failed(d) | Outcome::Stopped(d) => {
-            return Err(format!("McpFetch.read failed: {}", d.reason));
-        }
-    };
-    let items: Vec<String> = list_val
-        .as_list()
-        .iter()
-        .map(|v| v.as_text().to_string())
-        .collect();
-    if items.is_empty() {
-        return Err("invalid export reply".to_string());
-    }
-    if items.len() == 1 {
-        if items[0] == "rate_limited" {
-            return Ok(FetchPageReply::RateLimited);
-        }
-        return Ok(FetchPageReply::Error(items[0].clone()));
-    }
-    if items.len() < 10 {
-        return Err("incomplete export page fields".to_string());
-    }
-    let id = hex_decode_exact::<16>(&items[0]).ok_or_else(|| "invalid export id".to_string())?;
-    let sequence: u64 = items[1]
+    let id = hex_decode_exact::<16>(&page.export).ok_or_else(|| "invalid export id".to_string())?;
+    let sequence: u64 = page
+        .sequence
         .parse()
         .map_err(|_| "invalid sequence".to_string())?;
-    let encoded_sequence: u64 = items[2]
+    let encoded_sequence: u64 = page
+        .encoded_sequence
         .parse()
         .map_err(|_| "invalid encoded_sequence".to_string())?;
-    let offset: usize = items[3].parse().map_err(|_| "invalid offset".to_string())?;
-    let length: usize = items[4].parse().map_err(|_| "invalid length".to_string())?;
-    let total: usize = items[5].parse().map_err(|_| "invalid total".to_string())?;
-    let count: usize = items[6].parse().map_err(|_| "invalid count".to_string())?;
+    let offset: usize = page
+        .offset
+        .parse()
+        .map_err(|_| "invalid offset".to_string())?;
+    let length: usize = page
+        .length
+        .parse()
+        .map_err(|_| "invalid length".to_string())?;
+    let total: usize = page
+        .total
+        .parse()
+        .map_err(|_| "invalid total".to_string())?;
+    let count: usize = page
+        .pages
+        .parse()
+        .map_err(|_| "invalid count".to_string())?;
     let csum_bytes =
-        hex_decode_exact::<8>(&items[7]).ok_or_else(|| "invalid checksum".to_string())?;
+        hex_decode_exact::<8>(&page.checksum).ok_or_else(|| "invalid checksum".to_string())?;
     let checksum = u64::from_be_bytes(csum_bytes);
     let is_final = offset.checked_add(length) == Some(total);
     let digest = if is_final {
-        hex_decode_exact::<32>(&items[8]).ok_or_else(|| "invalid digest".to_string())?
+        hex_decode_exact::<32>(&page.digest).ok_or_else(|| "invalid digest".to_string())?
     } else {
         [0u8; 32]
     };
-    let bytes = decode_base64(&items[9]).ok_or_else(|| "invalid page base64".to_string())?;
+    let bytes = decode_base64(&page.base64).ok_or_else(|| "invalid page base64".to_string())?;
     if bytes.len() != length {
         return Err("page byte length mismatch".to_string());
     }
@@ -281,7 +263,6 @@ pub fn fetch_live_export_for(
     actor: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let _ = install_signal_handlers();
-    let (proto, fns) = build_protocol_image()?;
     let mut client = AdminRpcClient::new(admin_socket, Duration::from_micros(MO_LIMIT_FETCH_US))?
         .with_actor(actor);
     let mut consumer = ExportConsumer::default();
@@ -305,7 +286,7 @@ pub fn fetch_live_export_for(
             }
         };
         let wire = client.call_tool("mo-export", &args_json)?;
-        match parse_fetch_page(&proto, &fns, &wire)? {
+        match parse_fetch_page(&wire)? {
             FetchPageReply::RateLimited => {
                 std::thread::sleep(Duration::from_millis(120));
             }
@@ -351,14 +332,6 @@ pub fn run_fetch(opts: &FetchOptions<'_>, output: &mut dyn Write, errors: &mut d
         return 1;
     }
 
-    let (proto, fns) = match build_protocol_image() {
-        Ok(v) => v,
-        Err(msg) => {
-            let _ = writeln!(errors, "mo fetch: {msg}");
-            return 1;
-        }
-    };
-
     let mut client =
         match AdminRpcClient::new(opts.admin_socket, Duration::from_micros(MO_LIMIT_FETCH_US)) {
             Ok(c) => c.with_actor(opts.actor),
@@ -400,7 +373,7 @@ pub fn run_fetch(opts: &FetchOptions<'_>, output: &mut dyn Write, errors: &mut d
             }
         };
 
-        match parse_fetch_page(&proto, &fns, &wire) {
+        match parse_fetch_page(&wire) {
             Ok(FetchPageReply::RateLimited) => {
                 std::thread::sleep(Duration::from_millis(120));
                 continue;

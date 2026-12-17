@@ -10,7 +10,7 @@ use mo_def::limits::{MO_CLI_SERVE_TICK_US, MO_LIMIT_UPGRADE_COMMIT_US, MO_SOURCE
 use mo_vm::{ActorBackend, ActorCallReply, ActorInspectInfo, ActorReplySink, inspect_actor_state};
 
 use crate::listener::{Listener, ListenerInjectHandle};
-use crate::protocol::server::{AdminConfig, ProtocolServer, UpgradeSync};
+use crate::mcp::{AdminConfig, ProtocolServer, UpgradeSync};
 use crate::serve::{
     MO_EXIT_SERVICE_STOPPED, OwnedDurableBundleSpec, open_or_upgrade_durable_service,
 };

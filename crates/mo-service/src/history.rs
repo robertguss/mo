@@ -3,12 +3,9 @@ use std::io::Write;
 use std::path::Path;
 
 use mo_def::limits::{MO_LIMIT_OFFLINE_VALUE_BYTES, MO_LIMIT_PATH_SIZE};
-use mo_host::HostContext;
-use mo_vm::{Limits, Outcome, Process};
 
 use crate::binary::failure::read_failure_record;
 use crate::binary::{hex_encode, push_json_string, sanitize_terminal_text};
-use crate::protocol::{Pf, build_protocol_image};
 use crate::store::history::{
     FolderStatus, HistoryEntry, HistoryFailure, StoreHistory, read_history,
 };
@@ -131,23 +128,10 @@ pub fn run_history(
 
 #[must_use]
 pub fn render_offline_value(saved_bytes: &[u8]) -> Option<String> {
-    let (proto, fns) = build_protocol_image().ok()?;
-    let mut proc = Process::new(
-        &proto,
-        Limits::default(),
-        HostContext::stdio(Vec::new(), Vec::new()),
-    );
-    let bval = proc.heap().alloc_bytes(saved_bytes.to_vec()).ok()?;
-    let limit = mo_heap::Value::Int(MO_LIMIT_OFFLINE_VALUE_BYTES as i64);
-    let (outcome, _) = proc.call_with_budget(
-        fns.get(Pf::OfflineValue),
-        vec![bval, limit],
-        mo_def::limits::MO_LIMIT_MCP_REQUEST_WORK,
-    );
-    match outcome {
-        Outcome::Returned(v) => Some(v.as_text().to_string()),
-        _ => None,
-    }
+    Some(crate::mcp::render_offline_value(
+        saved_bytes,
+        MO_LIMIT_OFFLINE_VALUE_BYTES as usize,
+    ))
 }
 
 #[must_use]

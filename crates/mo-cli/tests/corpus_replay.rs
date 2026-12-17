@@ -13,7 +13,7 @@ use mo_core::{
     CoreTextKind, check_program as check_core_program, detect_kind, parse_document, parse_program,
     parse_run, print_document,
 };
-use mo_def::limits::{MO_LIMIT_MCP_REQUEST_WORK, MO_SOURCE_STACK_SIZE};
+use mo_def::limits::MO_SOURCE_STACK_SIZE;
 use mo_heap::saved::{decode_message, decode_process_message, decode_value};
 use mo_heap::{Heap, Value};
 use mo_host::HostContext;
@@ -28,11 +28,18 @@ use mo_service::binary::failure::read_failure_record;
 use mo_service::binary::hex_decode_exact;
 use mo_service::binary::log_record::{read_log_record, walk_log_record};
 use mo_service::binary::upload::UploadStage;
-use mo_service::protocol::{Pf, ProtocolFunctions, build_protocol_image};
+use mo_service::mcp::http::{
+    BodyBounds, BodyDecoder, HeaderLimits, body_plan, inspect_request, parse_headers, stream_plan,
+};
+use mo_service::mcp::{
+    parse_fetch_page_wire, parse_overview_source_wire, parse_upgrade_wire, render_offline_value,
+};
 use mo_service::store::{StoreRecordKind, decode_frame};
 use mo_service::upgrade::schema::{schema_root_name, synthesize_schema_sources};
 use mo_syntax::{FormatOptions, format_module, parse_fragment, parse_module, read_header};
 use mo_vm::{Image, Limits, Outcome, Process};
+
+const DOMAIN_FUZZ_WORK_BUDGET: u64 = 20_000_000;
 
 fn repo_root() -> PathBuf {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -129,15 +136,21 @@ fn replay_core_doc(bytes: &[u8], run_codegen: bool) {
     }
 }
 
-fn replay_protocol_vm(proto: &Image, fns: &ProtocolFunctions, bytes: &[u8]) {
-    let text = String::from_utf8_lossy(bytes).into_owned();
-    let limits = Limits {
-        heap_size: 8 * 1024 * 1024,
-        ..Limits::default()
-    };
-    let mut proc = Process::new(proto, limits, HostContext::stdio(Vec::new(), Vec::new()));
-    if let Ok(arg) = proc.heap().alloc_text(text) {
-        let _ = proc.call_with_budget(fns.get(Pf::FetchRead), vec![arg], MO_LIMIT_MCP_REQUEST_WORK);
+fn replay_protocol_rust(bytes: &[u8]) {
+    let text = String::from_utf8_lossy(bytes);
+    let _ = parse_fetch_page_wire(&text);
+    let _ = parse_upgrade_wire(&text);
+    let _ = parse_overview_source_wire(&text);
+    let _ = render_offline_value(bytes, 6144);
+    if let Ok(head) = parse_headers(bytes, HeaderLimits::default()) {
+        let auths = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+        let _ = inspect_request(bytes, &head, &auths);
+        let _ = stream_plan(bytes, &head);
+        let _ = body_plan(bytes, &head, 65_536);
+        let rest = bytes.get(head.after..).unwrap_or(&[]);
+        let mut dec = BodyDecoder::chunked();
+        let mut out = Vec::new();
+        let _ = dec.feed(rest, BodyBounds::default(), &mut out);
     }
 }
 
@@ -523,11 +536,8 @@ end
         let Ok(text_arg) = proc.heap().alloc_text(text) else {
             return false;
         };
-        let (outcome, _) = proc.call_with_budget(
-            fn_idx,
-            vec![bytes_arg, text_arg],
-            MO_LIMIT_MCP_REQUEST_WORK * 4,
-        );
+        let (outcome, _) =
+            proc.call_with_budget(fn_idx, vec![bytes_arg, text_arg], DOMAIN_FUZZ_WORK_BUDGET);
         matches!(outcome, Outcome::Returned(Value::Bool(true)))
     }
 
@@ -544,8 +554,7 @@ end
         let Ok(bytes_arg) = proc.heap().alloc_bytes(bytes.to_vec()) else {
             return false;
         };
-        let (outcome, _) =
-            proc.call_with_budget(fn_idx, vec![bytes_arg], MO_LIMIT_MCP_REQUEST_WORK * 4);
+        let (outcome, _) = proc.call_with_budget(fn_idx, vec![bytes_arg], DOMAIN_FUZZ_WORK_BUDGET);
         matches!(outcome, Outcome::Returned(Value::Int(0)))
     }
 
@@ -562,8 +571,7 @@ end
         let Ok(text_arg) = proc.heap().alloc_text(text.to_owned()) else {
             return false;
         };
-        let (outcome, _) =
-            proc.call_with_budget(fn_idx, vec![text_arg], MO_LIMIT_MCP_REQUEST_WORK * 4);
+        let (outcome, _) = proc.call_with_budget(fn_idx, vec![text_arg], DOMAIN_FUZZ_WORK_BUDGET);
         matches!(outcome, Outcome::Returned(Value::Int(0)))
     }
 
@@ -580,8 +588,7 @@ end
         let Ok(text_arg) = proc.heap().alloc_text(text.to_owned()) else {
             return false;
         };
-        let (outcome, _) =
-            proc.call_with_budget(fn_idx, vec![text_arg], MO_LIMIT_MCP_REQUEST_WORK * 4);
+        let (outcome, _) = proc.call_with_budget(fn_idx, vec![text_arg], DOMAIN_FUZZ_WORK_BUDGET);
         matches!(outcome, Outcome::Returned(Value::Bool(true)))
     }
 }
@@ -636,13 +643,7 @@ fn replay_sqlite_seed(harness: &DomainHarness, bytes: &[u8]) -> bool {
     true
 }
 
-fn replay_seed(
-    dir_name: &str,
-    bytes: &[u8],
-    proto: &Image,
-    fns: &ProtocolFunctions,
-    harness: &DomainHarness,
-) -> bool {
+fn replay_seed(dir_name: &str, bytes: &[u8], harness: &DomainHarness) -> bool {
     match dir_name {
         "fuzz_sources" | "fuzz_syntax" | "fuzz_grammar" => replay_mo_syntax(bytes),
         "fuzz_check" | "fuzz_bodies" | "fuzz_mutants" => {
@@ -717,7 +718,7 @@ fn replay_seed(
         "fuzz_fetch" => {
             let _ = read_export(bytes);
             let _ = read_bundle(bytes);
-            replay_protocol_vm(proto, fns, bytes);
+            replay_protocol_rust(bytes);
         }
         "fuzz_http_server" => {
             fuzz_parse_http_request(bytes);
@@ -733,7 +734,7 @@ fn replay_seed(
         }
         "fuzz_protocol_server" => {
             fuzz_parse_http_request(bytes);
-            replay_protocol_vm(proto, fns, bytes);
+            replay_protocol_rust(bytes);
             if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
                 let body = String::from_utf8_lossy(&bytes[pos + 4..]);
                 return harness.call_text(harness.fuzz_mcp_and_json, &body);
@@ -745,7 +746,7 @@ fn replay_seed(
         }
         "fuzz_mcp_views" => {
             replay_saved_state(bytes, &harness.image.file().types);
-            replay_protocol_vm(proto, fns, bytes);
+            replay_protocol_rust(bytes);
         }
         "fuzz_crypto" => {
             return replay_crypto_seed(harness, bytes);
@@ -786,7 +787,6 @@ fn replay_all_fuzz_corpus_directories_without_panic() {
                 dirs.len()
             );
 
-            let (proto, fns) = build_protocol_image().expect("embedded protocol image");
             let harness = DomainHarness::build().expect("domain fuzz harness image");
             let mut total_files = 0usize;
             for dir in &dirs {
@@ -805,7 +805,7 @@ fn replay_all_fuzz_corpus_directories_without_panic() {
                 for file in &files {
                     let bytes = fs::read(file).expect("read corpus seed");
                     assert!(
-                        replay_seed(dir_name, &bytes, &proto, &fns, &harness),
+                        replay_seed(dir_name, &bytes, &harness),
                         "corpus seed failed or unhandled in {dir_name}/{}",
                         file.file_name().and_then(|s| s.to_str()).unwrap_or("?")
                     );

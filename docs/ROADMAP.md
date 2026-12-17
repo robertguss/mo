@@ -16,8 +16,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 
 ## Current Position
 
-- **Active Phase:** Phase 2 — Architectural Subtraction `[GATE]` (Phase 1 merged `#492`–`#494`; Phase 2 design & Governance Gates approved; PR 2.1 / Roadmap 2.4 ready for review)
-- **Next Required Action:** Review and merge PR 2.1 (dead scripts, `strength.rs`, `arvo-starter` dedup, Tree-sitter cleanup), then proceed to PR 2.2 (Roadmap 2.1 — delete hidden third HTTP/MCP stack).
+- **Active Phase:** Phase 2 — Architectural Subtraction `[GATE]` (Phase 1 merged `#492`–`#494`; Phase 2 design & Governance Gates approved; PR 2.1 / Roadmap 2.4 merged `#495`; PR 2.2 / Roadmap 2.1 ready for review)
+- **Next Required Action:** Review and merge PR 2.2 (delete hidden third HTTP/MCP stack `runtime/` + `mo-service/src/protocol/`), then proceed to PR 2.3 (Roadmap 2.2 — retire third concurrency runtime).
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -33,8 +33,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 | --- | --- | --- |
 | **Phases 1–6 & 7.1** | Core compiler, BEAM processes, `HttpServer`, stdlib, verification CLI, JIT | Done (in git) |
 | **Phase 0** | Security, Soundness & Truth Stop-Bleed | Done (`#488`–`#491`) |
-| **Phase 1** | Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps | Active |
-| **Phase 2** | Architectural Subtraction (~25k+ LOC of duplicate/dead layers) | Pending |
+| **Phase 1** | Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps | Done (`#492`–`#494`) |
+| **Phase 2** | Architectural Subtraction (~25k+ LOC of duplicate/dead layers) | Active |
 | **Phase 3** | Honest JIT Tiering, Stdlib Performance & Verification Quality | Pending |
 | **Phase 4** | Dogfood DX Hardening (`7.2`–`7.3`) & Pre-1.0 Re-evaluation | Pending |
 
@@ -156,10 +156,13 @@ server load.
 
 Delete duplicated layers, surviving C-port fossils, and unnecessary maintenance surface (~25k+ LOC).
 
-- [ ] **2.1 Delete Hidden Third HTTP/MCP Stack (`runtime/` + `mo-service/src/protocol/`)**
-  - Remove `runtime/*.mo` (3.9k LOC) and `crates/mo-service/src/protocol/` (5.2k LOC, including the
-    2,060-line `receive_body` function); replace with a thin Rust JSON-RPC handler over the
-    mode-`0600` admin Unix socket reusing `mo-host` primitives.
+- [x] **2.1 Delete Hidden Third HTTP/MCP Stack (`runtime/` + `mo-service/src/protocol/`)**
+  - Deleted `runtime/*.mo` (14 files, 3.9k LOC), `tests/runtime/*.mo` (9 files, 2.6k LOC),
+    `crates/mo-service/src/protocol/` (4 files, 5.2k LOC including `receive_body` and the embedded
+    protocol VM), and `PROTOCOL_SOURCES` in `crates/mo-service/build.rs`; replaced with a direct
+    pure-Rust `#![forbid(unsafe_code)]` MCP HTTP/JSON-RPC/schema/codec/views handler in
+    `crates/mo-service/src/mcp/` preserving both standalone `--port` MCP and mode-`0600`
+    `--admin-socket`.
 - [ ] **2.2 Retire Third Concurrency Runtime (`mo-vm/src/simulation.rs`)**
   - Unify non-durable `actor` onto `process` (or one shared state-machine core with `durable actor`)
     and delete the 4.2k-LOC `simulation.rs` OS-thread runtime plus all remaining `Simulation`

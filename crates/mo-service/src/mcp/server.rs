@@ -1,36 +1,28 @@
-use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 
-use mo_bytecode::{BytecodeFile, FNV_OFFSET, NO_INDEX, TypeKind, fnv1a};
+use mo_bytecode::{FNV_OFFSET, fnv1a};
 use mo_def::ErrorCode;
 use mo_def::limits::{
-    MO_LIMIT_BUNDLE_BYTES, MO_LIMIT_EXPORT_PAGE_BYTES, MO_LIMIT_EXPORT_SCRATCH,
-    MO_LIMIT_MCP_BIGINT_DIGITS, MO_LIMIT_MCP_BODY_BYTES, MO_LIMIT_MCP_BODY_US, MO_LIMIT_MCP_BURST,
-    MO_LIMIT_MCP_CATALOG_MEMORY, MO_LIMIT_MCP_CHUNKS, MO_LIMIT_MCP_CONNECTIONS,
-    MO_LIMIT_MCP_ENVELOPE_NODES, MO_LIMIT_MCP_HEADER_BYTES, MO_LIMIT_MCP_HEADER_FIELDS,
-    MO_LIMIT_MCP_HEADER_US, MO_LIMIT_MCP_HEADER_WORK, MO_LIMIT_MCP_INGRESS_BYTES,
-    MO_LIMIT_MCP_LINE_BYTES, MO_LIMIT_MCP_PAYLOAD_NODES, MO_LIMIT_MCP_RATE,
-    MO_LIMIT_MCP_REQUEST_MEMORY, MO_LIMIT_MCP_REQUEST_WORK, MO_LIMIT_MCP_RESPONSE_BYTES,
-    MO_LIMIT_MCP_RESPONSE_NODES, MO_LIMIT_MCP_SESSION_ID_BYTES, MO_LIMIT_MCP_SESSIONS,
-    MO_LIMIT_MCP_STREAM_BYTES, MO_LIMIT_MCP_TRAILER_BYTES, MO_LIMIT_MCP_TRAILER_FIELDS,
-    MO_LIMIT_MCP_VALUE_DEPTH, MO_LIMIT_MCP_VIEW_BYTES, MO_LIMIT_MCP_VIEW_MEMORY,
-    MO_LIMIT_MCP_VIEW_NAME_BYTES, MO_LIMIT_MCP_VIEW_TIMERS, MO_LIMIT_MCP_WRITE_US,
-    MO_LIMIT_SERVICE_FAILURE_WINDOW_US, MO_LIMIT_SERVICE_RESTART_WINDOW_US,
-    MO_LIMIT_UPGRADE_COMMIT_US, MO_LIMIT_UPGRADE_QUIESCE_US, MO_LIMIT_UPGRADE_SLOT_IDLE_US,
+    MO_LIMIT_BUNDLE_BYTES, MO_LIMIT_MCP_BODY_BYTES, MO_LIMIT_MCP_BODY_US, MO_LIMIT_MCP_BURST,
+    MO_LIMIT_MCP_CONNECTIONS, MO_LIMIT_MCP_ENVELOPE_NODES, MO_LIMIT_MCP_HEADER_BYTES,
+    MO_LIMIT_MCP_HEADER_US, MO_LIMIT_MCP_PAYLOAD_NODES, MO_LIMIT_MCP_RATE,
+    MO_LIMIT_MCP_RESPONSE_BYTES, MO_LIMIT_MCP_SESSION_ID_BYTES, MO_LIMIT_MCP_SESSIONS,
+    MO_LIMIT_MCP_STREAM_BYTES, MO_LIMIT_MCP_VIEW_BYTES, MO_LIMIT_MCP_VIEW_NAME_BYTES,
+    MO_LIMIT_MCP_VIEW_TIMERS, MO_LIMIT_MCP_WRITE_US, MO_LIMIT_SERVICE_FAILURE_WINDOW_US,
+    MO_LIMIT_SERVICE_RESTART_WINDOW_US, MO_LIMIT_UPGRADE_COMMIT_US, MO_LIMIT_UPGRADE_QUIESCE_US,
+    MO_LIMIT_UPGRADE_SLOT_IDLE_US,
 };
-use mo_heap::saved::decode_value;
-use mo_heap::{Heap, Value};
-use mo_host::HostContext;
-use mo_vm::{Image, Limits, Outcome, Process};
+use mo_heap::Heap;
+use mo_heap::saved::{decode_value, encode_value};
 
 use crate::binary::export::{
     ExportIdentity, ExportPin, create_export_pin, create_failure_export_pin, export_page_bounds,
 };
 use crate::binary::failure::read_failure_record;
 use crate::binary::upload::{UploadPageStatus, UploadStage};
-use crate::binary::{hex_decode_exact, hex_encode, sha256_bytes};
+use crate::binary::{hex_decode_exact, hex_encode, push_json_string, sha256_bytes};
+use crate::json::JsonValue;
 use crate::listener::{
     ConnectionKey, EVENT_ERROR, EVENT_READABLE, EVENT_WRITABLE, Interest, Listener, ListenerStatus,
     ListenerTime, WaitRequest, wait_pair,
@@ -44,9 +36,23 @@ use crate::upgrade::{
     UpgradeChildren, UpgradeReport, compare_programs, program_metadata, run_migration_state,
 };
 
-use super::descriptor::build_descriptor;
-use super::value::{ValueBridge, ValueBridgeStatus};
-use super::{Pf, ProtocolFunctions, body_marks, build_protocol_image, choice_field};
+use super::codec::{CodecError, case_field, decode_tool_arguments, encode_value_json};
+use super::http::{
+    BodyBounds, BodyDecoder, BodyPlan, HeaderLimits, HeaderProblem, body_plan, check_authorities,
+    find_header_end, http_response, http_session_response, inspect_request, list_changed_sse,
+    parse_headers, stream_head, stream_plan,
+};
+use super::jsonrpc::{
+    RpcAction, body_marks, operator_reply_json, receive_request, runtime_error_reply_json,
+    tool_reply_json, upgrade_reply_json,
+};
+use super::schema::{PreparedCatalog, is_result_type};
+use super::views::{
+    ExportReplyPage, FailureCatalogRow, Observation, Stats, ViewEvent, ViewMessage, ViewTimer,
+    admin_catalog, admin_tool_names, extract_export_id, extract_failure_after, extract_failure_id,
+    extract_upgrade_args, render_export_error, render_export_reply, render_failures_reply,
+    render_observation_view, upgrade_kind,
+};
 
 const PROTOCOL_VERSION_TEXT: &str = "0.1.0";
 
@@ -117,9 +123,8 @@ struct Connection {
     output: Vec<u8>,
     write_offset: usize,
     http_version_header: Option<String>,
-    body_fixed_remaining: Option<usize>,
-    body_chunked: bool,
-    chunk_buf: Vec<u8>,
+    decoder: Option<BodyDecoder>,
+    leftover: Vec<u8>,
     request_id_json: Option<String>,
     session_idx: Option<usize>,
     stream_queue: Vec<u8>,
@@ -146,18 +151,13 @@ struct UpgradeState {
 }
 
 pub struct ProtocolServer {
-    protocol: Rc<Image>,
-    fns: ProtocolFunctions,
     service: ServiceLoop,
     listener: Listener,
     admin_listener: Option<Listener>,
     authorities: Vec<String>,
     admin_authorities: Vec<String>,
-    catalog_json_primary: Value,
-    catalog_json_admin: Value,
-    descriptor_val: Value,
-    descriptor_ty: u32,
-    _catalog_heap: Heap,
+    catalog_primary: PreparedCatalog,
+    catalog_admin: PreparedCatalog,
     connections: Vec<Option<Connection>>,
     sessions: Vec<SessionSlot>,
     state_export: Option<ExportPin>,
@@ -182,38 +182,12 @@ impl ProtocolServer {
         admin: Option<AdminConfig>,
         event_sink: Box<dyn FnMut(&ServiceEvent)>,
     ) -> Result<Self, String> {
-        let (protocol, fns) = build_protocol_image()?;
-        {
-            let mut auth_proc = Process::new(
-                &protocol,
-                Limits::default(),
-                HostContext::stdio(Vec::new(), Vec::new()),
-            );
-            let mut list_items = VecDeque::with_capacity(authorities.len());
-            for a in &authorities {
-                let tv = auth_proc
-                    .heap()
-                    .alloc_text(a.clone())
-                    .map_err(|_| "out of memory".to_string())?;
-                list_items.push_back(tv);
-            }
-            let auth_list = auth_proc
-                .heap()
-                .alloc_list(list_items)
-                .map_err(|_| "out of memory".to_string())?;
-            let (out, _) = auth_proc.call_with_budget(
-                fns.get(Pf::Authority),
-                vec![auth_list],
-                MO_LIMIT_MCP_REQUEST_WORK,
-            );
-            match out {
-                Outcome::Returned(v) if v.as_bool() => {}
-                _ => return Err("the server configuration was refused".to_string()),
-            }
+        if !check_authorities(&authorities) {
+            return Err("the server configuration was refused".to_string());
         }
         let now = listener.now();
-        let (catalog_heap, descriptor_ty, descriptor_val, catalog_primary, catalog_admin) =
-            prepare_catalogs(&protocol, &fns, service.image(), service.service_index())?;
+        let (catalog_primary, catalog_admin) =
+            prepare_catalogs(service.file(), service.service_index())?;
 
         let (admin_listener, upgrade) = match admin {
             Some(cfg) => {
@@ -251,18 +225,13 @@ impl ProtocolServer {
 
         let full_burst = MO_LIMIT_MCP_BURST * 1_000_000;
         Ok(Self {
-            protocol: Rc::new(protocol),
-            fns,
             service,
             listener,
             admin_listener,
             authorities,
             admin_authorities,
-            catalog_json_primary: catalog_primary,
-            catalog_json_admin: catalog_admin,
-            descriptor_val,
-            descriptor_ty,
-            _catalog_heap: catalog_heap,
+            catalog_primary,
+            catalog_admin,
             connections,
             sessions: Vec::new(),
             state_export: None,
@@ -441,17 +410,11 @@ impl ProtocolServer {
                 self.service.finish_swap(staged.prepared);
                 self.state_export = None;
                 self.failure_export = None;
-                if let Ok((ch, dty, dval, cp, ca)) = prepare_catalogs(
-                    &self.protocol,
-                    &self.fns,
-                    self.service.image(),
-                    self.service.service_index(),
-                ) {
-                    self._catalog_heap = ch;
-                    self.descriptor_ty = dty;
-                    self.descriptor_val = dval;
-                    self.catalog_json_primary = cp;
-                    self.catalog_json_admin = ca;
+                if let Ok((cp, ca)) =
+                    prepare_catalogs(self.service.file(), self.service.service_index())
+                {
+                    self.catalog_primary = cp;
+                    self.catalog_admin = ca;
                 }
                 if let Some(ref mut up) = self.upgrade {
                     up.active_program = Some(staged.program);
@@ -625,7 +588,7 @@ impl ProtocolServer {
                 continue;
             };
             let events = match c.phase {
-                ConnPhase::Headers | ConnPhase::Body => EVENT_READABLE,
+                ConnPhase::Headers | ConnPhase::Body | ConnPhase::UpgradeWait => EVENT_READABLE,
                 ConnPhase::Continue | ConnPhase::Write => EVENT_WRITABLE,
                 ConnPhase::Stream => {
                     if c.stream_queue.is_empty() {
@@ -634,7 +597,6 @@ impl ProtocolServer {
                         EVENT_READABLE | EVENT_WRITABLE
                     }
                 }
-                ConnPhase::UpgradeWait => EVENT_READABLE,
             };
             if c.admin {
                 admin_interests.push(Interest { key: c.key, events });
@@ -757,9 +719,8 @@ impl ProtocolServer {
                 output: Vec::new(),
                 write_offset: 0,
                 http_version_header: None,
-                body_fixed_remaining: None,
-                body_chunked: false,
-                chunk_buf: Vec::new(),
+                decoder: None,
+                leftover: Vec::new(),
                 request_id_json: None,
                 session_idx: None,
                 stream_queue: Vec::new(),
@@ -889,59 +850,13 @@ impl ProtocolServer {
         let head_bytes = c.input[..header_len].to_vec();
         let leftover = c.input[header_len..].to_vec();
 
-        let mut proc = Process::new(
-            &self.protocol,
-            Limits {
-                heap_size: MO_LIMIT_MCP_REQUEST_MEMORY as usize,
-                ..Limits::default()
-            },
-            HostContext::stdio(Vec::new(), Vec::new()),
-        );
-        let Ok(byte_list) = alloc_byte_list(proc.heap(), &head_bytes) else {
-            self.fail_http(idx, 413);
-            return;
-        };
-        let ptypes = &self.protocol.file().types;
-        let hdr_fn = &self.protocol.file().functions[self.fns.get(Pf::Headers) as usize];
-        let limits_ty = hdr_fn.parameters[1].ty;
-        let Ok(limits_val) = proc.heap().make_case(
-            ptypes,
-            limits_ty,
-            0,
-            vec![
-                Value::Int(MO_LIMIT_MCP_HEADER_BYTES as i64),
-                Value::Int(MO_LIMIT_MCP_LINE_BYTES as i64),
-                Value::Int(MO_LIMIT_MCP_HEADER_FIELDS as i64),
-            ],
-        ) else {
-            self.fail_http(idx, 500);
-            return;
-        };
-        let (hdr_out, _) = proc.call_with_budget(
-            self.fns.get(Pf::Headers),
-            vec![byte_list.clone(), limits_val],
-            MO_LIMIT_MCP_HEADER_WORK,
-        );
-        let head_val = match hdr_out {
-            Outcome::Returned(v) if v.as_tag() == 0 => {
-                let Some(inner) = choice_field(self.protocol.file(), hdr_fn.result_type, &v, 0)
-                else {
-                    self.fail_http(idx, 400);
-                    return;
-                };
-                inner
-            }
-            Outcome::Returned(v) => {
-                let prob = choice_field(self.protocol.file(), hdr_fn.result_type, &v, 0);
-                let code = if prob.is_some_and(|p| p.as_tag() == 2) {
-                    431
-                } else {
-                    400
-                };
-                self.fail_http(idx, code);
+        let head = match parse_headers(&head_bytes, HeaderLimits::default()) {
+            Ok(h) => h,
+            Err(HeaderProblem::TooLarge) => {
+                self.fail_http(idx, 431);
                 return;
             }
-            _ => {
+            Err(_) => {
                 self.fail_http(idx, 400);
                 return;
             }
@@ -952,50 +867,15 @@ impl ProtocolServer {
         } else {
             &self.authorities
         };
-        let Ok(auth_list) = alloc_text_list(proc.heap(), allowed) else {
-            self.fail_http(idx, 500);
-            return;
-        };
-        let inspect_fn = &self.protocol.file().functions[self.fns.get(Pf::Inspect) as usize];
-        let (insp_out, _) = proc.call_with_budget(
-            self.fns.get(Pf::Inspect),
-            vec![byte_list.clone(), head_val.clone(), auth_list],
-            MO_LIMIT_MCP_HEADER_WORK,
-        );
-        let access_val = match insp_out {
-            Outcome::Returned(v) if v.as_tag() == 0 => {
-                let Some(a) = choice_field(self.protocol.file(), inspect_fn.result_type, &v, 0)
-                else {
-                    self.fail_http(idx, 400);
-                    return;
-                };
-                a
-            }
-            Outcome::Returned(v) => {
-                let code = choice_field(self.protocol.file(), inspect_fn.result_type, &v, 0)
-                    .map_or(400, |c| c.as_int() as i32);
+        let access = match inspect_request(&head_bytes, &head, allowed) {
+            Ok(a) => a,
+            Err(code) => {
                 self.fail_http(idx, code);
                 return;
             }
-            _ => {
-                self.fail_http(idx, 400);
-                return;
-            }
         };
 
-        let access_ty = ptypes.get(inspect_fn.result_type).cases[0].fields[0].ty;
-        let bearer_opt = choice_field(self.protocol.file(), access_ty, &access_val, 0);
-        let session_opt = choice_field(self.protocol.file(), access_ty, &access_val, 1);
-        let is_stream = choice_field(self.protocol.file(), access_ty, &access_val, 2)
-            .is_some_and(|v| v.as_bool());
-
-        let bearer_ty = ptypes.get(access_ty).cases[0].fields[0].ty;
-        let bearer_slice: &[u8] = match bearer_opt {
-            Some(ref opt) if opt.as_tag() == 1 => {
-                extract_span_bytes(self.protocol.file(), bearer_ty, opt, &head_bytes).unwrap_or(&[])
-            }
-            _ => &[],
-        };
+        let bearer_slice = access.bearer.map_or(&[][..], |s| s.slice(&head_bytes));
         let authed = if admin {
             true
         } else {
@@ -1006,17 +886,9 @@ impl ProtocolServer {
             return;
         }
 
-        let session_ty = ptypes.get(access_ty).cases[0].fields[1].ty;
         let mut session_idx = None;
-        if let Some(ref opt) = session_opt
-            && opt.as_tag() == 1
-        {
-            let Some(sid_bytes) =
-                extract_span_bytes(self.protocol.file(), session_ty, opt, &head_bytes)
-            else {
-                self.fail_http(idx, 400);
-                return;
-            };
+        if let Some(sess_span) = access.session {
+            let sid_bytes = sess_span.slice(&head_bytes);
             let found = self
                 .sessions
                 .iter()
@@ -1033,16 +905,8 @@ impl ProtocolServer {
             c.session_idx = session_idx;
         }
 
-        if is_stream {
-            let (sp_out, _) = proc.call_with_budget(
-                self.fns.get(Pf::StreamPlan),
-                vec![byte_list, head_val],
-                MO_LIMIT_MCP_REQUEST_WORK,
-            );
-            let refused = match sp_out {
-                Outcome::Returned(v) => v.as_int() as i32,
-                _ => 400,
-            };
+        if access.stream {
+            let refused = stream_plan(&head_bytes, &head);
             if refused != 0 {
                 self.fail_http(idx, refused);
                 return;
@@ -1055,73 +919,33 @@ impl ProtocolServer {
             return;
         }
 
-        let plan_fn = &self.protocol.file().functions[self.fns.get(Pf::Plan) as usize];
-        let (plan_out, _) = proc.call_with_budget(
-            self.fns.get(Pf::Plan),
-            vec![
-                byte_list,
-                head_val,
-                Value::Int(MO_LIMIT_MCP_BODY_BYTES as i64),
-            ],
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        let plan_val = match plan_out {
-            Outcome::Returned(v) => v,
-            _ => {
-                self.fail_http(idx, 400);
-                return;
-            }
-        };
-        let ptag = plan_val.as_tag();
-        if ptag == 0 {
-            let code = choice_field(self.protocol.file(), plan_fn.result_type, &plan_val, 0)
-                .map_or(400, |v| v.as_int() as i32);
-            self.fail_http(idx, code);
-            return;
-        }
+        let (decoder, send_continue, version_opt) =
+            match body_plan(&head_bytes, &head, MO_LIMIT_MCP_BODY_BYTES as usize) {
+                BodyPlan::Reject(code) => {
+                    self.fail_http(idx, code);
+                    return;
+                }
+                BodyPlan::Fixed {
+                    length,
+                    send_continue,
+                    version,
+                } => (BodyDecoder::fixed(length), send_continue, version),
+                BodyPlan::Chunked {
+                    send_continue,
+                    version,
+                } => (BodyDecoder::chunked(), send_continue, version),
+            };
 
-        let (fixed_len, send_continue, ver_field_idx) = if ptag == 1 {
-            let len = choice_field(self.protocol.file(), plan_fn.result_type, &plan_val, 0)
-                .map_or(0, |v| v.as_int().max(0) as usize);
-            let sc = choice_field(self.protocol.file(), plan_fn.result_type, &plan_val, 1)
-                .is_some_and(|v| v.as_bool());
-            (Some(len), sc, 2usize)
-        } else {
-            let sc = choice_field(self.protocol.file(), plan_fn.result_type, &plan_val, 0)
-                .is_some_and(|v| v.as_bool());
-            (None, sc, 1usize)
-        };
-        let ver_opt_ty =
-            ptypes.get(plan_fn.result_type).cases[ptag as usize].fields[ver_field_idx].ty;
-        let ver_str = choice_field(
-            self.protocol.file(),
-            plan_fn.result_type,
-            &plan_val,
-            ver_field_idx,
-        )
-        .and_then(|opt| {
-            if opt.as_tag() == 1 {
-                choice_field(self.protocol.file(), ver_opt_ty, &opt, 0)
-                    .map(|t| t.as_text().to_string())
-            } else {
-                None
-            }
-        });
-
+        let already_complete = decoder.is_complete();
         if let Some(c) = self.connections[idx].as_mut() {
-            c.http_version_header = ver_str;
-            c.body_fixed_remaining = fixed_len;
-            c.body_chunked = fixed_len.is_none();
+            c.http_version_header = version_opt;
+            c.decoder = Some(decoder);
             c.input.clear();
             if send_continue {
                 c.output = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
                 c.write_offset = 0;
+                c.leftover = leftover;
                 c.phase = ConnPhase::Continue;
-                if c.body_chunked {
-                    c.chunk_buf = leftover;
-                } else {
-                    c.body = leftover;
-                }
                 return;
             }
             c.phase = ConnPhase::Body;
@@ -1129,7 +953,7 @@ impl ProtocolServer {
 
         if !leftover.is_empty() {
             self.feed_body_bytes(idx, &leftover);
-        } else if fixed_len == Some(0) {
+        } else if already_complete {
             self.receive_body(idx);
         }
     }
@@ -1149,25 +973,19 @@ impl ProtocolServer {
                     c.write_offset >= c.output.len()
                 };
                 if done {
-                    let buffered = {
+                    let (buffered, already_complete) = {
                         let Some(c) = self.connections[idx].as_mut() else {
                             return;
                         };
                         c.output.clear();
                         c.write_offset = 0;
                         c.phase = ConnPhase::Body;
-                        if c.body_chunked {
-                            std::mem::take(&mut c.chunk_buf)
-                        } else {
-                            std::mem::take(&mut c.body)
-                        }
+                        let complete = c.decoder.as_ref().is_some_and(BodyDecoder::is_complete);
+                        (std::mem::take(&mut c.leftover), complete)
                     };
                     if !buffered.is_empty() {
                         self.feed_body_bytes(idx, &buffered);
-                    } else if self.connections[idx]
-                        .as_ref()
-                        .is_some_and(|c| c.body_fixed_remaining == Some(0))
-                    {
+                    } else if already_complete {
                         self.receive_body(idx);
                     }
                 }
@@ -1204,23 +1022,15 @@ impl ProtocolServer {
             let Some(c) = self.connections[idx].as_mut() else {
                 return;
             };
-            if let Some(rem) = c.body_fixed_remaining {
-                let take = bytes.len().min(rem);
-                if c.body.len() + take > MO_LIMIT_MCP_BODY_BYTES as usize {
-                    self.fail_http(idx, 413);
+            let Some(ref mut decoder) = c.decoder else {
+                self.fail_http(idx, 500);
+                return;
+            };
+            match decoder.feed(bytes, BodyBounds::default(), &mut c.body) {
+                Ok(done) => done,
+                Err(code) => {
+                    self.fail_http(idx, code);
                     return;
-                }
-                c.body.extend_from_slice(&bytes[..take]);
-                c.body_fixed_remaining = Some(rem - take);
-                rem - take == 0
-            } else {
-                c.chunk_buf.extend_from_slice(bytes);
-                match decode_chunked_incremental(&mut c.chunk_buf, &mut c.body) {
-                    Ok(done) => done,
-                    Err(code) => {
-                        self.fail_http(idx, code);
-                        return;
-                    }
                 }
             }
         };
@@ -1246,307 +1056,113 @@ impl ProtocolServer {
             return;
         }
 
-        let body_text = match std::str::from_utf8(&body_bytes) {
-            Ok(s) => s.to_string(),
-            Err(_) => "{".to_string(),
-        };
-
-        let protocol = Rc::clone(&self.protocol);
-        let mut proc = Process::new(
-            &protocol,
-            Limits {
-                heap_size: MO_LIMIT_MCP_VIEW_MEMORY as usize,
-                ..Limits::default()
-            },
-            HostContext::stdio(Vec::new(), Vec::new()),
-        );
-        let ptypes = &protocol.file().types;
-        let recv_fn = &protocol.file().functions[self.fns.get(Pf::Receive) as usize];
-        let ver_opt_ty = recv_fn.parameters[1].ty;
-        let ver_val = match version_opt {
-            Some(v) => {
-                let Ok(tv) = proc.heap().alloc_text(v) else {
-                    self.fail_http(idx, 413);
-                    return;
-                };
-                let Ok(opt) = proc.heap().make_case(ptypes, ver_opt_ty, 1, vec![tv]) else {
-                    self.fail_http(idx, 413);
-                    return;
-                };
-                opt
-            }
-            None => {
-                let Ok(opt) = proc.heap().make_case(ptypes, ver_opt_ty, 0, Vec::new()) else {
-                    self.fail_http(idx, 413);
-                    return;
-                };
-                opt
-            }
-        };
-        let Ok(body_val) = proc.heap().alloc_text(body_text) else {
-            self.fail_http(idx, 413);
-            return;
-        };
-        let Ok(mo_ver_val) = proc.heap().alloc_text(PROTOCOL_VERSION_TEXT.to_string()) else {
-            self.fail_http(idx, 413);
-            return;
-        };
-        let catalog_val = if admin {
-            self.catalog_json_admin.clone()
+        let body_text = std::str::from_utf8(&body_bytes).unwrap_or("{");
+        let catalog = if admin {
+            &self.catalog_admin
         } else {
-            self.catalog_json_primary.clone()
+            &self.catalog_primary
         };
-
-        let (recv_out, _) = proc.call_with_budget(
-            self.fns.get(Pf::Receive),
-            vec![
-                body_val,
-                ver_val,
-                self.descriptor_val.clone(),
-                catalog_val,
-                mo_ver_val,
-                Value::Bool(admin),
-            ],
-            MO_LIMIT_MCP_REQUEST_WORK,
+        let action = receive_request(
+            body_text,
+            version_opt.as_deref(),
+            catalog,
+            PROTOCOL_VERSION_TEXT,
+            admin,
         );
-        let action = match recv_out {
-            Outcome::Returned(v) => v,
-            _ => {
-                self.fail_http(idx, 413);
-                return;
-            }
-        };
 
-        let action_ty = recv_fn.result_type;
-        match action.as_tag() {
-            0 => {
-                let status = choice_field(self.protocol.file(), action_ty, &action, 0)
-                    .map_or(200, |v| v.as_int() as i32);
-                let body = choice_field(self.protocol.file(), action_ty, &action, 1)
-                    .map_or_else(String::new, |v| v.as_text().to_string());
-                self.respond_http_text(idx, &mut proc, status, &body);
-            }
-            3 => {
-                let body = choice_field(self.protocol.file(), action_ty, &action, 0)
-                    .map_or_else(String::new, |v| v.as_text().to_string());
+        match action {
+            RpcAction::Reply { status, body } => self.respond_http_text(idx, status, &body),
+            RpcAction::Session { body } => {
                 let Some(sess_id) = self.open_session(admin) else {
                     self.fail_http(idx, 503);
                     return;
                 };
-                let (Ok(bv), Ok(sv)) = (
-                    proc.heap().alloc_text(body),
-                    proc.heap().alloc_text(sess_id),
-                ) else {
-                    self.fail_http(idx, 413);
-                    return;
-                };
-                let (out, _) = proc.call_with_budget(
-                    self.fns.get(Pf::HttpSession),
-                    vec![bv, sv],
-                    MO_LIMIT_MCP_REQUEST_WORK,
-                );
-                match out {
-                    Outcome::Returned(v) => self.start_write(idx, v.as_text().as_bytes().to_vec()),
-                    _ => self.fail_http(idx, 413),
-                }
+                self.start_write(idx, http_session_response(&body, &sess_id));
             }
-            1 => {
-                let Some(request) = choice_field(self.protocol.file(), action_ty, &action, 0)
-                else {
-                    self.fail_http(idx, 500);
-                    return;
-                };
-                let tool_idx = choice_field(self.protocol.file(), action_ty, &action, 1)
-                    .map_or(0, |v| v.as_int() as u32);
-                let Some(args_json) = choice_field(self.protocol.file(), action_ty, &action, 2)
-                else {
-                    self.fail_http(idx, 500);
-                    return;
-                };
-                let req_ty = ptypes.get(action_ty).cases[1].fields[0].ty;
-                let id_json = choice_field(self.protocol.file(), req_ty, &request, 0);
-                let id_text = choice_field(self.protocol.file(), req_ty, &request, 1)
-                    .map(|v| v.as_text().to_string());
+            RpcAction::Call {
+                request,
+                tool,
+                arguments,
+            } => {
                 if let Some(c) = self.connections[idx].as_mut() {
-                    c.request_id_json = id_text;
+                    c.request_id_json = Some(request.id_text);
                 }
                 if !self.take_rate_token(admin) {
                     self.send_fallback(idx, "rate_limited", "none");
                     return;
                 }
-                let Some(id_val) = id_json else {
-                    self.fail_http(idx, 500);
-                    return;
-                };
-                self.dispatch_service_tool(idx, &mut proc, id_val, tool_idx, args_json);
+                self.dispatch_service_tool(idx, request.id, tool as u32, &arguments);
             }
-            2 => {
-                let Some(request) = choice_field(self.protocol.file(), action_ty, &action, 0)
-                else {
-                    self.fail_http(idx, 500);
-                    return;
-                };
-                let view_id = choice_field(self.protocol.file(), action_ty, &action, 1)
-                    .map_or(0, |v| v.as_int());
-                let Some(args_json) = choice_field(self.protocol.file(), action_ty, &action, 2)
-                else {
-                    self.fail_http(idx, 500);
-                    return;
-                };
-                let offset = choice_field(self.protocol.file(), action_ty, &action, 3)
-                    .map_or(0, |v| v.as_int());
-                let req_ty = ptypes.get(action_ty).cases[2].fields[0].ty;
-                let id_json = choice_field(self.protocol.file(), req_ty, &request, 0);
-                let id_text = choice_field(self.protocol.file(), req_ty, &request, 1)
-                    .map(|v| v.as_text().to_string());
+            RpcAction::Operator {
+                request,
+                view,
+                arguments,
+                offset,
+            } => {
                 if let Some(c) = self.connections[idx].as_mut() {
-                    c.request_id_json = id_text;
+                    c.request_id_json = Some(request.id_text);
                 }
                 if !self.take_rate_token(admin) {
                     self.send_fallback(idx, "rate_limited", "none");
                     return;
                 }
-                let Some(id_val) = id_json else {
-                    self.fail_http(idx, 500);
-                    return;
-                };
-
-                let (uk_out, _) = proc.call_with_budget(
-                    self.fns.get(Pf::UpgradeKind),
-                    vec![Value::Int(view_id)],
-                    MO_LIMIT_MCP_REQUEST_WORK,
-                );
-                let upgrade_kind = match uk_out {
-                    Outcome::Returned(v) => v.as_int(),
-                    _ => 0,
-                };
-                if upgrade_kind != 0 {
-                    self.dispatch_upgrade_tool(
-                        idx,
-                        &mut proc,
-                        id_val,
-                        upgrade_kind as u32,
-                        args_json,
-                    );
+                let ukind = upgrade_kind(view);
+                if ukind != 0 {
+                    self.dispatch_upgrade_tool(idx, request.id, ukind, &arguments);
                     return;
                 }
-                self.dispatch_operator_view(idx, &mut proc, id_val, view_id, args_json, offset);
+                self.dispatch_operator_view(idx, request.id, view, &arguments, offset);
             }
-            _ => self.fail_http(idx, 500),
         }
     }
 
     fn dispatch_service_tool(
         &mut self,
         idx: usize,
-        proc: &mut Process<'_>,
-        id_val: Value,
+        id_val: JsonValue,
         tool_idx: u32,
-        args_json: Value,
+        args_json: &JsonValue,
     ) {
-        let pfile = self.protocol.file();
-        let desc_kinds = choice_field(pfile, self.descriptor_ty, &self.descriptor_val, 0);
-        let desc_tools = choice_field(pfile, self.descriptor_ty, &self.descriptor_val, 1);
-        let (Some(kinds_val), Some(tools_val)) = (desc_kinds, desc_tools) else {
-            self.send_fallback(idx, "internal", "none");
-            return;
-        };
-        let Some(tool_desc) = tools_val.as_list().get(tool_idx as usize).cloned() else {
-            self.send_fallback(idx, "invalid_arguments", "none");
-            return;
-        };
-        let tool_desc_ty = pfile
-            .types
-            .get(pfile.types.get(self.descriptor_ty).cases[0].fields[1].ty)
-            .parameters[0];
-        let Some(tool_fields_desc) = choice_field(pfile, tool_desc_ty, &tool_desc, 3) else {
-            self.send_fallback(idx, "internal", "none");
-            return;
-        };
-
-        let arg_fn = &pfile.functions[self.fns.get(Pf::Arguments) as usize];
-        let (dec_out, _) = proc.call_with_budget(
-            self.fns.get(Pf::Arguments),
-            vec![
-                kinds_val.clone(),
-                tool_fields_desc,
-                args_json,
-                Value::Int(MO_LIMIT_MCP_VALUE_DEPTH as i64),
-                Value::Int(MO_LIMIT_MCP_BIGINT_DIGITS as i64),
-            ],
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        let decoded_list = match dec_out {
-            Outcome::Returned(v) if v.as_tag() == 0 => {
-                let Some(list) = choice_field(pfile, arg_fn.result_type, &v, 0) else {
-                    self.send_fallback(idx, "invalid_arguments", "none");
-                    return;
-                };
-                list
-            }
-            Outcome::Returned(_) => {
+        let temp_svc_heap = Heap::new(self.service.limits().heap_size);
+        let encoded_args = {
+            let svc_file = self.service.file();
+            let svc_def = self.service.service_def();
+            let Some(tool_def) = svc_def.tools.get(tool_idx as usize) else {
                 self.send_fallback(idx, "invalid_arguments", "none");
                 return;
-            }
-            _ => {
-                self.send_fallback(idx, "work_limit", "none");
-                return;
-            }
-        };
-
-        let list_ty = pfile.types.get(arg_fn.result_type).cases[0].fields[0].ty;
-        let value_ty = pfile.types.get(list_ty).parameters[0];
-
-        let svc_file = self.service.file();
-        let svc_def = self.service.service_def();
-        let Some(tool_def) = svc_def.tools.get(tool_idx as usize) else {
-            self.send_fallback(idx, "invalid_arguments", "none");
-            return;
-        };
-        let arg_items: Vec<Value> = decoded_list.as_list().iter().cloned().collect();
-        if arg_items.len() != tool_def.argument_types.len() {
-            self.send_fallback(idx, "invalid_arguments", "none");
-            return;
-        }
-        let temp_svc_heap = Heap::new(self.service.limits().heap_size);
-        let mut work_left = MO_LIMIT_MCP_REQUEST_WORK;
-        let mut encoded_args = Vec::with_capacity(arg_items.len());
-        {
-            let mut bridge = ValueBridge {
-                protocol: &pfile.types,
-                service: &svc_file.types,
-                descriptor: svc_def,
-                value_ty,
-                work: Some(&mut work_left),
-                node_limit: 0,
             };
-            for (val, &aty) in arg_items.iter().zip(&tool_def.argument_types) {
-                match bridge.unpack(&temp_svc_heap, aty, val, MO_LIMIT_MCP_BODY_BYTES as usize) {
-                    Ok(sv) => {
-                        let mut enc = Vec::new();
-                        if mo_heap::saved::encode_value(&svc_file.types, aty, &sv, &mut enc)
-                            .is_err()
-                        {
-                            self.send_fallback(idx, "memory_limit", "none");
-                            return;
-                        }
-                        encoded_args.push(enc);
-                    }
-                    Err(ValueBridgeStatus::Invalid) => {
-                        self.send_fallback(idx, "invalid_arguments", "none");
-                        return;
-                    }
-                    Err(ValueBridgeStatus::Memory) => {
-                        self.send_fallback(idx, "memory_limit", "none");
-                        return;
-                    }
-                    Err(ValueBridgeStatus::Limit | ValueBridgeStatus::Ok) => {
-                        self.send_fallback(idx, "work_limit", "none");
-                        return;
-                    }
+            let decoded = match decode_tool_arguments(
+                svc_file,
+                svc_def,
+                tool_idx as usize,
+                args_json,
+                &temp_svc_heap,
+            ) {
+                Ok(v) => v,
+                Err(CodecError::Invalid) => {
+                    self.send_fallback(idx, "invalid_arguments", "none");
+                    return;
                 }
+                Err(CodecError::Memory) => {
+                    self.send_fallback(idx, "memory_limit", "none");
+                    return;
+                }
+                Err(CodecError::Limit) => {
+                    self.send_fallback(idx, "work_limit", "none");
+                    return;
+                }
+            };
+            let mut enc_list = Vec::with_capacity(decoded.len());
+            for (sv, &aty) in decoded.iter().zip(&tool_def.argument_types) {
+                let mut enc = Vec::new();
+                if encode_value(&svc_file.types, aty, sv, &mut enc).is_err() {
+                    self.send_fallback(idx, "memory_limit", "none");
+                    return;
+                }
+                enc_list.push(enc);
             }
-        }
+            enc_list
+        };
 
         let res = self.service.call_tool(
             tool_idx,
@@ -1586,13 +1202,7 @@ impl ProtocolServer {
         let svc_def = self.service.service_def();
         let tool_def = &svc_def.tools[tool_idx as usize];
         let mut cur_ty = tool_def.result_type;
-        let is_result = svc_file.types.get(cur_ty).kind == TypeKind::Choice
-            && svc_file
-                .types
-                .get(cur_ty)
-                .name
-                .as_deref()
-                .is_some_and(|n| n.starts_with("Result("));
+        let is_result = is_result_type(svc_file, cur_ty);
         let (failed, cur_val) = if tool_def.read_only {
             let Ok(mut val) = decode_value(&temp_svc_heap, &svc_file.types, cur_ty, &reply_enc)
             else {
@@ -1602,7 +1212,7 @@ impl ProtocolServer {
             let failed = is_result && val.as_tag() == 1;
             if is_result {
                 let tag = val.as_tag();
-                let Some(inner) = choice_field(svc_file, cur_ty, &val, 0) else {
+                let Some(inner) = case_field(&svc_file.types, cur_ty, &val, 0) else {
                     self.send_fallback(idx, "internal", effect);
                     return;
                 };
@@ -1639,164 +1249,64 @@ impl ProtocolServer {
             (failed, val)
         };
 
-        let declared_tid = if failed {
-            let err_opt_ty = pfile.types.get(tool_desc_ty).cases[0].fields[5].ty;
-            choice_field(pfile, tool_desc_ty, &tool_desc, 5)
-                .and_then(|opt| choice_field(pfile, err_opt_ty, &opt, 0))
-                .unwrap_or(Value::Int(0))
-        } else {
-            choice_field(pfile, tool_desc_ty, &tool_desc, 4).unwrap_or(Value::Int(0))
+        let Ok(json_val) = encode_value_json(&svc_file.types, svc_def, cur_ty, &cur_val) else {
+            self.send_fallback(idx, "response_limit", effect);
+            return;
         };
-
-        let mut work_pack = MO_LIMIT_MCP_REQUEST_WORK;
-        let packed = {
-            let mut bridge = ValueBridge {
-                protocol: &pfile.types,
-                service: &svc_file.types,
-                descriptor: svc_def,
-                value_ty,
-                work: Some(&mut work_pack),
-                node_limit: MO_LIMIT_MCP_RESPONSE_NODES as usize,
-            };
-            match bridge.pack(
-                proc.heap(),
-                cur_ty,
-                &cur_val,
-                MO_LIMIT_MCP_RESPONSE_BYTES as usize,
-            ) {
-                Ok(v) => v,
-                Err(_) => {
-                    self.send_fallback(idx, "response_limit", effect);
-                    return;
-                }
-            }
+        let Some(body_text) = tool_reply_json(
+            id_val,
+            json_val,
+            failed,
+            MO_LIMIT_MCP_RESPONSE_BYTES as usize,
+        ) else {
+            self.send_fallback(idx, "response_limit", effect);
+            return;
         };
-
-        let enc_fn = &pfile.functions[self.fns.get(Pf::Encode) as usize];
-        let (enc_out, _) = proc.call_with_budget(
-            self.fns.get(Pf::Encode),
-            vec![
-                kinds_val,
-                declared_tid,
-                packed,
-                Value::Int(MO_LIMIT_MCP_VALUE_DEPTH as i64),
-            ],
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        let json_val = match enc_out {
-            Outcome::Returned(v) if v.as_tag() == 0 => {
-                let Some(j) = choice_field(pfile, enc_fn.result_type, &v, 0) else {
-                    self.send_fallback(idx, "response_limit", effect);
-                    return;
-                };
-                j
-            }
-            _ => {
-                self.send_fallback(idx, "response_limit", effect);
-                return;
-            }
-        };
-
-        let tr_fn = &pfile.functions[self.fns.get(Pf::ToolReply) as usize];
-        let (tr_out, _) = proc.call_with_budget(
-            self.fns.get(Pf::ToolReply),
-            vec![
-                id_val,
-                json_val,
-                Value::Bool(failed),
-                Value::Int(MO_LIMIT_MCP_RESPONSE_BYTES as i64),
-            ],
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        let body_text = match tr_out {
-            Outcome::Returned(v) if v.as_tag() == 1 => {
-                let Some(b) = choice_field(pfile, tr_fn.result_type, &v, 0) else {
-                    self.send_fallback(idx, "response_limit", effect);
-                    return;
-                };
-                b.as_text().to_string()
-            }
-            _ => {
-                self.send_fallback(idx, "response_limit", effect);
-                return;
-            }
-        };
-        self.respond_http_text(idx, proc, 200, &body_text);
+        self.respond_http_text(idx, 200, &body_text);
     }
 
     fn dispatch_operator_view(
         &mut self,
         idx: usize,
-        proc: &mut Process<'_>,
-        id_val: Value,
-        view_id: i64,
-        args_json: Value,
-        offset: i64,
+        id_val: JsonValue,
+        view_id: usize,
+        args_json: &JsonValue,
+        offset: u64,
     ) {
         let mut refused = false;
         let json_opt = if view_id == 7 {
-            self.build_export_view(proc, args_json, offset, &mut refused)
+            Some(self.build_export_view(args_json, offset, &mut refused))
         } else if view_id == 8 {
-            self.build_failures_view(proc, args_json)
+            self.build_failures_view(args_json)
         } else {
-            self.build_observation_view(proc, view_id, args_json, offset)
+            Some(self.build_observation_view(view_id, args_json, offset))
         };
         let Some(json_val) = json_opt else {
             self.send_fallback(idx, "memory_limit", "none");
             return;
         };
-
-        let pfile = self.protocol.file();
-        let op_fn = &pfile.functions[self.fns.get(Pf::OperatorReply) as usize];
-        let (rep_out, _) = proc.call_with_budget(
-            self.fns.get(Pf::OperatorReply),
-            vec![
-                id_val,
-                json_val,
-                Value::Bool(refused),
-                Value::Int(MO_LIMIT_MCP_RESPONSE_BYTES as i64),
-            ],
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        let scratch_peak = proc.heap().budget().scratch_peak();
-        if scratch_peak > self.view_scratch_peak {
-            self.view_scratch_peak = scratch_peak;
-        }
-        let body_text = match rep_out {
-            Outcome::Returned(v) if v.as_tag() == 1 => {
-                let Some(b) = choice_field(pfile, op_fn.result_type, &v, 0) else {
-                    self.send_fallback(idx, "response_limit", "none");
-                    return;
-                };
-                b.as_text().to_string()
-            }
-            _ => {
-                self.send_fallback(idx, "response_limit", "none");
-                return;
-            }
+        let Some(body_text) = operator_reply_json(
+            id_val,
+            json_val,
+            refused,
+            MO_LIMIT_MCP_RESPONSE_BYTES as usize,
+        ) else {
+            self.send_fallback(idx, "response_limit", "none");
+            return;
         };
-        self.respond_http_text(idx, proc, 200, &body_text);
+        let used_scratch = body_text.len().max(self.service.encoded_state().len());
+        if used_scratch > self.view_scratch_peak {
+            self.view_scratch_peak = used_scratch;
+        }
+        self.respond_http_text(idx, 200, &body_text);
     }
 
     fn build_observation_view(
-        &mut self,
-        proc: &mut Process<'_>,
-        view_id: i64,
-        args_json: Value,
-        offset: i64,
-    ) -> Option<Value> {
-        let pfile = self.protocol.file();
-        let ptypes = &pfile.types;
-        let view_fn = &pfile.functions[self.fns.get(Pf::View) as usize];
-        let obs_ty = view_fn.parameters[2].ty;
-        let stats_ty = ptypes.get(obs_ty).cases[0].fields[4].ty;
-        let msg_list_ty = ptypes.get(obs_ty).cases[0].fields[5].ty;
-        let msg_ty = ptypes.get(msg_list_ty).parameters[0];
-        let timer_list_ty = ptypes.get(obs_ty).cases[0].fields[6].ty;
-        let timer_ty = ptypes.get(timer_list_ty).parameters[0];
-        let ev_list_ty = ptypes.get(obs_ty).cases[0].fields[7].ty;
-        let ev_ty = ptypes.get(ev_list_ty).parameters[0];
-
+        &self,
+        view_id: usize,
+        args_json: &JsonValue,
+        offset: u64,
+    ) -> JsonValue {
         let svc_file = self.service.file();
         let svc_def = self.service.service_def();
         let mod_name = svc_file.string(svc_file.modules[svc_def.module as usize].name);
@@ -1833,110 +1343,76 @@ impl ProtocolServer {
         let heap_limit = self.service.limits().heap_size;
         let stack_limit = self.service.limits().stack_size;
 
-        let h = proc.heap();
-        let stats_val = h
-            .make_case(
-                ptypes,
-                stats_ty,
-                0,
-                vec![
-                    Value::Int(self.service.sequence() as i64),
-                    Value::Int(self.service.snapshot_sequence() as i64),
-                    Value::Int(self.service.encoded_sequence() as i64),
-                    h.alloc_text(elapsed_us.to_string()).ok()?,
-                    Value::Int(heap_used as i64),
-                    Value::Int(heap_peak as i64),
-                    Value::Int(heap_limit as i64),
-                    Value::Int(stack_limit as i64),
-                    Value::Int(self.service.encoded_state().len() as i64),
-                    Value::Int(diagnostic_scratch as i64),
-                    Value::Int(self.service.supervisor().failures.len() as i64),
-                    Value::Int(self.service.supervisor().restarts.len() as i64),
-                    Value::Bool(!self.service.is_stopped()),
-                    Value::Bool(true),
-                    Value::Int(MO_LIMIT_SERVICE_FAILURE_WINDOW_US as i64),
-                    Value::Int(MO_LIMIT_SERVICE_RESTART_WINDOW_US as i64),
-                    Value::Int(self.service.timers().len() as i64),
-                    Value::Int(stack_limit as i64),
-                    Value::Int(pinned_export_bytes as i64),
-                    Value::Int(retained_failures),
-                    h.alloc_text(evicted_kinds.to_string()).ok()?,
-                ],
-            )
-            .ok()?;
-
-        let mailbox_val = h.alloc_list(VecDeque::new()).ok()?;
+        let stats = Stats {
+            sequence: self.service.sequence(),
+            snapshot: self.service.snapshot_sequence(),
+            encoded_sequence: self.service.encoded_sequence(),
+            elapsed: elapsed_us.to_string(),
+            heap_used,
+            heap_peak,
+            heap_limit,
+            stack: stack_limit,
+            encoded_bytes: self.service.encoded_state().len(),
+            scratch_peak: diagnostic_scratch,
+            failures: self.service.supervisor().failures.len(),
+            restarts: self.service.supervisor().restarts.len(),
+            running: !self.service.is_stopped(),
+            persistent: true,
+            failure_window: MO_LIMIT_SERVICE_FAILURE_WINDOW_US,
+            restart_window: MO_LIMIT_SERVICE_RESTART_WINDOW_US,
+            timer_count: self.service.timers().len(),
+            stack_limit,
+            pinned_export_bytes,
+            retained_failures,
+            evicted_kinds: evicted_kinds.to_string(),
+        };
 
         let timer_count = self.service.timers().len();
-        let first = (offset.max(0) as usize).min(timer_count);
+        let first = (offset as usize).min(timer_count);
         let last = timer_count.min(first + MO_LIMIT_MCP_VIEW_TIMERS as usize);
-        let mut timer_vals = VecDeque::with_capacity(last - first);
-        for (slot, def) in self.service.timers()[first..last]
+        let timers = self.service.timers()[first..last]
             .iter()
             .zip(&svc_def.timers[first..last])
-        {
-            let tname = bounded_view_name(svc_file.function_name(def.function));
-            let tv = h
-                .make_case(
-                    ptypes,
-                    timer_ty,
-                    0,
-                    vec![
-                        h.alloc_text(tname).ok()?,
-                        h.alloc_text(slot.interval_us.to_string()).ok()?,
-                        h.alloc_text(slot.next_due_us.to_string()).ok()?,
-                        Value::Bool(false),
-                    ],
-                )
-                .ok()?;
-            timer_vals.push_back(tv);
-        }
-        let timers_val = h.alloc_list(timer_vals).ok()?;
+            .map(|(slot, def)| ViewTimer {
+                name: bounded_view_name(svc_file.function_name(def.function)),
+                interval: slot.interval_us.to_string(),
+                next: slot.next_due_us.to_string(),
+                waiting: false,
+            })
+            .collect();
 
-        let mut ev_vals = VecDeque::with_capacity(self.service.event_log().len());
-        for ev in self.service.event_log() {
-            let ev_val = h
-                .make_case(
-                    ptypes,
-                    ev_ty,
-                    0,
-                    vec![
-                        h.alloc_text(ev.number.to_string()).ok()?,
-                        h.alloc_text(ev.kind.to_string()).ok()?,
-                        h.alloc_text(ev.reason.clone()).ok()?,
-                        h.alloc_text(bounded_view_name(&ev.handler_name)).ok()?,
-                        Value::Int(ev.wall_us),
-                        h.alloc_text(ev.elapsed_us.to_string()).ok()?,
-                        h.alloc_text(ev.record_id.to_string()).ok()?,
-                        h.alloc_text(ev.record_unavailable.clone()).ok()?,
-                    ],
-                )
-                .ok()?;
-            ev_vals.push_back(ev_val);
-        }
-        let events_val = h.alloc_list(ev_vals).ok()?;
+        let events = self
+            .service
+            .event_log()
+            .iter()
+            .map(|ev| ViewEvent {
+                number: ev.number.to_string(),
+                kind: ev.kind.to_string(),
+                reason: ev.reason.clone(),
+                handler: bounded_view_name(&ev.handler_name),
+                arrival: ev.wall_us,
+                elapsed: ev.elapsed_us.to_string(),
+                record: ev.record_id.to_string(),
+                unavailable: ev.record_unavailable.clone(),
+            })
+            .collect();
 
-        let mut log_vals = VecDeque::with_capacity(self.service.recent_log().len());
-        for entry in self.service.recent_log() {
-            let arg_total: usize = entry.argument_bytes.iter().map(|&n| n as usize).sum();
-            let lv = h
-                .make_case(
-                    ptypes,
-                    msg_ty,
-                    0,
-                    vec![
-                        h.alloc_text(bounded_view_name(&entry.name)).ok()?,
-                        Value::Bool(entry.timer),
-                        Value::Int(entry.arrival),
-                        h.alloc_text(entry.sequence.to_string()).ok()?,
-                        Value::Int(arg_total as i64),
-                        Value::Bool(true),
-                    ],
-                )
-                .ok()?;
-            log_vals.push_back(lv);
-        }
-        let log_val = h.alloc_list(log_vals).ok()?;
+        let log = self
+            .service
+            .recent_log()
+            .iter()
+            .map(|entry| {
+                let arg_total: usize = entry.argument_bytes.iter().map(|&n| n as usize).sum();
+                ViewMessage {
+                    handler: bounded_view_name(&entry.name),
+                    timer: entry.timer,
+                    arrival: entry.arrival,
+                    number: entry.sequence.to_string(),
+                    argument_bytes: arg_total,
+                    size_available: true,
+                }
+            })
+            .collect();
 
         let source_hex = self
             .upgrade
@@ -1945,76 +1421,41 @@ impl ProtocolServer {
             .map(|p| hex_encode(&p.source))
             .unwrap_or_default();
 
-        let obs_val = h
-            .make_case(
-                ptypes,
-                obs_ty,
-                0,
-                vec![
-                    h.alloc_text(svc_name).ok()?,
-                    h.alloc_text(program_num).ok()?,
-                    h.alloc_text(build_hex).ok()?,
-                    h.alloc_text(build_label).ok()?,
-                    stats_val,
-                    mailbox_val,
-                    timers_val,
-                    events_val,
-                    log_val,
-                    h.alloc_text(elapsed_us.to_string()).ok()?,
-                    h.alloc_text(source_hex).ok()?,
-                ],
-            )
-            .ok()?;
-
-        let state_bytes = if view_id == 1 {
-            self.service.encoded_state().to_vec()
-        } else {
-            Vec::new()
+        let obs = Observation {
+            service_name: svc_name,
+            program: program_num,
+            build: build_hex,
+            build_label,
+            stats,
+            mailbox: Vec::new(),
+            timers,
+            events,
+            log,
+            uptime: elapsed_us.to_string(),
+            program_source: source_hex,
         };
-        let saved_val = h.alloc_bytes(state_bytes).ok()?;
-        let (out, _) = proc.call_with_budget(
-            self.fns.get(Pf::View),
-            vec![
-                Value::Int(view_id),
-                args_json,
-                obs_val,
-                saved_val,
-                Value::Int(MO_LIMIT_MCP_VIEW_BYTES as i64),
-            ],
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        match out {
-            Outcome::Returned(v) => Some(v),
-            _ => None,
-        }
+        let saved = if view_id == 1 {
+            self.service.encoded_state()
+        } else {
+            &[]
+        };
+        render_observation_view(
+            view_id,
+            args_json,
+            &obs,
+            saved,
+            MO_LIMIT_MCP_VIEW_BYTES as usize,
+        )
     }
 
     fn build_export_view(
         &mut self,
-        proc: &mut Process<'_>,
-        args_json: Value,
-        offset: i64,
+        args_json: &JsonValue,
+        offset: u64,
         refused: &mut bool,
-    ) -> Option<Value> {
-        let (id_out, _) = proc.call_with_budget(
-            self.fns.get(Pf::ExportId),
-            vec![args_json.clone()],
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        let requested_id = match id_out {
-            Outcome::Returned(v) => v.as_text().to_string(),
-            _ => return None,
-        };
-        let (fid_out, _) = proc.call_with_budget(
-            self.fns.get(Pf::FailureId),
-            vec![args_json],
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        let failure_id = match fid_out {
-            Outcome::Returned(v) => v.as_int().max(0) as u64,
-            _ => return None,
-        };
-
+    ) -> JsonValue {
+        let requested_id = extract_export_id(args_json);
+        let failure_id = extract_failure_id(args_json);
         let now_us = self.now.monotonic_us;
         let wall_us = self.now.wall_us;
         let mut error = "";
@@ -2080,195 +1521,120 @@ impl ProtocolServer {
             }
         }
 
-        let mut page_bytes = Vec::new();
-        let mut meta_fields: Vec<String> = Vec::new();
-        let mut complete = false;
-
-        if error.is_empty() {
-            let pin_opt = if failure_id == 0 {
-                self.state_export.as_mut()
-            } else {
-                self.failure_export.as_mut()
-            };
-            let Some(pin) = pin_opt else {
-                error = "export_released";
-                *refused = true;
-                return self.invoke_export_reply(proc, error, &meta_fields, &page_bytes);
-            };
-            if offset < 0 {
-                error = "invalid_offset";
-            } else if let Some((len, count)) = export_page_bounds(pin.bytes.len(), offset as usize)
-            {
-                let off = offset as usize;
-                let slice = &pin.bytes[off..off + len];
-                let hash = fnv1a(FNV_OFFSET, slice);
-                let csum_hex = hex_encode(&hash.to_be_bytes());
-                complete = off + len == pin.bytes.len();
-                meta_fields = vec![
-                    hex_encode(&pin.id),
-                    pin.sequence.to_string(),
-                    pin.encoded_sequence.to_string(),
-                    off.to_string(),
-                    pin.bytes.len().to_string(),
-                    count.to_string(),
-                    csum_hex,
-                    if complete {
-                        hex_encode(&pin.digest)
-                    } else {
-                        String::new()
-                    },
-                    if failure_id == 0 {
-                        "state".to_string()
-                    } else {
-                        "failure".to_string()
-                    },
-                    failure_id.to_string(),
-                ];
-                page_bytes = slice.to_vec();
-                pin.touched = now_us;
-                let _ = MO_LIMIT_EXPORT_PAGE_BYTES;
-            } else {
-                error = "invalid_offset";
-            }
+        if !error.is_empty() {
+            *refused = true;
+            return render_export_error(error);
         }
 
-        *refused = !error.is_empty();
-        let res = self.invoke_export_reply(proc, error, &meta_fields, &page_bytes);
-        if res.is_some() && error.is_empty() && complete {
+        let pin_opt = if failure_id == 0 {
+            self.state_export.as_mut()
+        } else {
+            self.failure_export.as_mut()
+        };
+        let Some(pin) = pin_opt else {
+            *refused = true;
+            return render_export_error("export_released");
+        };
+        let off = offset as usize;
+        let Some((len, count)) = export_page_bounds(pin.bytes.len(), off) else {
+            *refused = true;
+            return render_export_error("invalid_offset");
+        };
+        let slice = &pin.bytes[off..off + len];
+        let hash = fnv1a(FNV_OFFSET, slice);
+        let csum_hex = hex_encode(&hash.to_be_bytes());
+        let complete = off + len == pin.bytes.len();
+        let digest = if complete {
+            hex_encode(&pin.digest)
+        } else {
+            String::new()
+        };
+        let kind = if failure_id == 0 { "state" } else { "failure" };
+        let id_hex = hex_encode(&pin.id);
+        let reply = render_export_reply(&ExportReplyPage {
+            id: &id_hex,
+            sequence: pin.sequence,
+            encoded_sequence: pin.encoded_sequence,
+            offset: off,
+            total: pin.bytes.len(),
+            pages: count,
+            checksum: &csum_hex,
+            digest: &digest,
+            kind,
+            failure_id,
+            page_bytes: slice,
+        });
+        pin.touched = now_us;
+        if complete {
             if failure_id == 0 {
                 self.state_export = None;
             } else {
                 self.failure_export = None;
             }
         }
-        res
+        *refused = false;
+        reply
     }
 
-    fn invoke_export_reply(
-        &self,
-        proc: &mut Process<'_>,
-        error: &str,
-        meta_fields: &[String],
-        page_bytes: &[u8],
-    ) -> Option<Value> {
-        let h = proc.heap();
-        let err_val = h.alloc_text(error.to_string()).ok()?;
-        let list_val = alloc_text_list(h, meta_fields).ok()?;
-        let bytes_val = h.alloc_bytes(page_bytes.to_vec()).ok()?;
-        let (out, _) = proc.call_with_budget(
-            self.fns.get(Pf::Export),
-            vec![err_val, list_val, bytes_val],
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        match out {
-            Outcome::Returned(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    fn build_failures_view(&self, proc: &mut Process<'_>, args_json: Value) -> Option<Value> {
-        let (after_out, _) = proc.call_with_budget(
-            self.fns.get(Pf::FailureAfter),
-            vec![args_json.clone()],
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        let after = match after_out {
-            Outcome::Returned(v) => v.as_int().max(0) as u64,
-            _ => return None,
-        };
-
+    fn build_failures_view(&self, args_json: &JsonValue) -> Option<JsonValue> {
+        let after = extract_failure_after(args_json);
         let (entries, omitted) = self.service.store().failure_catalog(after).ok()?;
-        let mut flat: Vec<String> = Vec::new();
         let classes = ["defect", "work", "memory", "state_size"];
-
+        let mut rows = Vec::with_capacity(entries.len());
         for f in &entries {
             if let Some(rec) = read_failure_record(&f.message.bytes).filter(|r| r.id == f.id) {
-                flat.push(f.id.to_string());
-                flat.push(f.kind.clone());
-                flat.push(rec.name);
-                flat.push(rec.arrival.to_string());
-                flat.push(f.state_bytes.to_string());
-                flat.push(f.message.bytes.len().to_string());
-                flat.push(rec.signature_version.to_string());
-                flat.push(
-                    classes
+                rows.push(FailureCatalogRow {
+                    id: f.id as i64,
+                    kind: f.kind.clone(),
+                    handler: rec.name,
+                    arrival: rec.arrival.to_string(),
+                    state_bytes: f.state_bytes.to_string(),
+                    message_bytes: f.message.bytes.len().to_string(),
+                    signature_version: i64::from(rec.signature_version),
+                    class: classes
                         .get(rec.class as usize)
                         .copied()
                         .unwrap_or("defect")
                         .to_string(),
-                );
-                flat.push(rec.reason);
-                flat.push(rec.limit);
-                flat.push(rec.limit_value.to_string());
-                flat.push(rec.function.to_string());
-                flat.push(rec.file.to_string());
-                flat.push(rec.start.to_string());
-                flat.push(rec.end.to_string());
+                    reason: rec.reason,
+                    limit: rec.limit,
+                    limit_value: rec.limit_value.to_string(),
+                    function: rec.function.to_string(),
+                    file: rec.file.to_string(),
+                    start: rec.start.to_string(),
+                    end: rec.end.to_string(),
+                });
             } else {
-                flat.push("0".to_string());
-                flat.push(format!("record {} unreadable", f.id));
-                flat.push(String::new());
-                flat.push(String::new());
-                flat.push("0".to_string());
-                flat.push("0".to_string());
-                for _ in 6..15 {
-                    flat.push(String::new());
-                }
+                rows.push(FailureCatalogRow {
+                    id: 0,
+                    kind: format!("record {} unreadable", f.id),
+                    handler: String::new(),
+                    arrival: String::new(),
+                    state_bytes: "0".to_string(),
+                    message_bytes: "0".to_string(),
+                    signature_version: 0,
+                    class: String::new(),
+                    reason: String::new(),
+                    limit: String::new(),
+                    limit_value: String::new(),
+                    function: String::new(),
+                    file: String::new(),
+                    start: String::new(),
+                    end: String::new(),
+                });
             }
         }
-        if omitted != 0 {
-            flat.push("-1".to_string());
-            flat.push(omitted.to_string());
-            for _ in 2..15 {
-                flat.push(String::new());
-            }
-        }
-
-        let list_val = alloc_text_list(proc.heap(), &flat).ok()?;
-        let (out, _) = proc.call_with_budget(
-            self.fns.get(Pf::FailureView),
-            vec![args_json, list_val],
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        match out {
-            Outcome::Returned(v) => Some(v),
-            _ => None,
-        }
+        Some(render_failures_reply(after, &rows, u64::from(omitted)))
     }
 
     fn dispatch_upgrade_tool(
         &mut self,
         idx: usize,
-        proc: &mut Process<'_>,
-        id_val: Value,
+        id_val: JsonValue,
         kind: u32,
-        args_json: Value,
+        args_json: &JsonValue,
     ) {
-        let (ua_out, _) = proc.call_with_budget(
-            self.fns.get(Pf::UpgradeArguments),
-            vec![args_json],
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        let fields: Vec<String> = match ua_out {
-            Outcome::Returned(v) => v
-                .as_list()
-                .iter()
-                .map(|x| x.as_text().to_string())
-                .collect(),
-            _ => {
-                self.send_fallback(idx, "invalid_arguments", "none");
-                return;
-            }
-        };
-        if fields.len() != 9 {
-            self.send_fallback(idx, "invalid_arguments", "none");
-            return;
-        }
-        let (base_s, cand_s, total_s, mig_s, slot_s, _index_s, offset_s, bytes_s, force_purge_s) = (
-            &fields[0], &fields[1], &fields[2], &fields[3], &fields[4], &fields[5], &fields[6],
-            &fields[7], &fields[8],
-        );
-
+        let args = extract_upgrade_args(args_json);
         let now_us = self.now.monotonic_us;
         let Some(ref mut up) = self.upgrade else {
             let mut r = UpgradeReport::default();
@@ -2277,7 +1643,7 @@ impl ProtocolServer {
                 "upgrade",
                 "live upgrades are not enabled on this server",
             );
-            self.send_upgrade_report(idx, proc, id_val, &r, None, true);
+            self.send_upgrade_report(idx, id_val, &r, None, true);
             return;
         };
 
@@ -2291,7 +1657,7 @@ impl ProtocolServer {
         match kind {
             1 => {
                 if !report.check_children(up.children) {
-                    self.send_upgrade_report(idx, proc, id_val, &report, None, true);
+                    self.send_upgrade_report(idx, id_val, &report, None, true);
                     return;
                 }
                 if up.job.is_some() {
@@ -2300,20 +1666,20 @@ impl ProtocolServer {
                         "busy",
                         "another upgrade commit is already in progress",
                     );
-                    self.send_upgrade_report(idx, proc, id_val, &report, None, true);
+                    self.send_upgrade_report(idx, id_val, &report, None, true);
                     return;
                 }
                 let (Some(base), Some(cand), Ok(total)) = (
-                    hex_decode_exact::<32>(base_s),
-                    hex_decode_exact::<32>(cand_s),
-                    total_s.parse::<usize>(),
+                    hex_decode_exact::<32>(&args.base),
+                    hex_decode_exact::<32>(&args.candidate),
+                    args.total.parse::<usize>(),
                 ) else {
                     report.refuse(
                         ErrorCode::UpgradeInvalidValue as u16,
                         "arguments",
                         "invalid upgrade open arguments",
                     );
-                    self.send_upgrade_report(idx, proc, id_val, &report, None, true);
+                    self.send_upgrade_report(idx, id_val, &report, None, true);
                     return;
                 };
                 report.candidate = Some(cand);
@@ -2323,7 +1689,7 @@ impl ProtocolServer {
                         "bundle",
                         "candidate bundle size exceeds MO_LIMIT_BUNDLE_BYTES",
                     );
-                    self.send_upgrade_report(idx, proc, id_val, &report, None, true);
+                    self.send_upgrade_report(idx, id_val, &report, None, true);
                     return;
                 }
                 let Some(ref active) = up.active_program else {
@@ -2332,17 +1698,17 @@ impl ProtocolServer {
                         "source",
                         "service has no recorded program; upgrade offline first",
                     );
-                    self.send_upgrade_report(idx, proc, id_val, &report, None, true);
+                    self.send_upgrade_report(idx, id_val, &report, None, true);
                     return;
                 };
                 match report.check_base(&active.source, &base, &cand) {
                     crate::upgrade::BaseCheck::AlreadyActive => {
-                        self.send_upgrade_report(idx, proc, id_val, &report, None, false);
+                        self.send_upgrade_report(idx, id_val, &report, None, false);
                         return;
                     }
                     crate::upgrade::BaseCheck::Proceed => {}
                     crate::upgrade::BaseCheck::StaleBase => {
-                        self.send_upgrade_report(idx, proc, id_val, &report, None, true);
+                        self.send_upgrade_report(idx, id_val, &report, None, true);
                         return;
                     }
                 }
@@ -2352,17 +1718,17 @@ impl ProtocolServer {
                         "bundle",
                         "candidate bundle size is invalid",
                     );
-                    self.send_upgrade_report(idx, proc, id_val, &report, None, true);
+                    self.send_upgrade_report(idx, id_val, &report, None, true);
                     return;
                 };
                 let mut slot_bytes = [0u8; 16];
                 let _ = getrandom::fill(&mut slot_bytes);
                 let slot_hex = hex_encode(&slot_bytes);
-                let mig = (!mig_s.is_empty()).then(|| mig_s.clone());
+                let mig = (!args.migration.is_empty()).then(|| args.migration.clone());
                 up.slot = Some(slot_hex.clone());
                 up.base = base;
                 up.candidate = cand;
-                up.migration = mig.clone();
+                up.migration = mig;
                 up.stage = Some(stage);
                 up.compiled_result = None;
                 up.touched_us = now_us;
@@ -2373,27 +1739,27 @@ impl ProtocolServer {
                     hex_encode(&cand)
                 );
                 let text = format!("upgrade upload slot {slot_hex} opened ({total} bytes)");
-                self.send_upgrade_raw(idx, proc, id_val, &json, &text, false);
+                self.send_upgrade_raw(idx, id_val, &json, &text, false);
             }
             2 => {
-                if up.slot.as_deref() != Some(slot_s.as_str()) {
+                if up.slot.as_deref() != Some(args.slot.as_str()) {
                     report.refuse(
                         ErrorCode::UpgradeInvalidValue as u16,
                         "slot",
                         "unknown or expired upgrade upload slot",
                     );
-                    self.send_upgrade_report(idx, proc, id_val, &report, None, true);
+                    self.send_upgrade_report(idx, id_val, &report, None, true);
                     return;
                 }
                 let (Ok(offset), Some(data)) =
-                    (offset_s.parse::<usize>(), decode_base64_vec(bytes_s))
+                    (args.offset.parse::<usize>(), decode_base64_vec(&args.bytes))
                 else {
                     report.refuse(
                         ErrorCode::UpgradeInvalidValue as u16,
                         "page",
                         "invalid upgrade page offset or bytes",
                     );
-                    self.send_upgrade_report(idx, proc, id_val, &report, None, true);
+                    self.send_upgrade_report(idx, id_val, &report, None, true);
                     return;
                 };
                 let Some(ref mut stage) = up.stage else {
@@ -2402,7 +1768,7 @@ impl ProtocolServer {
                         "slot",
                         "upload slot has no active stage",
                     );
-                    self.send_upgrade_report(idx, proc, id_val, &report, None, true);
+                    self.send_upgrade_report(idx, id_val, &report, None, true);
                     return;
                 };
                 match stage.push_page(offset, &data) {
@@ -2437,10 +1803,11 @@ impl ProtocolServer {
                             }
                         }
                         let json = format!(
-                            "{{\"version\":1,\"status\":\"accepted\",\"slot\":\"{slot_s}\",\"received\":\"{recvd}\",\"total\":\"{total}\",\"complete\":{complete}}}"
+                            "{{\"version\":1,\"status\":\"accepted\",\"slot\":\"{}\",\"received\":\"{recvd}\",\"total\":\"{total}\",\"complete\":{complete}}}",
+                            args.slot
                         );
                         let text = format!("received {recvd}/{total} bytes");
-                        self.send_upgrade_raw(idx, proc, id_val, &json, &text, false);
+                        self.send_upgrade_raw(idx, id_val, &json, &text, false);
                     }
                     UploadPageStatus::Invalid => {
                         report.refuse(
@@ -2448,18 +1815,18 @@ impl ProtocolServer {
                             "page",
                             "upgrade page offset, size, or ordering is invalid",
                         );
-                        self.send_upgrade_report(idx, proc, id_val, &report, None, true);
+                        self.send_upgrade_report(idx, id_val, &report, None, true);
                     }
                 }
             }
             3 => {
-                if up.slot.as_deref() != Some(slot_s.as_str()) {
+                if up.slot.as_deref() != Some(args.slot.as_str()) {
                     report.refuse(
                         ErrorCode::UpgradeInvalidValue as u16,
                         "slot",
                         "unknown or expired upgrade upload slot",
                     );
-                    self.send_upgrade_report(idx, proc, id_val, &report, None, true);
+                    self.send_upgrade_report(idx, id_val, &report, None, true);
                     return;
                 }
                 if up.waiting_conn.is_some() {
@@ -2468,7 +1835,7 @@ impl ProtocolServer {
                         "busy",
                         "upgrade commit is already running",
                     );
-                    self.send_upgrade_report(idx, proc, id_val, &report, None, true);
+                    self.send_upgrade_report(idx, id_val, &report, None, true);
                     return;
                 }
                 let Some(ref stage) = up.stage else {
@@ -2477,7 +1844,7 @@ impl ProtocolServer {
                         "slot",
                         "upload slot is empty",
                     );
-                    self.send_upgrade_report(idx, proc, id_val, &report, None, true);
+                    self.send_upgrade_report(idx, id_val, &report, None, true);
                     return;
                 };
                 if !stage.is_complete() {
@@ -2490,7 +1857,7 @@ impl ProtocolServer {
                         "bundle",
                         "uploaded candidate bundle is incomplete",
                     );
-                    self.send_upgrade_report(idx, proc, id_val, &report, None, true);
+                    self.send_upgrade_report(idx, id_val, &report, None, true);
                     return;
                 }
                 let bundle = stage.bytes().to_vec();
@@ -2507,7 +1874,7 @@ impl ProtocolServer {
                         "bundle",
                         "uploaded bundle digest does not match declared candidate digest",
                     );
-                    self.send_upgrade_report(idx, proc, id_val, &report, mig_copy.as_deref(), true);
+                    self.send_upgrade_report(idx, id_val, &report, mig_copy.as_deref(), true);
                     return;
                 }
                 let Some(ref active) = up.active_program else {
@@ -2520,7 +1887,7 @@ impl ProtocolServer {
                         "source",
                         "no active program recorded",
                     );
-                    self.send_upgrade_report(idx, proc, id_val, &report, mig_copy.as_deref(), true);
+                    self.send_upgrade_report(idx, id_val, &report, mig_copy.as_deref(), true);
                     return;
                 };
                 if active.source != up.base {
@@ -2529,7 +1896,7 @@ impl ProtocolServer {
                     up.migration = None;
                     up.compiled_result = None;
                     let _ = report.check_base(&active.source, &up.base, &up.candidate);
-                    self.send_upgrade_report(idx, proc, id_val, &report, mig_copy.as_deref(), true);
+                    self.send_upgrade_report(idx, id_val, &report, mig_copy.as_deref(), true);
                     return;
                 }
 
@@ -2561,7 +1928,6 @@ impl ProtocolServer {
                             );
                             self.send_upgrade_report(
                                 idx,
-                                proc,
                                 id_val,
                                 &report,
                                 mig_copy.as_deref(),
@@ -2573,7 +1939,7 @@ impl ProtocolServer {
                     up.job = Some(job);
                 }
 
-                up.force_purge = force_purge_s == "true";
+                up.force_purge = args.force_purge;
                 up.waiting_conn = Some(idx);
                 up.waiting_req_id_json = self.connections[idx]
                     .as_ref()
@@ -2854,19 +2220,12 @@ impl ProtocolServer {
                                                 self.service.finish_swap(prepared);
                                                 self.state_export = None;
                                                 self.failure_export = None;
-                                                if let Ok((ch, dty, dval, cp, ca)) =
-                                                    prepare_catalogs(
-                                                        &self.protocol,
-                                                        &self.fns,
-                                                        self.service.image(),
-                                                        self.service.service_index(),
-                                                    )
-                                                {
-                                                    self._catalog_heap = ch;
-                                                    self.descriptor_ty = dty;
-                                                    self.descriptor_val = dval;
-                                                    self.catalog_json_primary = cp;
-                                                    self.catalog_json_admin = ca;
+                                                if let Ok((cp, ca)) = prepare_catalogs(
+                                                    self.service.file(),
+                                                    self.service.service_index(),
+                                                ) {
+                                                    self.catalog_primary = cp;
+                                                    self.catalog_admin = ca;
                                                 }
                                                 let commit_result: Result<
                                                     (),
@@ -3012,80 +2371,45 @@ impl ProtocolServer {
         rpc.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
         rpc.push_str(id_raw);
         rpc.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
-        crate::binary::push_json_string(&mut rpc, text.trim_end_matches('\n'));
+        push_json_string(&mut rpc, text.trim_end_matches('\n'));
         rpc.push_str("}],\"structuredContent\":");
         rpc.push_str(&json);
         rpc.push_str(",\"isError\":");
         rpc.push_str(if refused { "true" } else { "false" });
         rpc.push_str("}}");
-        let http = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
-            rpc.len(),
-            rpc
-        );
-        self.start_write(idx, http.into_bytes());
+        self.start_write(idx, http_response(200, &rpc));
     }
 
     fn send_upgrade_report(
         &mut self,
         idx: usize,
-        proc: &mut Process<'_>,
-        id_val: Value,
+        id_val: JsonValue,
         report: &UpgradeReport,
         migration: Option<&str>,
         refused: bool,
     ) {
         let json = report.to_json(migration);
         let text = report.to_text();
-        self.send_upgrade_raw(
-            idx,
-            proc,
-            id_val,
-            &json,
-            text.trim_end_matches('\n'),
-            refused,
-        );
+        self.send_upgrade_raw(idx, id_val, &json, text.trim_end_matches('\n'), refused);
     }
 
     fn send_upgrade_raw(
         &mut self,
         idx: usize,
-        proc: &mut Process<'_>,
-        id_val: Value,
+        id_val: JsonValue,
         json: &str,
         text: &str,
         refused: bool,
     ) {
-        let pfile = self.protocol.file();
-        let ur_fn = &pfile.functions[self.fns.get(Pf::UpgradeReply) as usize];
-        let (Ok(jv), Ok(tv)) = (
-            proc.heap().alloc_text(json.to_string()),
-            proc.heap().alloc_text(text.to_string()),
-        ) else {
-            self.send_fallback(idx, "response_limit", "none");
-            return;
-        };
-        let (out, _) = proc.call_with_budget(
-            self.fns.get(Pf::UpgradeReply),
-            vec![
-                id_val,
-                jv,
-                tv,
-                Value::Bool(refused),
-                Value::Int(MO_LIMIT_MCP_RESPONSE_BYTES as i64),
-            ],
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        match out {
-            Outcome::Returned(v) if v.as_tag() == 1 => {
-                if let Some(body) = choice_field(pfile, ur_fn.result_type, &v, 0) {
-                    let s = body.as_text().to_string();
-                    self.respond_http_text(idx, proc, 200, &s);
-                } else {
-                    self.send_fallback(idx, "response_limit", "none");
-                }
-            }
-            _ => self.send_fallback(idx, "response_limit", "none"),
+        match upgrade_reply_json(
+            id_val,
+            json,
+            text,
+            refused,
+            MO_LIMIT_MCP_RESPONSE_BYTES as usize,
+        ) {
+            Some(body) => self.respond_http_text(idx, 200, &body),
+            None => self.send_fallback(idx, "response_limit", "none"),
         }
     }
 
@@ -3111,21 +2435,6 @@ impl ProtocolServer {
     }
 
     fn open_stream(&mut self, idx: usize, sidx: usize) {
-        let protocol = Rc::clone(&self.protocol);
-        let mut proc = Process::new(
-            &protocol,
-            Limits::default(),
-            HostContext::stdio(Vec::new(), Vec::new()),
-        );
-        let (out, _) = proc.call_with_budget(
-            self.fns.get(Pf::StreamHead),
-            Vec::new(),
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        let head = match out {
-            Outcome::Returned(v) => v.as_text().as_bytes().to_vec(),
-            _ => b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n".to_vec(),
-        };
         if let Some(sess) = self.sessions.get_mut(sidx)
             && let Some(old_idx) = sess.stream_conn.replace(idx)
         {
@@ -3133,33 +2442,18 @@ impl ProtocolServer {
         }
         if let Some(c) = self.connections[idx].as_mut() {
             c.phase = ConnPhase::Stream;
-            c.stream_queue = head;
+            c.stream_queue = stream_head().to_vec();
         }
     }
 
     fn broadcast_list_changed(&mut self) {
-        let protocol = Rc::clone(&self.protocol);
-        let mut proc = Process::new(
-            &protocol,
-            Limits::default(),
-            HostContext::stdio(Vec::new(), Vec::new()),
-        );
-        let (out, _) = proc.call_with_budget(
-            self.fns.get(Pf::ListChanged),
-            Vec::new(),
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        let event_bytes = match out {
-            Outcome::Returned(v) => v.as_text().as_bytes().to_vec(),
-            _ => b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n"
-                .to_vec(),
-        };
+        let event_bytes = list_changed_sse();
         for slot in &mut self.connections {
             if let Some(c) = slot
                 && c.phase == ConnPhase::Stream
                 && c.stream_queue.len() + event_bytes.len() <= MO_LIMIT_MCP_STREAM_BYTES as usize
             {
-                c.stream_queue.extend_from_slice(&event_bytes);
+                c.stream_queue.extend_from_slice(event_bytes);
             }
         }
     }
@@ -3194,50 +2488,16 @@ impl ProtocolServer {
         }
     }
 
-    fn respond_http_text(&mut self, idx: usize, proc: &mut Process<'_>, status: i32, body: &str) {
+    fn respond_http_text(&mut self, idx: usize, status: i32, body: &str) {
         if body.len() as u64 > MO_LIMIT_MCP_RESPONSE_BYTES {
             self.fail_http(idx, 413);
             return;
         }
-        let Ok(bv) = proc.heap().alloc_text(body.to_string()) else {
-            self.fail_http(idx, 500);
-            return;
-        };
-        let (out, _) = proc.call_with_budget(
-            self.fns.get(Pf::Http),
-            vec![Value::Int(i64::from(status)), bv],
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        match out {
-            Outcome::Returned(v) => self.start_write(idx, v.as_text().as_bytes().to_vec()),
-            _ => self.fail_http(idx, 500),
-        }
+        self.start_write(idx, http_response(status, body));
     }
 
     fn fail_http(&mut self, idx: usize, status: i32) {
-        let protocol = Rc::clone(&self.protocol);
-        let mut proc = Process::new(
-            &protocol,
-            Limits::default(),
-            HostContext::stdio(Vec::new(), Vec::new()),
-        );
-        let Ok(empty) = proc.heap().alloc_text(String::new()) else {
-            self.close_conn(idx);
-            return;
-        };
-        let (out, _) = proc.call_with_budget(
-            self.fns.get(Pf::Http),
-            vec![Value::Int(i64::from(status)), empty],
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        let bytes = match out {
-            Outcome::Returned(v) => v.as_text().as_bytes().to_vec(),
-            _ => {
-                format!("HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .into_bytes()
-            }
-        };
-        self.start_write(idx, bytes);
+        self.start_write(idx, http_response(status, ""));
     }
 
     fn send_fallback(&mut self, idx: usize, error_code: &str, effect: &str) {
@@ -3245,38 +2505,8 @@ impl ProtocolServer {
             .as_ref()
             .and_then(|c| c.request_id_json.clone())
             .unwrap_or_else(|| "null".to_string());
-        let protocol = Rc::clone(&self.protocol);
-        let mut proc = Process::new(
-            &protocol,
-            Limits::default(),
-            HostContext::stdio(Vec::new(), Vec::new()),
-        );
-        let (Ok(ev), Ok(efv)) = (
-            proc.heap().alloc_text(error_code.to_string()),
-            proc.heap().alloc_text(effect.to_string()),
-        ) else {
-            self.fail_http(idx, 500);
-            return;
-        };
-        let (out, _) = proc.call_with_budget(
-            self.fns.get(Pf::Fallback),
-            vec![ev, efv],
-            MO_LIMIT_MCP_REQUEST_WORK,
-        );
-        let body = match out {
-            Outcome::Returned(v) => match v.as_heap_ref().obj() {
-                mo_heap::HeapObj::Tuple { fields, .. } if fields.len() == 2 => {
-                    format!("{}{}{}", fields[0].as_text(), id_str, fields[1].as_text())
-                }
-                _ => format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"isError\":true,\"content\":[{{\"type\":\"text\",\"text\":\"{error_code}\"}}],\"structuredContent\":{{\"error\":{{\"kind\":\"runtime\",\"code\":\"{error_code}\",\"effect\":\"{effect}\"}}}}}}}}"
-                ),
-            },
-            _ => format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"isError\":true,\"content\":[{{\"type\":\"text\",\"text\":\"{error_code}\"}}],\"structuredContent\":{{\"error\":{{\"kind\":\"runtime\",\"code\":\"{error_code}\",\"effect\":\"{effect}\"}}}}}}}}"
-            ),
-        };
-        self.respond_http_text(idx, &mut proc, 200, &body);
+        let body = runtime_error_reply_json(&id_str, error_code, effect);
+        self.respond_http_text(idx, 200, &body);
     }
 
     fn start_write(&mut self, idx: usize, bytes: Vec<u8>) {
@@ -3339,111 +2569,21 @@ impl ProtocolServer {
 }
 
 fn prepare_catalogs(
-    protocol: &Image,
-    fns: &ProtocolFunctions,
-    service_image: &Image,
+    file: &mo_bytecode::BytecodeFile,
     service_idx: u32,
-) -> Result<(Heap, u32, Value, Value, Value), String> {
-    let mut proc = Process::new(
-        protocol,
-        Limits {
-            heap_size: MO_LIMIT_MCP_CATALOG_MEMORY as usize,
-            ..Limits::default()
-        },
-        HostContext::stdio(Vec::new(), Vec::new()),
-    );
-    let desc = build_descriptor(
-        protocol.file(),
-        fns,
-        proc.heap(),
-        service_image.file(),
+) -> Result<(PreparedCatalog, PreparedCatalog), String> {
+    let limit = MO_LIMIT_MCP_RESPONSE_BYTES as usize;
+    let primary = PreparedCatalog::prepare_service(file, service_idx, limit)
+        .ok_or_else(|| "failed to prepare primary MCP tool catalog".to_string())?;
+    let admin = PreparedCatalog::prepare_admin(
+        file,
         service_idx,
+        limit,
+        admin_tool_names(),
+        admin_catalog(),
     )
-    .ok_or_else(|| "failed to build protocol service descriptor".to_string())?;
-    let key = service_image.file().program_checksum ^ (u64::from(service_idx) << 32);
-    let key_hex = format!("{key:016x}");
-    let key_val = proc
-        .heap()
-        .alloc_text(key_hex)
-        .map_err(|_| "out of memory preparing catalog".to_string())?;
-
-    let prep_fn = &protocol.file().functions[fns.get(Pf::Prepare) as usize];
-    let (p_out, _) = proc.call_with_budget(
-        fns.get(Pf::Prepare),
-        vec![
-            desc.value.clone(),
-            key_val.clone(),
-            Value::Int(MO_LIMIT_MCP_RESPONSE_BYTES as i64),
-            Value::Bool(false),
-        ],
-        MO_LIMIT_MCP_REQUEST_WORK * 4,
-    );
-    let primary_cat = match p_out {
-        Outcome::Returned(v) if v.as_tag() == 1 => {
-            choice_field(protocol.file(), prep_fn.result_type, &v, 0)
-                .ok_or_else(|| "missing primary catalog".to_string())?
-        }
-        _ => return Err("McpProto.prepare(false) failed".to_string()),
-    };
-
-    let (a_out, _) = proc.call_with_budget(
-        fns.get(Pf::Prepare),
-        vec![
-            desc.value.clone(),
-            key_val,
-            Value::Int(MO_LIMIT_MCP_RESPONSE_BYTES as i64),
-            Value::Bool(true),
-        ],
-        MO_LIMIT_MCP_REQUEST_WORK * 4,
-    );
-    let admin_cat = match a_out {
-        Outcome::Returned(v) if v.as_tag() == 1 => {
-            choice_field(protocol.file(), prep_fn.result_type, &v, 0)
-                .ok_or_else(|| "missing admin catalog".to_string())?
-        }
-        _ => return Err("McpProto.prepare(true) failed".to_string()),
-    };
-
-    proc.heap().make_immortal(&desc.value);
-    proc.heap().make_immortal(&primary_cat);
-    proc.heap().make_immortal(&admin_cat);
-
-    Ok((Heap::new(64), desc.ty, desc.value, primary_cat, admin_cat))
-}
-
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn alloc_byte_list(heap: &Heap, bytes: &[u8]) -> Result<Value, mo_heap::HeapError> {
-    let items: VecDeque<Value> = bytes.iter().copied().map(Value::Byte).collect();
-    heap.alloc_list(items)
-}
-
-fn alloc_text_list(heap: &Heap, strings: &[String]) -> Result<Value, mo_heap::HeapError> {
-    let mut items = VecDeque::with_capacity(strings.len());
-    for s in strings {
-        items.push_back(heap.alloc_text(s.clone())?);
-    }
-    heap.alloc_list(items)
-}
-
-fn extract_span_bytes<'a>(
-    file: &BytecodeFile,
-    opt_ty: u32,
-    opt_val: &Value,
-    buf: &'a [u8],
-) -> Option<&'a [u8]> {
-    let span = choice_field(file, opt_ty, opt_val, 0)?;
-    let span_ty = file.types.get(opt_ty).cases[1].fields[0].ty;
-    let start = choice_field(file, span_ty, &span, 0)?.as_int();
-    let size = choice_field(file, span_ty, &span, 1)?.as_int();
-    if start < 0 || size < 0 {
-        return None;
-    }
-    let s = start as usize;
-    let n = size as usize;
-    buf.get(s..s.checked_add(n)?)
+    .ok_or_else(|| "failed to prepare admin MCP tool catalog".to_string())?;
+    Ok((primary, admin))
 }
 
 fn bounded_view_name(name: &str) -> String {
@@ -3498,75 +2638,4 @@ fn decode_base64_vec(text: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
-}
-
-fn decode_chunked_incremental(buf: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<bool, i32> {
-    let mut chunks = 0u64;
-    let mut pos = 0usize;
-    loop {
-        let Some(rel_crlf) = buf[pos..].windows(2).position(|w| w == b"\r\n") else {
-            if buf.len() - pos > MO_LIMIT_MCP_LINE_BYTES as usize {
-                return Err(400);
-            }
-            if pos > 0 {
-                buf.drain(..pos);
-            }
-            return Ok(false);
-        };
-        let line = &buf[pos..pos + rel_crlf];
-        if line.len() > MO_LIMIT_MCP_LINE_BYTES as usize {
-            return Err(400);
-        }
-        let size_part = line.split(|&b| b == b';').next().unwrap_or(&[]);
-        let size_str = std::str::from_utf8(size_part).map_err(|_| 400)?;
-        let chunk_sz = usize::from_str_radix(size_str.trim(), 16).map_err(|_| 400)?;
-        let data_start = pos + rel_crlf + 2;
-
-        if chunk_sz == 0 {
-            let tail = &buf[data_start..];
-            if tail.starts_with(b"\r\n") {
-                buf.clear();
-                return Ok(true);
-            }
-            if let Some(t_end) = tail.windows(4).position(|w| w == b"\r\n\r\n") {
-                if t_end > MO_LIMIT_MCP_TRAILER_BYTES as usize {
-                    return Err(431);
-                }
-                let _ = (
-                    MO_LIMIT_MCP_TRAILER_FIELDS,
-                    MO_LIMIT_MCP_INGRESS_BYTES,
-                    MO_LIMIT_EXPORT_SCRATCH,
-                    NO_INDEX,
-                );
-                buf.clear();
-                return Ok(true);
-            }
-            if tail.len() > MO_LIMIT_MCP_TRAILER_BYTES as usize {
-                return Err(431);
-            }
-            if pos > 0 {
-                buf.drain(..pos);
-            }
-            return Ok(false);
-        }
-
-        chunks += 1;
-        if chunks > MO_LIMIT_MCP_CHUNKS {
-            return Err(413);
-        }
-        if out.len() + chunk_sz > MO_LIMIT_MCP_BODY_BYTES as usize {
-            return Err(413);
-        }
-        if buf.len() < data_start + chunk_sz + 2 {
-            if pos > 0 {
-                buf.drain(..pos);
-            }
-            return Ok(false);
-        }
-        if &buf[data_start + chunk_sz..data_start + chunk_sz + 2] != b"\r\n" {
-            return Err(400);
-        }
-        out.extend_from_slice(&buf[data_start..data_start + chunk_sz]);
-        pos = data_start + chunk_sz + 2;
-    }
 }

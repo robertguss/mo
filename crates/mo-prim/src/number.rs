@@ -163,7 +163,7 @@ pub(crate) fn days_from_civil(mut year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
 }
 
-fn parse_time(s: &[u8]) -> Option<i64> {
+pub fn parse_time(s: &[u8]) -> Option<i64> {
     let n = s.len();
     if !(20..=32).contains(&n)
         || s[4] != b'-'

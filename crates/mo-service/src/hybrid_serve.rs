@@ -25,7 +25,7 @@ use mo_vm::{
 use crate::binary::sha256_bytes;
 use crate::durable_actors::{DurableActorHost, DurableActorStartConfig, actor_call_abi};
 use crate::listener::signals::{install_signal_handlers, is_signalled, reset_signal};
-use crate::protocol::server::UpgradeSync;
+use crate::mcp::UpgradeSync;
 use crate::serve::{MO_EXIT_STORE_BUSY, OwnedDurableBundleSpec};
 use crate::store::StoreStatus;
 use crate::store::history::{FolderStatus, read_store_identity_wait};

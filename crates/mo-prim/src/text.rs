@@ -127,7 +127,7 @@ fn map_bigint_err(err: BigIntError) -> PrimError {
     }
 }
 
-fn parse_bigint_text(heap: &Heap, s: &[u8]) -> Result<Option<Value>, PrimError> {
+pub fn parse_bigint_text(heap: &Heap, s: &[u8]) -> Result<Option<Value>, PrimError> {
     let negative = s.first() == Some(&b'-');
     let digits = if negative { &s[1..] } else { s };
     if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
@@ -230,7 +230,15 @@ fn parse_int_or_decimal(s: &[u8], maximum: u128, fractional: bool) -> Option<i12
     Some(if negative { -(n as i128) } else { n as i128 })
 }
 
-fn parse_float(s: &str) -> Option<f64> {
+pub fn parse_int_str(s: &[u8]) -> Option<i64> {
+    parse_int_or_decimal(s, (i64::MAX as u128) + 1, false).map(|v| v as i64)
+}
+
+pub fn parse_decimal_str(s: &[u8]) -> Option<i128> {
+    parse_int_or_decimal(s, i128::MAX as u128, true)
+}
+
+pub fn parse_float(s: &str) -> Option<f64> {
     let bytes = s.as_bytes();
     if bytes == b"nan" {
         return Some(f64::from_bits(0x7ff8_0000_0000_0000));

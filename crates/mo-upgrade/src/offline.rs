@@ -25,6 +25,7 @@ use mo_heap::saved::{decode_value, encode_value, encode_value_unshared, write_sc
 use mo_heap::{Heap, Value};
 use mo_host::HostContext;
 use mo_lower::{lower_query, lower_services};
+use mo_service::MO_BUILD_LABEL;
 use mo_service::binary::bundle::read_bundle;
 use mo_service::binary::compile_context::read_compile_context;
 use mo_service::binary::export::{export_schema_digest, read_export};
@@ -33,7 +34,6 @@ use mo_service::binary::{hex_encode, push_json_string, sanitize_terminal_text, s
 use mo_service::history::{
     FailureSignature, build_refusal, folder_error_message, render_offline_value,
 };
-use mo_service::protocol::MO_BUILD_LABEL;
 use mo_service::service_loop::failure::format_failure_context;
 use mo_service::service_loop::{classify_defect, extract_choice_field, short_handler_name};
 use mo_service::store::history::{read_history_pair, read_retained_program_from_file};

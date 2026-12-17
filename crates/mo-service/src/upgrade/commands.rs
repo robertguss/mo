@@ -4,18 +4,15 @@ use std::time::Duration;
 
 use mo_base::{DiagBag, SourceMap};
 use mo_def::ErrorCode;
-use mo_def::limits::{
-    MO_LIMIT_BUNDLE_BYTES, MO_LIMIT_EXPORT_SCRATCH, MO_LIMIT_FETCH_US, MO_LIMIT_MCP_REQUEST_WORK,
-    MO_LIMIT_UPGRADE_PAGE_BYTES,
-};
-use mo_host::HostContext;
-use mo_vm::{Image, Limits, Outcome, Process};
+use mo_def::limits::{MO_LIMIT_BUNDLE_BYTES, MO_LIMIT_FETCH_US, MO_LIMIT_UPGRADE_PAGE_BYTES};
 
 use crate::binary::{hex_encode, push_json_string};
 use crate::fetch::AdminRpcClient;
 use crate::history::folder_error_message;
 use crate::listener::signals::install_signal_handlers;
-use crate::protocol::{Pf, ProtocolFunctions, build_protocol_image};
+use crate::mcp::{
+    ClientOverviewSource, ClientUpgradeWire, parse_overview_source_wire, parse_upgrade_wire,
+};
 use crate::store::history::{FolderStatus, read_program_from_file};
 
 use super::bundle::{bundle_from_path, bundle_from_path_opts};
@@ -200,95 +197,40 @@ struct PushReply {
     slot: String,
 }
 
-fn parse_upgrade_reply(
-    proto: &Image,
-    fns: &ProtocolFunctions,
-    wire: &[u8],
-) -> Result<PushReply, String> {
+fn parse_upgrade_reply(wire: &[u8]) -> Result<PushReply, String> {
     let wire_str = std::str::from_utf8(wire).map_err(|_| "non-UTF-8 HTTP response".to_string())?;
-    let limits = Limits {
-        heap_size: MO_LIMIT_EXPORT_SCRATCH as usize,
-        ..Limits::default()
-    };
-    let mut proc = Process::new(proto, limits, HostContext::stdio(Vec::new(), Vec::new()));
-    let arg = proc
-        .heap()
-        .alloc_text(wire_str.to_string())
-        .map_err(|_| "out of memory".to_string())?;
-    let (outcome, _) = proc.call_with_budget(
-        fns.get(Pf::FetchUpgrade),
-        vec![arg],
-        MO_LIMIT_MCP_REQUEST_WORK,
-    );
-    let list_val = match outcome {
-        Outcome::Returned(v) => v,
-        Outcome::Failed(d) | Outcome::Stopped(d) => {
-            return Err(format!("McpFetch.upgrade failed: {}", d.reason));
-        }
-    };
-    let items: Vec<String> = list_val
-        .as_list()
-        .iter()
-        .map(|v| v.as_text().to_string())
-        .collect();
-    if items.len() == 1 && items[0] == "rate_limited" {
-        return Ok(PushReply {
+    match parse_upgrade_wire(wire_str) {
+        Some(ClientUpgradeWire::RateLimited) => Ok(PushReply {
             failed: false,
             rate_limited: true,
             text: String::new(),
             json: String::new(),
             slot: String::new(),
-        });
+        }),
+        Some(ClientUpgradeWire::Reply {
+            failed,
+            text,
+            json,
+            slot,
+        }) => Ok(PushReply {
+            failed,
+            rate_limited: false,
+            text,
+            json,
+            slot,
+        }),
+        None => Err("malformed upgrade RPC reply".to_string()),
     }
-    if items.len() != 4 {
-        return Err("malformed upgrade RPC reply".to_string());
-    }
-    Ok(PushReply {
-        failed: items[0] == "true",
-        rate_limited: false,
-        text: items[1].clone(),
-        json: items[2].clone(),
-        slot: items[3].clone(),
-    })
 }
 
-fn parse_overview_source(
-    proto: &Image,
-    fns: &ProtocolFunctions,
-    wire: &[u8],
-) -> Result<Option<String>, String> {
+fn parse_overview_source(wire: &[u8]) -> Result<Option<String>, String> {
     let wire_str = std::str::from_utf8(wire).map_err(|_| "non-UTF-8 HTTP response".to_string())?;
-    let limits = Limits {
-        heap_size: MO_LIMIT_EXPORT_SCRATCH as usize,
-        ..Limits::default()
-    };
-    let mut proc = Process::new(proto, limits, HostContext::stdio(Vec::new(), Vec::new()));
-    let arg = proc
-        .heap()
-        .alloc_text(wire_str.to_string())
-        .map_err(|_| "out of memory".to_string())?;
-    let (outcome, _) = proc.call_with_budget(
-        fns.get(Pf::FetchOverviewSource),
-        vec![arg],
-        MO_LIMIT_MCP_REQUEST_WORK,
-    );
-    let val = match outcome {
-        Outcome::Returned(v) => v,
-        Outcome::Failed(d) | Outcome::Stopped(d) => {
-            return Err(format!("McpFetch.overview_source failed: {}", d.reason));
-        }
-    };
-    let s = val.as_text();
-    if s == "rate_limited" {
-        return Err("rate_limited".to_string());
+    match parse_overview_source_wire(wire_str) {
+        Some(ClientOverviewSource::RateLimited) => Err("rate_limited".to_string()),
+        Some(ClientOverviewSource::None) => Ok(None),
+        Some(ClientOverviewSource::Digest(s)) if s.len() == 64 => Ok(Some(s)),
+        _ => Err("invalid overview program_source".to_string()),
     }
-    if s == "none" {
-        return Ok(None);
-    }
-    if s.len() == 64 {
-        return Ok(Some(s.to_string()));
-    }
-    Err("invalid overview program_source".to_string())
 }
 
 #[cfg(unix)]
@@ -333,11 +275,6 @@ pub fn run_push(opts: &PushOptions<'_>, output: &mut dyn Write, errors: &mut dyn
         return emit_report(opts.json, opts.migration, &report, output, errors);
     }
 
-    let (proto, fns) = match build_protocol_image() {
-        Ok(v) => v,
-        Err(msg) => return push_failure(opts.json, &msg, output, errors),
-    };
-
     let mut client =
         match AdminRpcClient::new(opts.admin_socket, Duration::from_micros(MO_LIMIT_FETCH_US)) {
             Ok(c) => c.with_actor(opts.actor),
@@ -356,7 +293,7 @@ pub fn run_push(opts: &PushOptions<'_>, output: &mut dyn Write, errors: &mut dyn
                 Ok(w) => w,
                 Err(_) => return push_failure(opts.json, BEFORE_COMMIT, output, errors),
             };
-            match parse_overview_source(&proto, &fns, &wire) {
+            match parse_overview_source(&wire) {
                 Ok(Some(src)) => break src,
                 Ok(None) => {
                     let mut report = UpgradeReport {
@@ -390,11 +327,10 @@ pub fn run_push(opts: &PushOptions<'_>, output: &mut dyn Write, errors: &mut dyn
     }
     open_args.push('}');
 
-    let open_reply =
-        match call_upgrade_tool(&mut client, &proto, &fns, "mo-upgrade-open", &open_args) {
-            Ok(r) => r,
-            Err(_) => return push_failure(opts.json, BEFORE_COMMIT, output, errors),
-        };
+    let open_reply = match call_upgrade_tool(&mut client, "mo-upgrade-open", &open_args) {
+        Ok(r) => r,
+        Err(_) => return push_failure(opts.json, BEFORE_COMMIT, output, errors),
+    };
     if open_reply.failed {
         return emit_push_reply(opts.json, &open_reply, output, errors);
     }
@@ -411,11 +347,10 @@ pub fn run_push(opts: &PushOptions<'_>, output: &mut dyn Write, errors: &mut dyn
         let page_args = format!(
             "{{\"slot\":\"{slot}\",\"index\":{idx},\"offset\":{offset},\"total\":{total_len},\"bytes\":\"{b64_chunk}\"}}"
         );
-        let page_reply =
-            match call_upgrade_tool(&mut client, &proto, &fns, "mo-upgrade-page", &page_args) {
-                Ok(r) => r,
-                Err(_) => return push_failure(opts.json, BEFORE_COMMIT, output, errors),
-            };
+        let page_reply = match call_upgrade_tool(&mut client, "mo-upgrade-page", &page_args) {
+            Ok(r) => r,
+            Err(_) => return push_failure(opts.json, BEFORE_COMMIT, output, errors),
+        };
         if page_reply.failed {
             return emit_push_reply(opts.json, &page_reply, output, errors);
         }
@@ -426,11 +361,10 @@ pub fn run_push(opts: &PushOptions<'_>, output: &mut dyn Write, errors: &mut dyn
     } else {
         format!("{{\"slot\":\"{slot}\",\"base\":\"{base_hex}\"}}")
     };
-    let commit_reply =
-        match call_upgrade_tool(&mut client, &proto, &fns, "mo-upgrade-commit", &commit_args) {
-            Ok(r) => r,
-            Err(_) => return push_failure(opts.json, AFTER_COMMIT, output, errors),
-        };
+    let commit_reply = match call_upgrade_tool(&mut client, "mo-upgrade-commit", &commit_args) {
+        Ok(r) => r,
+        Err(_) => return push_failure(opts.json, AFTER_COMMIT, output, errors),
+    };
     emit_push_reply(opts.json, &commit_reply, output, errors)
 }
 
@@ -453,14 +387,12 @@ fn push_failure(json: bool, message: &str, output: &mut dyn Write, errors: &mut 
 #[cfg(unix)]
 fn call_upgrade_tool(
     client: &mut AdminRpcClient,
-    proto: &Image,
-    fns: &ProtocolFunctions,
     tool: &str,
     args_json: &str,
 ) -> Result<PushReply, String> {
     loop {
         let wire = client.call_tool(tool, args_json)?;
-        let reply = parse_upgrade_reply(proto, fns, &wire)?;
+        let reply = parse_upgrade_reply(&wire)?;
         if reply.rate_limited {
             std::thread::sleep(Duration::from_millis(120));
             continue;
