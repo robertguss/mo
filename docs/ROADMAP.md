@@ -16,8 +16,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 
 ## Current Position
 
-- **Active Phase:** Phase 1 — Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps (PR 1.1 / Roadmap 1.3 merged `#492`; PR 1.2 / Roadmap 1.1 merged `#493`; PR 1.3 / Roadmap 1.2 ready for review)
-- **Next Required Action:** Review and merge PR 1.3 (`Opcode::Sim` offload & aggregate memory budgets) to close Phase 1, then begin `/plan` for Phase 2 (Architectural Subtraction `[GATE]`).
+- **Active Phase:** Phase 2 — Architectural Subtraction `[GATE]` (Phase 1 merged `#492`–`#494`; Phase 2 design & Governance Gates approved; PR 2.1 / Roadmap 2.4 ready for review)
+- **Next Required Action:** Review and merge PR 2.1 (dead scripts, `strength.rs`, `arvo-starter` dedup, Tree-sitter cleanup), then proceed to PR 2.2 (Roadmap 2.1 — delete hidden third HTTP/MCP stack).
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -171,12 +171,13 @@ Delete duplicated layers, surviving C-port fossils, and unnecessary maintenance 
   - Stop running `mo_core::check_program_services` twice per compile; gate `mo-core/src/codec.rs`
     behind a Cargo feature; trim `mo-fe` (3k LOC) to Core batch commands only; break up
     `mo-cli/src/cli.rs`'s 101-field `Cli` struct and unify the 4 duplicate TOML parsers.
-- [ ] **2.4 Delete Dead Scripts, Duplicate Kits & Bloat**
-  - Delete `mo-test/src/strength.rs` (1.4k LOC), all 8 orphaned C-era scripts (`ci/check_host.py`,
-    `check_heap_numbers.py`, `formal/HeapFloatOracle.lean`, `check_primitives.py`,
-    `check_sha256.py`, `ci/orb/*`), stale `bench/performance/results.json`, the 3,030-LOC verbatim
-    copy between `kits/arvo-*` and `examples/arvo-starter/` (verify via `mo kit add` in CI), and
-    evicted `api_declaration` in `editors/tree-sitter-mo/grammar.js`.
+- [x] **2.4 Delete Dead Scripts, Duplicate Kits & Bloat**
+  - Deleted `mo-test/src/strength.rs`, `--strength` CLI/fixtures/corpus & `MO_LIMIT_STRENGTH_VERSIONS`,
+    all 7 orphaned C-era scripts (`ci/check_host.py`, `check_heap_numbers.py`,
+    `formal/HeapFloatOracle.lean`, `check_primitives.py`, `check_sha256.py`, `ci/orb/*`), stale
+    `bench/performance/results*.json` + `compare_snapshots.py`, the 11 verbatim kit copies in
+    `examples/arvo-starter/` (wired via `mo.toml` path deps + `mo kit add` test), and evicted
+    `api_declaration` + API clauses/types across Tree-sitter, Zed, and VS Code grammars.
 - [ ] **Exit Gate:** Net deletion >= 20k LOC; `bash ci/check.sh rust drivers static lean` passes
   with `>= 85%` genuine line coverage.
 

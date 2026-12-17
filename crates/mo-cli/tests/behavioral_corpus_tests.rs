@@ -116,7 +116,6 @@ fn promises_generate_and_shrink_generic_and_related_inputs() -> io::Result<()> {
         "composite_deadlines",
         "hidden_promises",
         "promise_shrinking",
-        "strength_checks",
         "promise_selection",
         "recovery_checks",
         "service_promise_checks",

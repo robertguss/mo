@@ -135,9 +135,6 @@ def guide_claims(binary):
                      "fetch an export with `mo fetch` (`[--actor NAME]`), and replay or query a fetched export with "
                      "the same `mo` build and the deployed source."):
         assert sentence in guide, f"docs/agent-guide.md no longer says: {sentence}"
-    assert ("A wrong version that stops is kept out of the rate, and so is one that does not check "
-            "or changes a digest, unless a `counted` file in `DIR` lists it: a listed one stays in "
-            "the rate as not killed.") in guide
     assert ("`mo diff [OLD] NEW` checks how a program changed from `OLD` (or Git `HEAD` when only "
             "`NEW` is given) to `NEW`: capability authority (including `Files.within`, "
             "`ReadFiles.within`, `Files.read_only`, `Network.allow_hosts`, `Command.within` and "
@@ -946,10 +943,10 @@ def emit_command(binary):
         mistake(args, f'flag is not accepted by this command: "{flag}"')
     for command in ("check", "run", "test", "format", "fix"):
         mistake([command, "-o", "a.bc", good], f'flag is not accepted by this command: "-o"')
-    for args in (["--list"], ["--json"], ["--calls", "5"], ["--seconds", "5"], ["--strength", "x"]):
+    for args in (["--list"], ["--json"], ["--calls", "5"], ["--seconds", "5"]):
         mistake(["test", "--bundle", *args, good],
                 "test --bundle runs upgrade checks over the whole bundle; "
-                'it takes no --list, --json, --only, --in, --calls, --seconds or --strength: "--bundle"')
+                'it takes no --list, --json, --only, --in, --calls or --seconds: "--bundle"')
     assert not (root / "a.bc").exists()
 
 

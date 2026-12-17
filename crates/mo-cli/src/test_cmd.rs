@@ -13,7 +13,6 @@ use mo_test::{TestConfig, TestRecording, TestSelection, TestTotals};
 
 use crate::cli::Cli;
 use crate::fs_util::bytes_to_path;
-use crate::identity::MO_VERSION;
 
 #[must_use]
 pub fn test_config_from_cli(cli: &Cli) -> TestConfig {
@@ -148,38 +147,6 @@ pub fn list_gates(
         .as_deref()
         .and_then(|b| std::str::from_utf8(b).ok());
     mo_test::list_gates_filtered(program, sources, cli.changed, base_ref, json, output, diags);
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "forwards CLI strength execution state cleanly to mo_test::run_strength"
-)]
-pub fn run_strength(
-    cli: &Cli,
-    strength_dir: &str,
-    library: &LibraryMode,
-    program: &CheckedProgram,
-    sources: &SourceMap,
-    output: &mut dyn Write,
-    diags: &mut DiagBag,
-    totals: &mut TestTotals,
-    version_written: &mut bool,
-    mistake: &mut Option<&'static str>,
-) {
-    let cfg = test_config_from_cli(cli);
-    mo_test::run_strength(
-        &cfg,
-        strength_dir,
-        library,
-        MO_VERSION,
-        program,
-        sources,
-        output,
-        diags,
-        totals,
-        version_written,
-        mistake,
-    );
 }
 
 fn read_u32_le(bytes: &[u8], pos: &mut usize) -> Option<usize> {

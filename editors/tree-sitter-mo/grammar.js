@@ -25,23 +25,7 @@ const SOFT_KEYWORDS = [
   'state',
   'calls',
   'every',
-  'from',
   'on',
-  'port',
-  'cors',
-  'sqlite',
-  'auth',
-  'via',
-  'get',
-  'post',
-  'put',
-  'patch',
-  'delete',
-  'status',
-  'static',
-  'job',
-  'wrap',
-  'scope',
   'as',
 ];
 
@@ -137,7 +121,6 @@ module.exports = grammar({
       $.struct_declaration,
       $.enum_declaration,
       $.actor_declaration,
-      $.api_declaration,
       $.test_declaration,
       $._statement,
     ),
@@ -334,78 +317,6 @@ module.exports = grammar({
       'every',
       field('interval', $._expr),
       field('handler', $._identifier),
-      $._newline,
-    ),
-
-    api_declaration: $ => seq(
-      'api',
-      $._newline,
-      repeat($._api_clause),
-      'end',
-      optional($._newline),
-    ),
-
-    _api_clause: $ => choice(
-      $.port_clause,
-      $.cors_clause,
-      $.sqlite_clause,
-      $.api_actor_clause,
-      $.auth_clause,
-      $.static_clause,
-      $.job_clause,
-      $.wrap_clause,
-      $.route_clause,
-      $.scope_clause,
-      $.status_clause,
-    ),
-
-    port_clause: $ => seq('port', field('port', $.integer), $._newline),
-    cors_clause: $ => seq('cors', field('origin', $.string), $._newline),
-    sqlite_clause: $ => seq('sqlite', field('name', $._identifier), 'from', field('path', $.string), $._newline),
-    api_actor_clause: $ => seq('actor', field('name', $._identifier), ':', field('type', $._type), $._newline),
-    auth_clause: $ => seq('auth', field('principal', $._type), 'via', field('handler', $.api_handler), $._newline),
-
-    static_clause: $ => seq('static', field('prefix', $.string), 'from', field('path', $.string), $._newline),
-
-    job_clause: $ => seq(
-      'job',
-      field('name', $.string),
-      field('handler', $.api_handler),
-      optional(seq('every', field('interval', $._expr))),
-      $._newline,
-    ),
-
-    wrap_clause: $ => seq('wrap', field('handler', $.api_handler), $._newline),
-
-    api_handler: $ => choice(
-      $._identifier,
-      seq($.type_identifier, '.', $._identifier),
-    ),
-
-    scope_clause: $ => seq(
-      'scope',
-      field('prefix', $.string),
-      $._newline,
-      repeat(choice($.route_clause, $.scope_clause, $.wrap_clause)),
-      'end',
-      $._newline,
-    ),
-
-    route_clause: $ => seq(
-      field('method', $.http_method),
-      field('path', $.string),
-      field('handler', $.api_handler),
-      $._newline,
-    ),
-
-    http_method: _ => choice('get', 'post', 'put', 'patch', 'delete'),
-
-    status_clause: $ => seq(
-      'status',
-      field('error_type', $.type_reference),
-      optional(seq('(', commaSep1($.wildcard), ')')),
-      '=',
-      field('code', $.integer),
       $._newline,
     ),
 

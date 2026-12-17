@@ -73,4 +73,5 @@ E1428	tests/errors/README.md	UNREACHABLE: mo serve exits when its supervisor sto
 E1429	ci/check_upgrade_fallback.py	recorded source compilation failure names the recording build before explicit schema-backed fallback
 E1430	ci/check_upgrades.py	different source without explicit upgrade refuses and preserves the folder
 E1431	crates/mo-upgrade/tests/upgrade_unit.rs	two retained programs with one image key, build and schema but different sources are reported as an ambiguous match
+E1432	ci/check_upgrade_live.py	a live push whose fixed door check plan does not finish within budget is refused with E1432
 E1438	crates/mo-service/tests/service_unit.rs	mo serve refuses every upgrade when the host cannot confine the compile children and --unconfined was not given

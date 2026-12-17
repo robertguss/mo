@@ -16,7 +16,6 @@ pub mod render;
 pub mod runner;
 pub mod service_tests;
 pub mod statechart;
-pub mod strength;
 
 #[cfg(test)]
 mod tests;
@@ -38,4 +37,3 @@ pub use runner::{
     CheckOutcome, GatedCheck, GatedRun, TestConfig, TestSelection, append_function_name,
     instantiate_tests, run_gated, run_tests, select_tests, test_report_error,
 };
-pub use strength::run_strength;

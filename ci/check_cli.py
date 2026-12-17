@@ -19,7 +19,6 @@ from cli_bundle import build_and_coverage
 from cli_guide import doc_commands, emit_command, flags, guide_claims, install_command
 from cli_intent import (
     diff_command, diff_public_surface, fix_bridges, fix_command, promise_selection, recovery_checks, service_promise_checks,
-    strength_checks,
 )
 from cli_programs import captures, generic_imports, imported_constants, imports, observations
 from cli_promises import (
@@ -70,7 +69,6 @@ CHECKS = {fn.__name__: fn for fn in (
     promise_selection,
     recovery_checks,
     service_promise_checks,
-    strength_checks,
     mutants,
     diff_command,
     diff_public_surface,

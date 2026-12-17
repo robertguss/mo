@@ -31,9 +31,7 @@ use crate::index::render_program_index;
 use crate::install::install_program;
 use crate::render::{TestTotals, write_diagnostics, write_test_item, write_version};
 use crate::run::{is_bytecode_path, run_bytecode, run_program};
-use crate::test_cmd::{
-    list_gates, run_bundle_test, run_gates, run_strength, run_tests, select_tests,
-};
+use crate::test_cmd::{list_gates, run_bundle_test, run_gates, run_tests, select_tests};
 
 fn tool_error(diags: &mut DiagBag, code: ErrorCode, message: &str, detail: Option<&str>) {
     let mut d = Diagnostic::new(code, Span::NONE, message);
@@ -153,22 +151,6 @@ fn execute_pipeline(
     }
 
     if cli.command == Command::Test {
-        if let Some(strength_bytes) = &cli.strength {
-            let strength_dir = String::from_utf8_lossy(strength_bytes);
-            run_strength(
-                cli,
-                &strength_dir,
-                &load_opts.library,
-                &program,
-                sources,
-                output,
-                diags,
-                &mut out.totals,
-                &mut out.version,
-                &mut out.mistake,
-            );
-            return out;
-        }
         let Some(selection) = select_tests(&program, cli, diags) else {
             return out;
         };

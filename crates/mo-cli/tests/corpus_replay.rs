@@ -645,7 +645,7 @@ fn replay_seed(
 ) -> bool {
     match dir_name {
         "fuzz_sources" | "fuzz_syntax" | "fuzz_grammar" => replay_mo_syntax(bytes),
-        "fuzz_check" | "fuzz_bodies" | "fuzz_mutants" | "fuzz_strength" => {
+        "fuzz_check" | "fuzz_bodies" | "fuzz_mutants" => {
             replay_mo_frontend(bytes, false);
         }
         "fuzz_program" | "fuzz_lower" => replay_mo_frontend(bytes, true),
@@ -781,8 +781,8 @@ fn replay_all_fuzz_corpus_directories_without_panic() {
                 .collect();
             dirs.sort();
             assert!(
-                dirs.len() >= 40,
-                "expected >= 40 fuzz/corpus directories, found {}",
+                dirs.len() >= 39,
+                "expected >= 39 fuzz/corpus directories, found {}",
                 dirs.len()
             );
 
@@ -813,8 +813,8 @@ fn replay_all_fuzz_corpus_directories_without_panic() {
                 }
             }
             assert!(
-                total_files >= 361,
-                "expected >= 361 corpus seeds, replayed {total_files}"
+                total_files >= 354,
+                "expected >= 354 corpus seeds, replayed {total_files}"
             );
         })
         .expect("spawn corpus replay thread");

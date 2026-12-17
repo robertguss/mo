@@ -57,18 +57,18 @@ def mutants(binary):
     assert json.dumps(items) == json.dumps(again)
 
     refused = (b"--mutants runs every check and tries every mutant; it takes no "
-               b"--only, --in, --calls, --seconds, --max-stack, --max-depth, --max-heap, "
-               b"--bundle or --strength: \"--mutants\"\n")
+               b"--only, --in, --calls, --seconds, --max-stack, --max-depth, --max-heap "
+               b"or --bundle: \"--mutants\"\n")
     for args in (["--only", "Main.test.1"], ["--in", "Main"], ["--calls", "10"],
-                 ["--seconds", "5"], ["--max-depth", "100"], ["--bundle"], ["--strength", "x"]):
+                 ["--seconds", "5"], ["--max-depth", "100"], ["--bundle"]):
         assert run(binary, ["test", "--mutants", *args, SURVIVOR], 2).stderr == refused, args
     assert run(binary, ["test", "--mutants", "-o", "a.bc", SURVIVOR], 2).stderr == (
         b'flag is not accepted by this command: "-o"\n')
     assert run(binary, ["test", "--gates", SURVIVOR], 2).stderr == b'unknown flag: "--gates"\n'
     assert run(binary, ["test", "--against", SURVIVOR, SURVIVOR], 2).stderr == (
         b'unknown flag: "--against"\n')
-    strength = run(binary, ["test", SURVIVOR, "--strength", "tests/cli/strength/versions"], 0)
-    assert b"mutants" not in strength.stdout and not strength.stderr, strength
+    assert run(binary, ["test", "--strength", "x", SURVIVOR], 2).stderr == (
+        b'unknown flag: "--strength"\n')
     with tempfile.TemporaryDirectory() as scratch:
         survivor = pathlib.Path(scratch) / "survivor.mosb"
         survivor.write_bytes(bundle(root / "tests/errors/e1439", "main.mo", ["main.mo"]))

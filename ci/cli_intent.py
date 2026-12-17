@@ -1,5 +1,4 @@
 import pathlib
-import shutil
 import tempfile
 
 from cli_common import SERVE_COUNTER, records, root, run
@@ -235,99 +234,6 @@ def service_promise_checks(binary):
     failing = "tests/golden/service-promise-restart/main.mo"
     first, second = (without_time(run(binary, ["test", "--json", failing], 1)) for _ in range(2))
     assert first == second and first[1]["steps"][-1]["broke"] == "Main.service.promise.1", first
-
-
-STRENGTH = "tests/cli/strength"
-STRENGTH_OUTCOMES = {
-    "a-negative.mo": "killed_by_promise", "b-nine.mo": "killed_by_example",
-    "c-no-ceiling.mo": "killed_by_both", "d-seven.mo": "survived",
-    "e-limit.mo": "changes_intent", "f-text.mo": "invalid", "g-stop.mo": "defect",
-    "h-unknown.mo": "invalid"}
-
-
-def strength_record(binary, program, versions, status=0, extra=()):
-    items = without_time(run(binary, ["test", "--json", program, "--strength", versions, *extra],
-                             status))
-    record = next(r for r in items if r["record"] == "strength")
-    assert record["set"] == versions and record["version"] == 2, items
-    return record
-
-
-def strength_checks(binary):
-    versions = f"{STRENGTH}/versions"
-    record = strength_record(binary, f"{STRENGTH}/main.mo", versions)
-    assert {v["name"]: v["outcome"] for v in record["versions"]} == STRENGTH_OUTCOMES, record
-    assert (record["killed"], record["killed_any"], record["scored"], record["rate"],
-            record["partial"], record["counted_file"], record["original"]) == (
-                3, 3, 4, 0.75, False, False, "passed")
-    assert [v.get("reason") for v in record["versions"] if v["outcome"] == "invalid"] == [
-        "E0078: a function's result doesn't match its signature",
-        "a declaration it replaces is missing, overloaded or replaced twice"], record
-    assert strength_record(binary, f"{STRENGTH}/main.mo", versions) == record
-    text = run(binary, ["test", f"{STRENGTH}/main.mo", "--strength", versions], 0).stdout
-    assert (b"strength: 3 of 4 wrong versions killed (75.0%), 3 by any check; 2 invalid, "
-            b"1 changes_intent, "
-            b"1 defect, 0 unfinished, 0 not_counted\n") in text, text
-    used = strength_record(binary, f"{STRENGTH}-json/main.mo", f"{STRENGTH}-json/versions")
-    assert [(v["name"], v["outcome"]) for v in used["versions"]] == [
-        ("a-wrong.mo", "killed_by_example")], used
-    source = (root / STRENGTH / "main.mo").read_text()
-    with tempfile.TemporaryDirectory(prefix="mo-strength-") as directory:
-        folder = pathlib.Path(directory)
-        shutil.copytree(root / versions, folder / "versions")
-        stronger = folder / "main.mo"
-        stronger.write_text(source.replace(
-            "  examples\n",
-            "  promise \"the result is the ceiling of a natural input\"\n"
-            "    n < 0 or result == ceiling(n)\n"
-            "    allows n: 3, result: 3\n    forbids n: 3, result: 4\n  end\n\n  examples\n", 1))
-        unlisted = strength_record(binary, str(stronger), str(folder / "versions"))
-        assert (unlisted["killed"], unlisted["scored"], unlisted["rate"]) == (2, 2, 1.0), unlisted
-        (folder / "versions" / "counted").write_text(
-            "a-negative.mo\nb-nine.mo\nc-no-ceiling.mo\nd-seven.mo\n")
-        counted = strength_record(binary, str(stronger), str(folder / "versions"))
-        assert {v["name"]: v["outcome"] for v in counted["versions"]} == {
-            **{name: "not_counted" for name in STRENGTH_OUTCOMES},
-            "a-negative.mo": "killed_by_promise", "b-nine.mo": "killed_by_both",
-            "c-no-ceiling.mo": "changes_intent", "d-seven.mo": "changes_intent"}, counted
-        assert (counted["killed"], counted["scored"], counted["counted_file"]) == (2, 4, True)
-        (folder / "control").mkdir()
-        control = folder / "control" / "main.mo"
-        control.write_text(source[:source.index("  promise")] +
-                           "  promise \"the result is never one particular number\"\n"
-                           "    result != 123456789\n"
-                           "    allows n: 3, result: 3\n    forbids n: 3, result: 123456789\n"
-                           "  end\n\n" + source[source.index("  return 0"):])
-        (folder / "versions" / "counted").unlink()
-        weak = strength_record(binary, str(control), str(folder / "versions"))
-        assert (weak["killed"], weak["scored"], weak["rate"]) == (0, 6, 0.0), weak
-        (folder / "broken").mkdir()
-        broken = folder / "broken" / "main.mo"
-        broken.write_text(source.replace("  return 0 if n < 0\n", ""))
-        failed = strength_record(binary, str(broken), str(folder / "versions"), 1)
-        assert (failed["original"], failed["versions"], failed["rate"]) == ("failed", [], None)
-        (folder / "versions" / "counted").symlink_to("counted")
-        unreadable = run(binary, ["test", str(stronger), "--strength", str(folder / "versions")], 2)
-        assert b"the counted file could not be read" in unreadable.stderr, unreadable
-    refused = run(binary, ["test", "--list", f"{STRENGTH}/main.mo", "--strength", versions], 2)
-    assert b"--strength runs a fixed plan over the whole program" in refused.stderr, refused
-    builder = without_time(run(binary, ["test", "--json", "tests/cli/strength-builder/main.mo",
-                                        "--strength", "tests/cli/strength-builder/versions",
-                                        "--seconds", "1"], 1))
-    cut = next(r for r in builder if r["record"] == "strength")
-    assert ([v["outcome"] for v in cut["versions"]], cut["partial"]) == (["unfinished"], True), cut
-    tests = strength_record(binary, f"{STRENGTH}-tests/checks.mo", f"{STRENGTH}-tests/versions")
-    assert {v["name"]: v["outcome"] for v in tests["versions"]} == {
-        "a-third.mo": "killed_by_test", "b-either.mo": "killed_by_promise",
-        "c-floor.mo": "survived", "d-zero.mo": "killed_by_test", "e-stop.mo": "defect"}, tests
-    assert (tests["killed"], tests["killed_any"], tests["scored"]) == (1, 3, 4), tests
-    slow = strength_record(binary, f"{STRENGTH}-tests/checks.mo", f"{STRENGTH}-tests/slow", 1,
-                           ["--seconds", "1"])
-    assert ([v["outcome"] for v in slow["versions"]], slow["partial"], slow["killed_any"]) == (
-        ["unfinished", "unfinished"], True, 0), slow
-    service = strength_record(binary, f"{STRENGTH}-service/main.mo", f"{STRENGTH}-service/versions")
-    assert ([v["outcome"] for v in service["versions"]], service["killed_any"],
-            service["scored"]) == (["killed_by_test"], 1, 1), service
     for module in ("lib/list.mo", "lib/json.mo"):
         library = without_time(run(binary, ["test", "--list", "--json", module], 0))
         assert all("digest" not in r for r in library), library

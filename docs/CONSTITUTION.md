@@ -130,7 +130,7 @@ non-deterministic judgment and cross-model review in the agent workflow layer.
 #### Layer A — Deterministic verification built into Mo (for every Mo program)
 Built on Mo's existing foundation (capability-enforced purity, exhaustive `case`, opaque `expose`
 types, `examples`, `promise` + `allows`/`forbids` anchors + vacuity detection, `--mutants`,
-`--strength`, `mo diff` old-contract splice), Mo adds five deterministic primitives:
+`mo diff` old-contract splice), Mo adds five deterministic primitives:
 
 1. **`mo statechart` on real Mo actors:** Bounded state-space exploration directly over compiled
    actor bytecode, emitting a plain-English Mermaid statechart and marking any `promise` violation

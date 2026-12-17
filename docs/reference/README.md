@@ -1978,9 +1978,7 @@ recovery check's full name is its actor module's, then `service.recovery`,
 and an actor promise's its actor module's, then `service.promise` and its
 number (section 12.5). `--only NAME` runs the one with that full name, and can be given more
 than once; `--in MODULE` runs one module's, still checking the whole program;
-and `--list` prints the full names without running anything. `--strength DIR`
-measures how many of the wrong versions in `DIR` the program's promises and
-examples kill, and how many any of its checks kills; it takes no `--only`, `--in`, `--list` or `--calls`. `--jobs N` (`1` to `256`, by default the host's available cores; `--jobs 1` runs serially) parallelizes `--mutants` and `--strength` across worker threads while preserving deterministic output order. A selection that
+and `--list` prints the full names without running anything. `--jobs N` (`1` to `256`, by default the host's available cores; `--jobs 1` runs serially) parallelizes checks and `--mutants` across worker threads while preserving deterministic output order. A selection that
 matches nothing is a mistake in the command. `mo test --coverage
 [--lcov PATH] [--json] FILE` reports executed lines, branch arms, and functions
 with an executed promise in the user's modules. It uses the selected observations.
@@ -1993,7 +1991,7 @@ recovery check runs all of its `--calls` sequences (section 12.5). `mo test FILE
 (section 12.6) if all checks pass, and before the totals counts the mutants
 tried, those killed by each kind of check and by the program no longer
 starting, those that survived and those dropped. `--mutants` takes no `--only`,
-`--in`, `--calls`, `--seconds`, `--max` limit, `--bundle` or `--strength`.
+`--in`, `--calls`, `--seconds`, `--max` limit or `--bundle`.
 `--changed [--base REF]` scopes `--mutants` to functions modified in Git since `HEAD` (or `REF`).
 `--list` lists the selected checks without running anything, and with
 `--mutants` also lists each mutant `--mutants` would try and how many mutants
@@ -2042,7 +2040,7 @@ in the command; `mo query` exits 70 when its function stops with a bug
 `mo check --json`, `mo test --json`, `mo diff --json`, `mo statechart --json`, `mo bench --json`, and `--json` on
 `mo replay`, `mo query` and `mo history` write one JSON object per line to standard
 output: first the format's version, then one for each error and for each
-example, promise and test run or each outcome reported (including `receipt` on `mo test --receipt --json`, `mutant_killed`, `mutant_survived` and `mutant_summary` on `mo test --json --mutants`, `strength_case` and `strength_summary` on `mo test --json --strength DIR`, `alarm` records on `mo diff --json`, `statechart` on `mo statechart --json`, and `bench` on `mo bench --json`), and last the totals and
+example, promise and test run or each outcome reported (including `receipt` on `mo test --receipt --json`, `mutant_killed`, `mutant_survived` and `mutant_summary` on `mo test --json --mutants`, `alarm` records on `mo diff --json`, `statechart` on `mo statechart --json`, and `bench` on `mo bench --json`), and last the totals and
 the exit status where applicable. Within a major version of the format, every field keeps its
 name, type and meaning, and an error's code keeps its meaning; new fields and
 new kinds of object may be added, so a reader skips what it doesn't know. A

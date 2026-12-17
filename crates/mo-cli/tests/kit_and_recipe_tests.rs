@@ -138,27 +138,25 @@ fn mo_kit_list_show_add_dry_run_overwrite_and_local_from() -> Result<(), Box<dyn
     assert_eq!(status, Some(1));
     assert!(stderr.contains("Layer 0"), "{stderr}");
 
-    for file in ["audit.mo", "auth.mo", "cookie.mo", "csrf.mo", "session.mo"] {
-        assert_eq!(
-            fs::read(root.join("kits/arvo-auth").join(file))?,
-            fs::read(root.join("examples/arvo-starter").join(file))?,
-            "arvo-starter/{file} drifted from kits/arvo-auth/{file}"
-        );
+    let starter_dir = work.join("arvo-starter-smoke");
+    fs::create_dir_all(&starter_dir)?;
+    for file in ["main.mo", "routes.mo"] {
+        fs::copy(
+            root.join("examples/arvo-starter").join(file),
+            starter_dir.join(file),
+        )?;
     }
-    for file in [
-        "changeset.mo",
-        "flash.mo",
-        "form.mo",
-        "inertia.mo",
-        "migrations.mo",
-        "web-test.mo",
-    ] {
-        assert_eq!(
-            fs::read(root.join("kits/arvo-web").join(file))?,
-            fs::read(root.join("examples/arvo-starter").join(file))?,
-            "arvo-starter/{file} drifted from kits/arvo-web/{file}"
-        );
+    let starter_str = starter_dir.to_str().ok_or("utf8")?;
+    for kit in ["arvo-auth", "arvo-web"] {
+        let (status, _, stderr) = run_mo(&work, &["kit", "add", kit, "--dir", starter_str])?;
+        assert_eq!(status, Some(0), "kit add {kit} failed: {stderr}");
     }
+    let (status, stdout, stderr) = run_mo(&starter_dir, &["test", "main.mo"])?;
+    assert_eq!(
+        status,
+        Some(0),
+        "arvo-starter assembled via mo kit add must pass mo test:\n{stdout}\n{stderr}"
+    );
 
     let _ = fs::remove_dir_all(&work);
     Ok(())

@@ -176,7 +176,6 @@ pub struct Cli {
     pub sandbox_exec_bc: bool,
     pub compile_context: Option<Vec<u8>>,
     pub candidate: Option<Vec<u8>>,
-    pub strength: Option<Vec<u8>>,
     pub mutants: bool,
     pub door_plan: bool,
     pub library: Option<Vec<u8>>,
@@ -283,7 +282,6 @@ impl Default for Cli {
             sandbox_exec_bc: false,
             compile_context: None,
             candidate: None,
-            strength: None,
             mutants: false,
             door_plan: false,
             library: None,
@@ -627,7 +625,6 @@ enum FlagId {
     Candidate,
     AdminSocket,
     Base,
-    Strength,
     Mutants,
     Lib,
     Root,
@@ -1268,15 +1265,6 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         commands: cmd_mask(&[Command::Push, Command::Test]),
     },
     FlagSpec {
-        id: FlagId::Strength,
-        name: b"--strength",
-        prefix: false,
-        repeated: false,
-        value: FlagValue::Text,
-        maximum: 0,
-        commands: cmd_mask(&[Command::Test]),
-    },
-    FlagSpec {
         id: FlagId::Mutants,
         name: b"--mutants",
         prefix: false,
@@ -1684,7 +1672,6 @@ fn set_flag(
         FlagId::Watch => out.watch = true,
         FlagId::ReadyFile => out.ready_file = op_bytes(),
         FlagId::Tests => out.emit_tests = true,
-        FlagId::Strength => out.strength = op_bytes(),
         FlagId::Context => out.compile_context = op_bytes(),
         FlagId::Bundle => out.source_bundle = true,
         FlagId::UpgradeFrom => out.upgrade_from = op_bytes(),
@@ -2294,11 +2281,11 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             ));
         }
     }
-    if out.mutants && (out.source_bundle || out.strength.is_some() || (seen & limited) != 0) {
+    if out.mutants && (out.source_bundle || (seen & limited) != 0) {
         return Err(refuse(
             "--mutants runs every check and tries every mutant; it takes no \
-             --only, --in, --calls, --seconds, --max-stack, --max-depth, --max-heap, \
-             --bundle or --strength",
+             --only, --in, --calls, --seconds, --max-stack, --max-depth, --max-heap \
+             or --bundle",
             Some(b"--mutants"),
             None,
         ));
@@ -2329,22 +2316,18 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
-    if (sim_active || out.chaos)
-        && (out.list || out.mutants || out.strength.is_some() || out.source_bundle)
-    {
+    if (sim_active || out.chaos) && (out.list || out.mutants || out.source_bundle) {
         return Err(refuse(
-            "--sim and --chaos cannot be combined with --list, --mutants, --strength or --bundle",
+            "--sim and --chaos cannot be combined with --list, --mutants or --bundle",
             Some(if sim_active { b"--sim" } else { b"--chaos" }),
             None,
         ));
     }
     let checks = out.command == Command::Test && out.source_bundle;
-    if checks
-        && (out.json || out.strength.is_some() || (seen & (planned | FlagId::Seconds.bit())) != 0)
-    {
+    if checks && (out.json || (seen & (planned | FlagId::Seconds.bit())) != 0) {
         return Err(refuse(
             "test --bundle runs upgrade checks over the whole bundle; \
-             it takes no --list, --json, --only, --in, --calls, --seconds or --strength",
+             it takes no --list, --json, --only, --in, --calls or --seconds",
             Some(b"--bundle"),
             None,
         ));
@@ -2529,14 +2512,14 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     if out.lcov.is_some() && !out.coverage {
         return Err(refuse("--lcov requires --coverage", Some(b"--lcov"), None));
     }
-    if out.receipt && (out.list || out.source_bundle || out.strength.is_some()) {
+    if out.receipt && (out.list || out.source_bundle) {
         return Err(refuse(
-            "--receipt cannot be combined with --list, --bundle or --strength",
+            "--receipt cannot be combined with --list or --bundle",
             Some(b"--receipt"),
             None,
         ));
     }
-    if out.coverage && (out.list || out.mutants || out.strength.is_some() || out.source_bundle) {
+    if out.coverage && (out.list || out.mutants || out.source_bundle) {
         return Err(refuse(
             "--coverage requires running ordinary test observations",
             Some(b"--coverage"),
@@ -2601,15 +2584,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             Some(b"--emit"),
         ));
     }
-    if out.strength.is_some() && (seen & planned) != 0 {
-        return Err(refuse(
-            "--strength runs a fixed plan over the whole program; it takes no --list, \
-             --only, --in or --calls",
-            Some(b"--strength"),
-            None,
-        ));
-    }
-    out.door_plan = out.strength.is_some() || checks;
+    out.door_plan = checks;
     if out.door_plan {
         out.calls = MO_DOOR_PLAN_INPUTS as u32;
     }
@@ -2721,14 +2696,10 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::Candidate => ("FILE", "candidate source file to rehearse"),
         FlagId::AdminSocket => ("PATH", "Unix domain socket path for operator/admin tools"),
         FlagId::Base => ("DIGEST", "expected active program source digest"),
-        FlagId::Strength => (
-            "DIR",
-            "directory of wrong versions for intent strength measurement",
-        ),
         FlagId::Mutants => ("", "run mutation checks after all tests pass"),
         FlagId::Jobs => (
             "N",
-            "worker thread count for checks, --mutants and --strength (default: available cores)",
+            "worker thread count for checks and --mutants (default: available cores)",
         ),
         FlagId::Lib => ("DIR", "override embedded standard library with DIR"),
         FlagId::Root => ("DIR", "starting folder for Files, ReadFiles, and Command"),

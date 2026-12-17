@@ -6,7 +6,7 @@ defaultTargets = ["MoCore", "mocore"]
 
 [[lean_lib]]
 name = "MoCore"
-roots = ["MoCore", "ExportSamples", "HeapFloatOracle"]
+roots = ["MoCore", "ExportSamples"]
 
 [[lean_exe]]
 name = "mocore"
