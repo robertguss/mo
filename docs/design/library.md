@@ -1013,8 +1013,8 @@ The WebSocket client uses the framing code shared with the server in
 
 ## Actor
 
-`actor Name ... end` declares a typed in-process BEAM actor capability, and
-`durable actor Name ... end` adds deterministic durable storage and schema
+`durable actor Name ... end` declares a typed persistent actor capability with
+deterministic durable storage and schema
 migration (reference 11.7). Ephemeral actors compile calls over `MO_SIM_SEND`
 against deterministic tests or `SharedActorRuntime`; durable actors are backed
 by `ServiceStore` and `ServiceLoop` across both tests and `mo serve`.

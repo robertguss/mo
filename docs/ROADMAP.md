@@ -16,8 +16,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 
 ## Current Position
 
-- **Active Phase:** Phase 2 — Architectural Subtraction `[GATE]` (Phase 1 merged `#492`–`#494`; Phase 2 design & Governance Gates approved; PR 2.1 / Roadmap 2.4 merged `#495`; PR 2.2 / Roadmap 2.1 ready for review)
-- **Next Required Action:** Review and merge PR 2.2 (delete hidden third HTTP/MCP stack `runtime/` + `mo-service/src/protocol/`), then proceed to PR 2.3 (Roadmap 2.2 — retire third concurrency runtime).
+- **Active Phase:** Phase 2 — Architectural Subtraction `[GATE]` (Phase 1 merged `#492`–`#494`; Phase 2 design & Governance Gates approved; PR 2.1 `#495` & PR 2.2 `#496` merged; PR 2.3 / Roadmap 2.2 ready for review)
+- **Next Required Action:** Review and merge PR 2.3 (retire third concurrency runtime & non-durable `actor` syntax, split `simulation.rs`, unify `ActorMachine`), then proceed to PR 2.4 (Roadmap 2.3 — single-schema `mo-def` tables & compiler/CLI de-duplication + Phase 2 Exit Gate).
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -163,10 +163,13 @@ Delete duplicated layers, surviving C-port fossils, and unnecessary maintenance 
     pure-Rust `#![forbid(unsafe_code)]` MCP HTTP/JSON-RPC/schema/codec/views handler in
     `crates/mo-service/src/mcp/` preserving both standalone `--port` MCP and mode-`0600`
     `--admin-socket`.
-- [ ] **2.2 Retire Third Concurrency Runtime (`mo-vm/src/simulation.rs`)**
-  - Unify non-durable `actor` onto `process` (or one shared state-machine core with `durable actor`)
-    and delete the 4.2k-LOC `simulation.rs` OS-thread runtime plus all remaining `Simulation`
-    remnants across `mo-check`, `mo-bytecode`, and `formal/`.
+- [x] **2.2 Retire Third Concurrency Runtime (`mo-vm/src/simulation.rs`)**
+  - Deleted `SharedActorRuntime`, dead `inspect_actor_state`/`eval_actor_moldable_state`/`encode_inspect_view_value`,
+    `!Send` `LiveActorInner`, and bare non-durable `actor Name ... end` syntax across `grammar/mo.y`,
+    `mo-syntax`, `mo-check`, `mo-lower`, `mo-vm`, `mo-service`, `mo-cli`, editors, and tests; split
+    the 4,430-LOC `simulation.rs` monolith into `actor_core.rs` (shared `ActorMachine<S: ActorStore>`
+    and canonical `LogRecordHeader` codec), `actor_bridge.rs`, and `actor_sim.rs`, and unified
+    `mo-service/src/service_loop/` and `binary/log_record.rs` onto `mo_vm::actor_core`.
 - [ ] **2.3 Single-Schema Tables & Compiler/CLI De-duplication**
   - Generate primitive/hostop/stdlib signatures once from `mo-def` (replacing C-header parsing in
     `mo-def/build.rs`, `crates/mo-def/defs/core.h`, and 6×–7× hand-duplicated tables across

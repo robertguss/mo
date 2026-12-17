@@ -388,7 +388,7 @@ fn same(a: T, b: T, label: fn(T) : Text) : (Bool, Text) where T: Equal
   (a == b, label(a))
 end
 
-actor Worker
+durable actor Worker
   state Unit = Unit
   calls show
 end

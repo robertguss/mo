@@ -213,7 +213,7 @@ struct CounterState
   total: Int
 end
 
-actor Counter
+durable actor Counter
   state CounterState = CounterState(total: 0)
   calls add
 end

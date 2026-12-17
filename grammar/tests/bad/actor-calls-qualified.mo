@@ -1,4 +1,4 @@
 # error: unexpected capitalized name
-actor Counter
+durable actor Counter
   calls Other.call_it
 end

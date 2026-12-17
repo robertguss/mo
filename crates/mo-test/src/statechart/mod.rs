@@ -77,7 +77,6 @@ pub struct StatechartReport {
     pub actor_name: String,
     pub module_name: String,
     pub module_file: Option<u32>,
-    pub is_durable: bool,
     pub concrete_states: usize,
     pub projected_states: usize,
     pub transitions: usize,

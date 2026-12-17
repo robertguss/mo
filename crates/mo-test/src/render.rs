@@ -15,7 +15,7 @@ use mo_heap::saved::decode_value;
 use mo_heap::{Heap, Value};
 use mo_prim::unicode16::{display_width_bytes, next_grapheme_bytes};
 use mo_vm::Defect;
-use mo_vm::simulation::{SimulationOutcome, SimulationSent};
+use mo_vm::actor_sim::{SimulationOutcome, SimulationSent};
 
 use crate::inputs::{InputExtreme, InputExtremeEnd};
 use crate::recovery::{

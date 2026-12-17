@@ -993,7 +993,7 @@ pub fn run_serve_service(
                 .file()
                 .string(cand_img.image.file().services[cand_img.service as usize].token_env)
                 .to_string();
-            let bearer_env = if token_env == "_MO_ACTOR" || token_env == "_MO_DURABLE_ACTOR" {
+            let bearer_env = if token_env == "_MO_DURABLE_ACTOR" {
                 None
             } else {
                 Some(token_env.as_str())

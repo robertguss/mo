@@ -70,7 +70,7 @@ enum VcrError
   StorageError(message: Text)
 end
 
-actor ChaosController
+durable actor ChaosController
   state ChaosState = ChaosState(
     mode: Record,
     cassette: "default",

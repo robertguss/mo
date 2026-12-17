@@ -330,25 +330,14 @@ fn lower_services_block<'b>(p: &mut Lowering<'b>) -> LowerResult<Services> {
     let duration_src = p.types_overlay.builtin("Duration");
 
     for i in 0..count {
-        let (module, syn, state, is_durable, tool_count, timer_count) = {
+        let (module, syn, state, tool_count, timer_count) = {
             let s = &p.program.services[i];
-            (
-                s.module,
-                s.syntax,
-                s.state,
-                s.is_durable,
-                s.tools.len(),
-                s.timers.len(),
-            )
+            (s.module, s.syntax, s.state, s.tools.len(), s.timers.len())
         };
         p.span = p.syntax_node(module, syn).span;
         let init_body = &p.program.services[i].initializer;
         let start = service_value(p, module, ".%service.start", 0, state, init_body)?;
-        let token_env = p.copy_text(if is_durable {
-            "_MO_DURABLE_ACTOR"
-        } else {
-            "_MO_ACTOR"
-        })?;
+        let token_env = p.copy_text("_MO_DURABLE_ACTOR")?;
 
         p.actor_base_tool_counts.push(tool_count);
         let mut tools = Vec::with_capacity(tool_count);

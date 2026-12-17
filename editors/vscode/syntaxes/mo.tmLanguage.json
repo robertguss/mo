@@ -56,11 +56,12 @@
           }
         },
         {
-          "match": "^\\s*(?:(durable)\\s+)?(struct|enum|actor)\\s+([A-Z][A-Za-z0-9]*)\\b",
+          "match": "^\\s*(?:(durable)\\s+(actor)|(struct|enum))\\s+([A-Z][A-Za-z0-9]*)\\b",
           "captures": {
             "1": { "name": "keyword.declaration.type.mo" },
             "2": { "name": "keyword.declaration.type.mo" },
-            "3": { "name": "entity.name.type.mo" }
+            "3": { "name": "keyword.declaration.type.mo" },
+            "4": { "name": "entity.name.type.mo" }
           }
         },
         {

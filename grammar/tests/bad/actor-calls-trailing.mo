@@ -1,4 +1,4 @@
 # error: unexpected end
-actor Counter
+durable actor Counter
   calls call_it,
 end

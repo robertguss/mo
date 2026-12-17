@@ -13,7 +13,7 @@ struct DedupOutcome
   occurrences: Int
 end
 
-actor AlertDedup
+durable actor AlertDedup
   state DedupState = DedupState(counts: {}, suppressed: 0)
   calls observe_fingerprint, suppressed_total
   every 5.minutes clear_window

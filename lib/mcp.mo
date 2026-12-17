@@ -371,24 +371,6 @@ enum NoErr
   Impossible
 end
 
-struct CounterState
-  total: Int
-end
-
-actor CounterActor
-  state CounterState = CounterState(total: 0)
-  calls bump, read_count
-end
-
-fn bump(state: CounterState, _now: Time, delta: Int) : (CounterState, Int)
-  next = state.total + delta
-  (CounterState(total: next), next)
-end
-
-fn read_count(state: CounterState, _now: Time) : Int
-  state.total
-end
-
 struct NoteIn
   title: Text
 end
@@ -399,7 +381,23 @@ end
 
 struct McpTestCtx
   sql: Sqlite
-  counter: CounterActor
+end
+
+fn note_count(sql: Sqlite) : Result(Int, NoteErr)
+  conn = case sql.open("mcp.sqlite")
+    Ok(d): d
+    Error(e): return Error(Db(detail: "#{e}"))
+  end
+  rows = case conn.query("SELECT COUNT(*) FROM notes", [])
+    Ok(r): r
+    Error(e): return Error(Db(detail: "#{e}"))
+  end
+  row = rows.rows.first or return Error(Db(detail: "missing count row"))
+  cell = row.first or return Error(Db(detail: "missing count cell"))
+  case cell
+    Sqlite.Integer(n): Ok(n)
+    else: Error(Db(detail: "non-integer count"))
+  end
 end
 
 fn mcp_post(srv: Server(McpTestCtx), ctx: McpTestCtx, body: Text) : Json.Json
@@ -409,12 +407,11 @@ fn mcp_post(srv: Server(McpTestCtx), ctx: McpTestCtx, body: Text) : Json.Json
   Json.parse(res.body_text or "") or stop "invalid json response"
 end
 
-test "Mcp handles initialize, ping, tools/list, and tools/call over pure, Sqlite, and actor"
+test "Mcp handles initialize, ping, tools/list, and tools/call over pure and Sqlite"
   sql = Sqlite.in_memory()
   db = sql.open("mcp.sqlite") or stop "open"
   _ = db.run("CREATE TABLE notes (title TEXT NOT NULL) STRICT", []) or stop "ddl"
-  counter = Actor.start(CounterActor)
-  ctx = McpTestCtx(sql: sql, counter: counter)
+  ctx = McpTestCtx(sql: sql)
 
   srv = server[McpTestCtx]("demo-mcp", "0.1.0").tool[McpTestCtx, AddArgs, AddOut, MathErr](
     "add",
@@ -426,7 +423,7 @@ test "Mcp handles initialize, ping, tools/list, and tools/call over pure, Sqlite
     end
   ).tool[McpTestCtx, NoteIn, NoteOut, NoteErr](
     "add_note",
-    "Insert a note into SQLite and bump counter",
+    "Insert a note into SQLite and count notes",
     fn(c, args)
       conn = case c.sql.open("mcp.sqlite")
         Ok(d): d
@@ -436,14 +433,15 @@ test "Mcp handles initialize, ping, tools/list, and tools/call over pure, Sqlite
         Ok(_): Unit
         Error(e): return Error(Db(detail: "#{e}"))
       end
-      total = c.counter.bump(1)
+      total = try note_count(c.sql)
       Ok(NoteOut(count: total))
     end
-  ).tool_no_args[McpTestCtx, NoteOut, NoErr](
+  ).tool_no_args[McpTestCtx, NoteOut, NoteErr](
     "count",
-    "Read current counter value",
+    "Read current note count",
     fn(c)
-      Ok(NoteOut(count: c.counter.read_count))
+      total = try note_count(c.sql)
+      Ok(NoteOut(count: total))
     end
   )
 

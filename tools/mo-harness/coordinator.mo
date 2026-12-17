@@ -68,7 +68,7 @@ fn token_cost(input_tokens: Int, output_tokens: Int) : Result(Decimal, BudgetErr
   Ok(cost)
 end
 
-actor TaskCoordinator
+durable actor TaskCoordinator
   state State = initial_state()
   calls set_limits, record_turn, record_subagent, finish, view
 

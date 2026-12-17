@@ -90,7 +90,7 @@ struct DoorState
   opens: Int
 end
 
-actor Door
+durable actor Door
   state DoorState = DoorState(mode: Closed, opens: 0)
   calls open, close, lock
 
@@ -333,7 +333,7 @@ struct S
   n: Int
 end
 
-actor Alpha
+durable actor Alpha
   state S = S(n: 0)
   calls get_a
 end
@@ -357,7 +357,7 @@ struct S
   n: Int
 end
 
-actor Beta
+durable actor Beta
   state S = S(n: 1)
   calls get_b
 end
@@ -508,7 +508,7 @@ struct BoxState
   value: Int
 end
 
-actor OptBox
+durable actor OptBox
   state BoxState = BoxState(value: 0)
   calls apply
 
@@ -575,7 +575,7 @@ struct TickState
   ticks: Int
 end
 
-actor TickerActor
+durable actor TickerActor
   state TickState = TickState(ticks: 0)
   calls noop
   every 1.minute tick
@@ -663,7 +663,7 @@ struct S
   scores: Map(Text, Int)
 end
 
-actor Machine
+durable actor Machine
   state S = S(mode: Idle, count: 0, labels: Set.empty, scores: {})
   calls step_cfg, step_bytes, step_mode, step_time
 

@@ -1,4 +1,4 @@
 # error: unexpected end of line
-actor Counter
+durable actor Counter
   calls
 end

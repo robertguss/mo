@@ -173,7 +173,7 @@ struct SimReplyBridge {
 }
 
 impl SimReplyBridge {
-    fn deliver(mut self, reply: crate::simulation::ActorCallReply) {
+    fn deliver(mut self, reply: crate::actor_bridge::ActorCallReply) {
         self.sent = true;
         self.pending_events.fetch_add(1, Ordering::AcqRel);
         self.wakes[self.worker_id].push(WorkerEvent::SimComplete(SimCompletion {
@@ -195,7 +195,7 @@ impl Drop for SimReplyBridge {
             self.wakes[self.worker_id].push(WorkerEvent::SimComplete(SimCompletion {
                 pid: self.pid,
                 call_id: self.call_id,
-                reply: crate::simulation::ActorCallReply::Down,
+                reply: crate::actor_bridge::ActorCallReply::Down,
             }));
         } else {
             self.wakes[self.worker_id].nudge();
@@ -404,7 +404,7 @@ impl RealHub {
         call_id: u64,
         cancel: Arc<AtomicBool>,
         flight: Arc<SimFlightToken>,
-        target: crate::simulation::AsyncSimTarget,
+        target: crate::actor_bridge::AsyncSimTarget,
         tool: u32,
         tool_name: &str,
         encoded_args: Vec<Vec<u8>>,

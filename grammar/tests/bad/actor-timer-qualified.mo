@@ -1,4 +1,4 @@
 # error: unexpected capitalized name
-actor Counter
+durable actor Counter
   every 1.minute Other.tick
 end

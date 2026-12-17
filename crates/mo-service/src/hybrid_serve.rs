@@ -18,8 +18,8 @@ use mo_host::HostContext;
 use mo_host::http_server::{BindRule, HttpListenerPool};
 use mo_vm::{
     ActorBackend, CodeUpgradeHandle, ControlledOutcome, Image, Limits, PendingActivateHandle,
-    PendingDrainHandle, Process, UpgradableMainConfig, code_upgrade_channel,
-    is_durable_actor_service, render_defect,
+    PendingDrainHandle, Process, UpgradableMainConfig, code_upgrade_channel, is_actor_service,
+    render_defect,
 };
 
 use crate::binary::sha256_bytes;
@@ -628,7 +628,7 @@ fn extract_durable_actors(bundle: &[u8], file: &BytecodeFile) -> Vec<(u32, Strin
         .unwrap_or_default();
     let mut out = Vec::new();
     for (idx, svc) in file.services.iter().enumerate() {
-        if !is_durable_actor_service(file, idx) {
+        if !is_actor_service(file, idx) {
             continue;
         }
         let module = file

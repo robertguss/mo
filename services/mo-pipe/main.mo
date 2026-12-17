@@ -50,7 +50,7 @@ enum PipeError
   PipeDbError(message: Text)
 end
 
-actor PipeScheduler
+durable actor PipeScheduler
   state SchedulerState = SchedulerState(pipelines: {}, ticks: 0)
   calls register_spec, record_run, all_pipelines
   every 30.seconds mark_all_due

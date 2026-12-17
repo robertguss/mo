@@ -107,7 +107,7 @@ fn execute_pipeline(
 
     let mut entry_service = None;
     for (idx, service) in program.services.iter().enumerate() {
-        if service.module.0 == 0 && service.is_durable {
+        if service.module.0 == 0 {
             entry_service = Some(idx);
             if matches!(
                 cli.command,

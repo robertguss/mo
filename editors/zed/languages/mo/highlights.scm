@@ -63,7 +63,7 @@
   name: (type_identifier) @type)
 
 (actor_declaration
-  "durable"? @keyword
+  "durable" @keyword
   "actor" @keyword
   name: (type_identifier) @type)
 

@@ -90,11 +90,7 @@ pub fn bundle_from_loaded_program(
                 .children
                 .iter()
                 .flatten()
-                .any(|&ch| {
-                    let n = m.syntax.tree.node(ch);
-                    n.kind == mo_syntax::SyntaxKind::Actor
-                        && n.children.get(2).copied().flatten().is_some()
-                })
+                .any(|&ch| m.syntax.tree.node(ch).kind == mo_syntax::SyntaxKind::Actor)
         });
         if !has_durable_actor {
             let _ = diags.push(
@@ -701,9 +697,7 @@ pub fn compile_bundle_for(
         }
     };
     let service_idx = match find_durable_actor(&program, actor.map(str::as_bytes)) {
-        Ok(idx) if idx < bc.services.len() && mo_vm::is_durable_actor_service(&bc, idx) => {
-            idx as u32
-        }
+        Ok(idx) if idx < bc.services.len() && mo_vm::is_actor_service(&bc, idx) => idx as u32,
         Ok(_) => {
             let _ = diags.push(
                 Diagnostic::new(

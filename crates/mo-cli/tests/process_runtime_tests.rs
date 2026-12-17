@@ -354,7 +354,7 @@ fn all_fake_capabilities_and_actors_share_across_spawned_processes() -> Result<(
 use Command
 use Process
 
-actor Counter
+durable actor Counter
   state Int = 0
   calls bump
 end

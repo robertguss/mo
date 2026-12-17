@@ -602,13 +602,6 @@ pub(crate) fn prepare_services(
         let Some(svc_syntax) = syntax else {
             continue;
         };
-        let is_durable = tree
-            .node(svc_syntax)
-            .children
-            .get(2)
-            .copied()
-            .flatten()
-            .is_some();
         let aname = tree.node(svc_syntax).children.first().copied().flatten()?;
         let abytes = tree.node_text(aname)?;
         let idx = interfaces.scope(mid).find_symbol_index(abytes)?;
@@ -617,7 +610,6 @@ pub(crate) fn prepare_services(
         let mut svc = CheckedService {
             syntax: svc_syntax,
             module: mid,
-            is_durable,
             actor_symbol,
             state: TypeId(0),
             initializer: CheckedBody::default(),
@@ -995,35 +987,26 @@ fn find_durable_actor_parts(
                 "Pass the name of a durable actor declared in this program.",
             ));
         };
-        if !services[idx].is_durable {
-            return Err((
-                "the actor is not durable",
-                "Declare the actor with durable actor Name ... end to persist state and support queries or migrations.",
-            ));
-        }
         return Ok(idx);
     }
 
-    let mut durable_idx: Option<usize> = None;
-    for (i, s) in services.iter().enumerate() {
-        if s.is_durable {
-            if durable_idx.is_some() {
-                return Err((
-                    "the program declares multiple durable actors",
-                    "Specify which durable actor to inspect or migrate with --actor NAME.",
-                ));
-            }
-            durable_idx = Some(i);
-        }
-    }
-    if let Some(idx) = durable_idx {
-        return Ok(idx);
-    }
-    if !services.is_empty() {
+    if services
+        .iter()
+        .filter(|s| !modules.module(s.module).library)
+        .count()
+        > 1
+    {
         return Err((
-            "the program has no durable actor",
-            "Only durable actor declarations persist state; change actor Name to durable actor Name.",
+            "the program declares multiple durable actors",
+            "Specify which durable actor to inspect or migrate with --actor NAME.",
         ));
+    }
+    if let Some((idx, _)) = services
+        .iter()
+        .enumerate()
+        .find(|(_, s)| !modules.module(s.module).library)
+    {
+        return Ok(idx);
     }
     Err((
         "the program has no durable actor",

@@ -300,7 +300,7 @@ pub fn program_metadata(program: &StoredProgram) -> Option<CompileMetadata> {
 pub fn find_durable_service(file: &BytecodeFile, actor: Option<&str>) -> Option<u32> {
     let mut found = None;
     for (i, svc) in file.services.iter().enumerate() {
-        if !mo_vm::is_durable_actor_service(file, i) {
+        if !mo_vm::is_actor_service(file, i) {
             continue;
         }
         let mname = file.string(file.modules[svc.module as usize].name);
@@ -869,7 +869,7 @@ pub fn load_service_image_with_hint(
             let schema = expected_schema?;
             let mut matched = None;
             for (i, svc) in bc.services.iter().enumerate() {
-                if !mo_vm::is_durable_actor_service(&bc, i) {
+                if !mo_vm::is_actor_service(&bc, i) {
                     continue;
                 }
                 if let Some(mhint) = module_hint

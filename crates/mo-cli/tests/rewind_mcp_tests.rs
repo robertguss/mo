@@ -445,7 +445,7 @@ test "plain failure"
   assert negate(4) == 4
 end
 
-actor Counter
+durable actor Counter
   state Int = 0
   calls bump
 end

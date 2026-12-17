@@ -14,7 +14,7 @@ use mo_def::limits::{
 use mo_host::HostContext;
 use mo_host::trace::{TraceKind, TraceOutcome as RecOutcome, TraceRecorder, encode_trace};
 use mo_vm::{
-    Defect, Image, Outcome, Process, find_actor_service_for_param, is_durable_actor_service,
+    Defect, Image, Outcome, Process, find_actor_service_for_param, is_actor_service,
     render_defect_raw,
 };
 
@@ -121,7 +121,7 @@ pub(crate) fn main_starts_durable_actor(file: &BytecodeFile, main_fn: u32) -> bo
         .enumerate()
         .any(|(idx, _)| {
             find_actor_service_for_param(file, main_fn, idx as u32)
-                .is_some_and(|service| is_durable_actor_service(file, service as usize))
+                .is_some_and(|service| is_actor_service(file, service as usize))
         })
 }
 
@@ -151,7 +151,7 @@ pub(crate) fn wire_starts_durable_actor(wire: &[u8]) -> bool {
             .services
             .iter()
             .enumerate()
-            .any(|(idx, svc)| svc.module == 0 && is_durable_actor_service(&bc_file, idx));
+            .any(|(idx, svc)| svc.module == 0 && is_actor_service(&bc_file, idx));
     };
     main_starts_durable_actor(&bc_file, main_fn)
 }
@@ -594,7 +594,7 @@ pub(crate) fn run_bytecode_wire(
                 .services
                 .iter()
                 .enumerate()
-                .any(|(idx, svc)| svc.module == 0 && is_durable_actor_service(&bc_file, idx));
+                .any(|(idx, svc)| svc.module == 0 && is_actor_service(&bc_file, idx));
             if has_durable {
                 bytecode_error(
                     diags,

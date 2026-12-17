@@ -7,9 +7,9 @@ use mo_def::limits::{
 };
 use mo_heap::hash::{inline_payload_to_value, siphash13};
 use mo_heap::{Heap, HeapObj, Value};
-use mo_vm::simulation::{
-    ServiceStatus, Simulation, SimulationFailure, SimulationOutcome, SimulationReply,
-    SimulationSent,
+use mo_vm::actor_core::ServiceStatus;
+use mo_vm::actor_sim::{
+    Simulation, SimulationFailure, SimulationOutcome, SimulationReply, SimulationSent,
 };
 use mo_vm::{Image, Limits, Outcome, Process};
 

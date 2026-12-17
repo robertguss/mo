@@ -16,7 +16,7 @@ struct PingerState
   targets: Map(Text, TargetHealth)
 end
 
-actor UptimePinger
+durable actor UptimePinger
   state PingerState = PingerState(targets: {})
   calls register_target, record_probe, all_targets
   every 1.minute mark_probes_due

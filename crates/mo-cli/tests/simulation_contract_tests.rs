@@ -7,9 +7,8 @@ use std::process::{self, Command};
 
 use mo_def::limits::{MO_LIMIT_SIMULATION_TICKS, MO_TIME_MAX_US};
 use mo_heap::Heap;
-use mo_vm::simulation::{
-    ServiceStatus, Simulation, SimulationFailure, SimulationOutcome, SimulationSent,
-};
+use mo_vm::actor_core::ServiceStatus;
+use mo_vm::actor_sim::{Simulation, SimulationFailure, SimulationOutcome, SimulationSent};
 use mo_vm::{Image, Limits};
 
 struct TempDir(PathBuf);

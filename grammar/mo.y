@@ -200,9 +200,7 @@ fragment_item
     ;
 
 actor_decl
-    : "actor" CAPNAME NL actor_clauses "end" NL
-                                            { $$ = MK(K_ACTOR, @$, $2, $4); }
-    | "durable" "actor" CAPNAME NL actor_clauses "end" NL
+    : "durable" "actor" CAPNAME NL actor_clauses "end" NL
                                             { $$ = MK(K_ACTOR, @$, $3, $5); }
     ;
 

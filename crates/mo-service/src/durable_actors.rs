@@ -1,13 +1,13 @@
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use mo_def::limits::{MO_CLI_SERVE_TICK_US, MO_LIMIT_UPGRADE_COMMIT_US, MO_SOURCE_STACK_SIZE};
-use mo_vm::{ActorBackend, ActorCallReply, ActorInspectInfo, ActorReplySink, inspect_actor_state};
+use mo_vm::{ActorBackend, ActorCallReply, ActorReplySink};
 
 use crate::listener::{Listener, ListenerInjectHandle};
 use crate::mcp::{AdminConfig, ProtocolServer, UpgradeSync};
@@ -23,9 +23,6 @@ enum DurableActorMsg {
         encoded_args: Vec<Vec<u8>>,
         cancel: Arc<AtomicBool>,
         reply: ActorReplySink,
-    },
-    Inspect {
-        reply: mpsc::SyncSender<ActorInspectInfo>,
     },
     StageUpgrade {
         bundle: Vec<u8>,
@@ -78,7 +75,6 @@ fn handle_actor_msg(
     server: &mut ProtocolServer,
     stop_requested: &mut bool,
     actor_name: &str,
-    call_count: &AtomicU64,
 ) {
     match msg {
         DurableActorMsg::Call {
@@ -98,25 +94,8 @@ fn handle_actor_msg(
                 return;
             };
             let res = server.dispatch_external_call(resolved_tool, &encoded_args);
-            call_count.fetch_add(1, Ordering::Relaxed);
             let out = map_tool_call_reply(server, resolved_tool, res);
             reply.send(out);
-        }
-        DurableActorMsg::Inspect { reply } => {
-            let svc = server.service();
-            let running = !svc.is_stopped();
-            let (state_summary, moldable_json) =
-                inspect_actor_state(svc.image(), svc.service_index(), svc.encoded_state());
-            let info = ActorInspectInfo {
-                name: actor_name.to_string(),
-                descriptor: svc.service_index(),
-                durable: true,
-                running,
-                call_count: call_count.load(Ordering::Relaxed),
-                state_summary,
-                moldable_json,
-            };
-            let _ = reply.send(info);
         }
         DurableActorMsg::StageUpgrade {
             bundle,
@@ -157,14 +136,13 @@ fn drain_actor_messages(
     server: &mut ProtocolServer,
     stop_requested: &mut bool,
     actor_name: &str,
-    call_count: &AtomicU64,
     wait_timeout: Option<Duration>,
 ) -> bool {
     let mut processed = 0usize;
     while processed < MAX_ACTOR_BATCH {
         match rx.try_recv() {
             Ok(msg) => {
-                handle_actor_msg(msg, server, stop_requested, actor_name, call_count);
+                handle_actor_msg(msg, server, stop_requested, actor_name);
                 processed += 1;
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -179,7 +157,7 @@ fn drain_actor_messages(
     }
     if let Some(timeout) = wait_timeout {
         match rx.recv_timeout(timeout) {
-            Ok(msg) => handle_actor_msg(msg, server, stop_requested, actor_name, call_count),
+            Ok(msg) => handle_actor_msg(msg, server, stop_requested, actor_name),
             Err(mpsc::RecvTimeoutError::Disconnected) => *stop_requested = true,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -209,7 +187,6 @@ pub struct DurableActorHost {
     tx: Mutex<Option<mpsc::Sender<DurableActorMsg>>>,
     primary_wake: ListenerInjectHandle,
     admin_inject: Option<ListenerInjectHandle>,
-    call_count: Arc<AtomicU64>,
     stopped: Arc<AtomicBool>,
     exit_code: Arc<AtomicI32>,
     handle: Mutex<Option<JoinHandle<()>>>,
@@ -251,7 +228,6 @@ impl DurableActorHost {
 
         let stopped = Arc::new(AtomicBool::new(false));
         let exit_code = Arc::new(AtomicI32::new(0));
-        let call_count = Arc::new(AtomicU64::new(0));
 
         let actor_name = cfg.actor_name;
         let module_name = cfg.module_name;
@@ -261,7 +237,6 @@ impl DurableActorHost {
         let thread_actor_name = actor_name.clone();
         let thread_stopped = Arc::clone(&stopped);
         let thread_exit_code = Arc::clone(&exit_code);
-        let thread_call_count = Arc::clone(&call_count);
         let wake_clone = primary_wake.clone();
         let stop_wake = cfg.on_stop_wake;
 
@@ -346,7 +321,6 @@ impl DurableActorHost {
                         &mut server,
                         &mut stop_requested,
                         &thread_actor_name,
-                        &thread_call_count,
                         None,
                     );
 
@@ -372,7 +346,6 @@ impl DurableActorHost {
                             srv,
                             &mut stop_requested,
                             &thread_actor_name,
-                            &thread_call_count,
                             Some(Duration::from_micros(500)),
                         );
                     };
@@ -430,7 +403,6 @@ impl DurableActorHost {
                     tx: Mutex::new(Some(tx)),
                     primary_wake,
                     admin_inject,
-                    call_count,
                     stopped,
                     exit_code,
                     handle: Mutex::new(Some(handle)),
@@ -493,35 +465,6 @@ impl DurableActorHost {
         }
         let code = self.exit_code.load(Ordering::Relaxed);
         (code != 0).then_some(code)
-    }
-
-    #[must_use]
-    pub fn inspect(&self) -> ActorInspectInfo {
-        let sender = {
-            let guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.clone()
-        };
-        if let Some(tx) = sender {
-            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            if tx
-                .send(DurableActorMsg::Inspect { reply: reply_tx })
-                .is_ok()
-            {
-                self.primary_wake.wake();
-                if let Ok(info) = reply_rx.recv_timeout(Duration::from_secs(2)) {
-                    return info;
-                }
-            }
-        }
-        ActorInspectInfo {
-            name: self.actor_name.clone(),
-            descriptor: self.descriptor(),
-            durable: true,
-            running: !self.stopped.load(Ordering::Relaxed),
-            call_count: self.call_count.load(Ordering::Relaxed),
-            state_summary: "<stopped>".to_string(),
-            moldable_json: None,
-        }
     }
 
     pub fn forward_admin_http(&self, req_wire: &[u8]) -> Result<UnixStream, String> {

@@ -26,7 +26,7 @@ pub fn generate_upgrade_old_sources_for(
     program: &CheckedProgram,
     svc_idx: usize,
 ) -> Option<Vec<CompileFile>> {
-    let svc = program.services.get(svc_idx).filter(|s| s.is_durable)?;
+    let svc = program.services.get(svc_idx)?;
     let state_ty = svc.state;
     let owner = program
         .signatures
@@ -311,7 +311,7 @@ pub fn build_compile_metadata_for(
     let svc = file
         .services
         .get(svc_idx as usize)
-        .filter(|_| mo_vm::is_durable_actor_service(file, svc_idx as usize))
+        .filter(|_| mo_vm::is_actor_service(file, svc_idx as usize))
         .ok_or(MetadataError::Other)?;
 
     let mut schema = Vec::new();

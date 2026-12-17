@@ -1,3 +1,3 @@
 # error: unexpected end of file
-actor Counter
+durable actor Counter
   state Int = 0

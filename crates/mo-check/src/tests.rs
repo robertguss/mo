@@ -1578,7 +1578,7 @@ fn abilities_customizers_cycles_and_depth_limit() {
           fn from_json(_j: Json) : Result(Custom(T), Text) where T: Json\n  Error(\"x\")\nend\n\
           enum Tree(T)\n  Leaf(T)\n  Branch(left: Tree(T), right: Tree(T))\nend\n\
           enum ClashJson\n  FooBar\n  FOOBar\nend\n\
-          actor Worker\n  calls ping\nend\n\
+          durable actor Worker\n  calls ping\nend\n\
           fn ping() : Int\n  1\nend\n\
           fn use_types(\n\
             _c: Custom(Int),\n\
@@ -2242,7 +2242,6 @@ fn services_fixes_promises_queries_migrations_and_apis() {
     );
     let mut prog = prog.unwrap();
     assert_eq!(prog.services.len(), 1);
-    assert!(prog.services[0].is_durable);
     assert_eq!(prog.services[0].tools.len(), 3);
     assert_eq!(prog.services[0].tools[0].reply, ServiceReply::ReadOnly);
     assert_eq!(prog.services[0].tools[1].reply, ServiceReply::Update);
@@ -2325,11 +2324,14 @@ fn services_fixes_promises_queries_migrations_and_apis() {
     );
     let prog = prog.unwrap();
     assert_eq!(prog.services.len(), 1);
-    assert!(prog.services[0].is_durable);
     assert_eq!(prog.entry.capabilities.len(), 2);
 
-    let eph_src = "module Main\nstruct EState\n  v: Int\nend\nactor E\n  state EState = EState(v: 0)\n  calls peek\nend\nfn peek(s: EState, _t: Time) : Int\n  s.v\nend\nfn inspect(s: EState) : Int\n  s.v\nend\nfn main()\nend\n";
-    let (mut eprog, ediags) = check_inline_program(eph_src, false);
+    let bare_actor_src = "module Main\nstruct EState\n  v: Int\nend\nactor E\n  state EState = EState(v: 0)\n  calls peek\nend\nfn peek(s: EState, _t: Time) : Int\n  s.v\nend\nfn main()\nend\n";
+    let (bare_prog, bare_diags) = check_inline_program(bare_actor_src, false);
+    assert!(bare_prog.is_none() && bare_diags.has_any());
+
+    let no_actor_src = "module Main\nstruct EState\n  v: Int\nend\nfn inspect(s: EState) : Int\n  s.v\nend\nfn main()\nend\n";
+    let (mut eprog, ediags) = check_inline_program(no_actor_src, false);
     assert!(!ediags.has_any(), "{:?}", ediags.items());
     let mut qd2 = DiagBag::new();
     let q2 = check_query_entry(
@@ -2342,7 +2344,7 @@ fn services_fixes_promises_queries_migrations_and_apis() {
     assert!(matches!(q2, QueryEntryStatus::Refused));
     assert_eq!(qd2.items()[0].code, ErrorCode::QueryState);
 
-    let state_bad = "module Main\nstruct CState\n  v: Int\nend\nactor C\n  state CState = CState(v: 0)\n  calls peek\nend\nfn peek(s: CState, _t: Time) : Int\n  s.v\nend\nfn main()\n  c = Actor.start(C)\n  _ = Actor.state(c)\nend\n";
+    let state_bad = "module Main\nstruct CState\n  v: Int\nend\ndurable actor C\n  state CState = CState(v: 0)\n  calls peek\nend\nfn peek(s: CState, _t: Time) : Int\n  s.v\nend\nfn main()\n  c = Actor.start(C)\n  _ = Actor.state(c)\nend\n";
     let (p_bad, d_bad) = check_inline_program(state_bad, false);
     assert!(p_bad.is_none());
     assert_eq!(d_bad.items()[0].code, ErrorCode::FakeOutsideSpec);

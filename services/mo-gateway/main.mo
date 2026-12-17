@@ -96,7 +96,7 @@ fn compute_cost_usd(prompt_tokens: Int, completion_tokens: Int) : Decimal
   (in_cost + out_cost).round(6)
 end
 
-actor Budget
+durable actor Budget
   state BudgetState = BudgetState(keys: {}, cache_hits: 0)
   calls register_quota, admit_request, settle_spend, record_cache_hit, inspect_usage
   every 1.minute reset_rpm_windows

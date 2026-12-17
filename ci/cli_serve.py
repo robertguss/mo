@@ -537,7 +537,7 @@ def serve_command(binary):
         assert result.returncode == 1 and b"E1409" in result.stderr, result
         assert b"could not write its listening line" in result.stderr, result
 
-        (folder / "aaa.mo").write_text('module Aaa\nexpose peek\n\nactor Aaa\n  state Int = 7\n'
+        (folder / "aaa.mo").write_text('module Aaa\nexpose peek\n\ndurable actor Aaa\n  state Int = 7\n'
                                        '  calls peek\n'
                                        'end\n\n## Peeks.\nfn peek(state: Int, _now: Time) : Text\n'
                                        '  state.to_text\nend\n')
@@ -548,7 +548,7 @@ def serve_command(binary):
                          '  "#{state}#{Aaa.peek(1, now)}"\nend\n')
         imported = folder / "imported"
         imported.mkdir()
-        with serving(entry, imported) as served:
+        with serving(entry, imported, extra=("--actor", "Zzz")) as served:
             status, body = served.post(SERVE_LIST, token)
             tools = json.loads(body)["result"]["tools"]
             assert status == 200 and [tool["name"] for tool in tools] == ["look"], body
@@ -600,9 +600,8 @@ def serve_command(binary):
                                         SERVE_SIGNALLED.rstrip()], errors
 
         plain = folder / "plain.mo"
-        plain.write_text("module Plain\nuse Aaa\n\nfn main(console: Console)\n"
-                         "  now = Time.parse(\"2026-01-01T00:00:00Z\") or stop \"valid time\"\n"
-                         "  console.print(Aaa.peek(1, now))\nend\n")
+        plain.write_text("module Plain\n\nfn main(console: Console)\n"
+                         "  console.print(\"plain\")\nend\n")
         plain_state = folder / "plain-state"
         plain_state.mkdir()
         errors = refused(plain, plain_state)

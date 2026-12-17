@@ -198,8 +198,7 @@ fn populate_side_service_schemas(side: &mut Side) {
         return;
     };
     side.entry_service = find_durable_actor(prog, None).ok();
-    let has_any_durable = prog.services.iter().any(|s| s.is_durable);
-    if !has_any_durable {
+    if prog.services.is_empty() {
         return;
     }
     let mut ldiags = DiagBag::new();
@@ -214,9 +213,6 @@ fn populate_side_service_schemas(side: &mut Side) {
             load_bytecode(&wire).ok()
         });
     for (svc_idx, svc) in prog.services.iter().enumerate() {
-        if !svc.is_durable {
-            continue;
-        }
         let m = prog.modules.module(svc.module);
         if m.library || m.name == "UpgradeOld" || m.name.starts_with("UpgradeOld.") {
             continue;

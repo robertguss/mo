@@ -12,7 +12,7 @@ enum AppError
   NegativeDelta
 end
 
-actor RateLimiter
+durable actor RateLimiter
   state Limiter = Limiter(hits: {}, checks: 0)
   calls allow, current_checks, adjust
   every 1.minute clear_window

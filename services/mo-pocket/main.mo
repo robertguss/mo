@@ -73,7 +73,7 @@ fn valid_collection?(name: Text) : Bool
     name == name.ascii_lowercase
 end
 
-actor RealtimeHub
+durable actor RealtimeHub
   state HubState = HubState(seq: 0, events: [])
   calls publish_change, events_since
   every 10.minutes trim_event_log

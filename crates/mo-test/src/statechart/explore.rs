@@ -69,7 +69,6 @@ struct SelectedActor {
     service_idx: usize,
     module_name: String,
     actor_name: String,
-    is_durable: bool,
     module_file: Option<u32>,
 }
 
@@ -149,7 +148,6 @@ fn select_actor(
             service_idx: idx,
             module_name: loaded.name.clone(),
             actor_name,
-            is_durable: svc.is_durable,
             module_file: Some(loaded.file),
         }
     };
@@ -1402,7 +1400,6 @@ pub fn explore_statechart(
         actor_name: selected.actor_name,
         module_name: selected.module_name,
         module_file: selected.module_file,
-        is_durable: selected.is_durable,
         concrete_states: bfs.concrete_nodes.len(),
         projected_states: bfs.proj_nodes.len(),
         transitions: bfs.transitions,

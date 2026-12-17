@@ -2,6 +2,7 @@ use mo_def::limits::MO_LIMIT_SERVICE_WORK;
 use mo_heap::Heap;
 use mo_heap::saved::decode_value;
 use mo_host::HostContext;
+use mo_vm::actor_core::image_key;
 use mo_vm::{Image, Outcome, Process};
 
 use crate::binary::export::export_schema_digest;
@@ -38,7 +39,7 @@ impl ServiceLoop {
                 .map_err(|_| ServiceStatus::Corrupt)?;
         let schema_digest =
             export_schema_digest(&new_encoded_state).ok_or(ServiceStatus::Corrupt)?;
-        let image_key = file.program_checksum ^ (u64::from(new_service_idx) << 32);
+        let image_key = image_key(file, new_service_idx);
 
         let old_file = self.image.file();
         let old_svc = &old_file.services[self.service_idx as usize];

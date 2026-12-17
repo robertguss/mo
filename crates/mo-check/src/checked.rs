@@ -292,7 +292,6 @@ pub struct CheckedServicePromise {
 pub struct CheckedService {
     pub syntax: NodeId,
     pub module: ModuleId,
-    pub is_durable: bool,
     pub actor_symbol: SymRef,
     pub state: TypeId,
     pub initializer: CheckedBody,

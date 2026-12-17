@@ -177,7 +177,6 @@ fn inspect_actor_syntax(
         {
             has_main = true;
         } else if node.kind == SyntaxKind::Actor
-            && node.children.get(2).copied().flatten().is_some()
             && let Some(name) = node.children.first().copied().flatten()
             && let Some(bytes) = p.tree.node_text(name)
             && let Ok(name) = std::str::from_utf8(bytes)

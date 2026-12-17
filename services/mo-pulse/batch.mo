@@ -14,7 +14,7 @@ struct BatchState
   total_enqueued: Int
 end
 
-actor BatchWriter
+durable actor BatchWriter
   state BatchState = BatchState(queue: [], total_enqueued: 0)
   calls enqueue_log, drain_logs, pending_count
 

@@ -519,7 +519,7 @@ impl WorkerRuntime<'_, '_, '_> {
         let Some(proc) = self.procs.get_mut(&completion.pid) else {
             return;
         };
-        let res = crate::simulation::decode_remote_actor_reply(
+        let res = crate::actor_bridge::decode_remote_actor_reply(
             file,
             proc.heap.as_heap(),
             descriptor,

@@ -684,22 +684,9 @@ const RICH_OPS_SOURCE: &str = r#"module RichOps
 
 use Process
 
-struct CounterState
-  total: Int
-end
-
-actor SharedCounter
-  state CounterState = CounterState(total: 0)
-  calls add, current
-end
-
-fn add(s: CounterState, _now: Time, n: Int) : (CounterState, Int)
-  next = s.total + n
-  (CounterState(total: next), next)
-end
-
-fn current(s: CounterState, _now: Time) : Int
-  s.total
+enum CounterMsg
+  Add(n: Int, reply: Pid(Int))
+  Current(reply: Pid(Int))
 end
 
 struct SeedBox
@@ -735,8 +722,7 @@ fn main(
   console: Console,
   procs: Processes,
   clock: Clock,
-  files: Files,
-  counter: SharedCounter
+  files: Files
 ) : Unit
   seed = SeedBox(
     tag: "mc",
@@ -753,15 +739,34 @@ fn main(
   assert narrowed.alive?(my_id)
   assert not Process.code_upgraded?(narrowed)
 
+  counter = Process.spawn[CounterMsg](
+    narrowed,
+    fn(inbox)
+      var total = 0
+      var active = true
+      while active
+        case inbox.receive(2.seconds)
+          Ok(Add(n: n, reply: r)):
+            total += n
+            ignore_res(r.send(total))
+          Ok(Current(reply: r)):
+            ignore_res(r.send(total))
+          Error(_): active = false
+        end
+      end
+    end
+  ) or stop "spawn counter"
+
   rich_worker = Process.spawn[Int](
     narrowed,
     fn(inbox)
       _ = clock.now
       _ = files.exists?("missing.txt")
       sum = seed.pair.0 + seed.nums.size + seed.uniq.size + (seed.table.get("a") or 0) + (seed.choice or 0)
-      _ = counter.add(sum)
+      _ = Process.ask[CounterMsg, Int](narrowed, counter, 2.seconds, fn(r) Add(n: sum, reply: r) end) or stop "add"
+      cur = Process.ask[CounterMsg, Int](narrowed, counter, 2.seconds, fn(r) Current(reply: r) end) or stop "cur"
       case inbox.receive(2.seconds)
-        Ok(x): ignore_res(done_pid.send(x + counter.current))
+        Ok(x): ignore_res(done_pid.send(x + cur))
         Error(_): Unit
       end
     end

@@ -10,7 +10,7 @@ enum QuotaError
   Denied
 end
 
-actor Limiter
+durable actor Limiter
   state Quota = Quota(used: 0)
   calls acquire, used, reset_quota
   every 30.seconds decay

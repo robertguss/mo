@@ -3,15 +3,19 @@ pub mod swap;
 
 use std::collections::VecDeque;
 
-use mo_bytecode::{BytecodeFile, FNV_OFFSET, ParamOwnership, ServiceDef, fnv1a};
+use mo_bytecode::{BytecodeFile, ParamOwnership, ServiceDef};
 use mo_def::limits::{
     MO_LIMIT_SAVED_BYTES, MO_LIMIT_SERVICE_FAILURE_WINDOW_US, MO_LIMIT_SERVICE_FAILURES,
     MO_LIMIT_SERVICE_MAILBOX, MO_LIMIT_SERVICE_RESTART_WINDOW_US, MO_LIMIT_SERVICE_RESTARTS,
-    MO_LIMIT_SERVICE_SNAPSHOT_MESSAGES, MO_LIMIT_SERVICE_WORK,
+    MO_LIMIT_SERVICE_WORK,
 };
 use mo_heap::saved::{decode_value, encode_value, encode_value_unshared};
 use mo_heap::{Heap, ScratchGuard, Value};
 use mo_host::HostContext;
+use mo_vm::actor_core::{
+    advance_timer_due, extract_replacement, image_key, record_deque_window, should_snapshot,
+    state_checksum,
+};
 use mo_vm::{Defect, Image, Limits, Outcome, Process};
 
 use crate::binary::export::export_schema_digest;
@@ -187,7 +191,7 @@ impl ServiceLoop {
             .services
             .get(service_idx as usize)
             .ok_or(ServiceStatus::Corrupt)?;
-        let image_key = image.file().program_checksum ^ (u64::from(service_idx) << 32);
+        let image_key = image_key(image.file(), service_idx);
         let verify_key = expected_image_key.unwrap_or(image_key);
         let state_ty = svc.state_type;
         let start_fn = svc.start;
@@ -275,7 +279,7 @@ impl ServiceLoop {
                         return Err(st);
                     }
                 };
-                let checksum = fnv1a(FNV_OFFSET, &next_enc);
+                let checksum = state_checksum(&next_enc);
                 if checksum != parsed.header.state_checksum {
                     eprintln!(
                         "mo serve: failure: log record {}: {}: saved service data is damaged or was written by a different program; recovery refused",
@@ -363,7 +367,7 @@ impl ServiceLoop {
             .services
             .get(service_idx as usize)
             .ok_or(ServiceStatus::Corrupt)?;
-        let image_key = image.file().program_checksum ^ (u64::from(service_idx) << 32);
+        let image_key = image_key(image.file(), service_idx);
         let state_heap = Heap::new(limits.heap_size);
         let state = decode_value(
             &state_heap,
@@ -808,7 +812,7 @@ impl ServiceLoop {
                     let next_seq = self.sequence + 1;
                     let arg_slices: Vec<&[u8]> = args_encoded.iter().map(Vec::as_slice).collect();
                     let header = LogRecordHeader {
-                        state_checksum: fnv1a(FNV_OFFSET, &next_enc),
+                        state_checksum: state_checksum(&next_enc),
                         arrival: arrival_wall_us,
                         handler: tool_idx,
                         count: arg_slices.len() as u32,
@@ -889,8 +893,7 @@ impl ServiceLoop {
                     self.metrics.mutations += 1;
                     updated = true;
 
-                    if self.sequence - self.snapshot_sequence >= MO_LIMIT_SERVICE_SNAPSHOT_MESSAGES
-                    {
+                    if should_snapshot(self.sequence, self.snapshot_sequence) {
                         let snap = StoreRecord {
                             kind: StoreRecordKind::State,
                             sequence: self.sequence,
@@ -990,7 +993,8 @@ impl ServiceLoop {
                 continue;
             }
             let interval_us = self.timers[idx].interval_us;
-            self.timers[idx].next_due_us = now_mono_us.saturating_add(interval_us);
+            self.timers[idx].next_due_us =
+                advance_timer_due(self.timers[idx].next_due_us, interval_us, now_mono_us);
 
             let timer_fn = self.service_def().timers[idx].function;
             let state_ty = self.service_def().state_type;
@@ -1063,7 +1067,7 @@ impl ServiceLoop {
 
                     let next_seq = self.sequence + 1;
                     let header = LogRecordHeader {
-                        state_checksum: fnv1a(FNV_OFFSET, &next_enc),
+                        state_checksum: state_checksum(&next_enc),
                         arrival: wall_us,
                         handler: idx as u32,
                         count: 0,
@@ -1090,8 +1094,7 @@ impl ServiceLoop {
                     self.encoded_sequence = next_seq;
                     self.metrics.timer_ticks += 1;
 
-                    if self.sequence - self.snapshot_sequence >= MO_LIMIT_SERVICE_SNAPSHOT_MESSAGES
-                    {
+                    if should_snapshot(self.sequence, self.snapshot_sequence) {
                         let snap = StoreRecord {
                             kind: StoreRecordKind::State,
                             sequence: self.sequence,
@@ -1249,29 +1252,20 @@ impl ServiceLoop {
 
         self.supervisor.total_failures += 1;
         self.supervisor.last_reason = Some(status_reason.to_string());
-        let fwin = MO_LIMIT_SERVICE_FAILURE_WINDOW_US;
-        while let Some(&ts) = self.supervisor.failures.front() {
-            if now_mono_us.saturating_sub(ts) > fwin {
-                let _ = self.supervisor.failures.pop_front();
-            } else {
-                break;
-            }
-        }
-        self.supervisor.failures.push_back(now_mono_us);
+        let fail_count = record_deque_window(
+            &mut self.supervisor.failures,
+            now_mono_us,
+            MO_LIMIT_SERVICE_FAILURE_WINDOW_US,
+        );
 
-        if self.supervisor.failures.len() as u64 >= MO_LIMIT_SERVICE_FAILURES {
+        if fail_count >= MO_LIMIT_SERVICE_FAILURES {
             self.supervisor.failures.clear();
-            let rwin = MO_LIMIT_SERVICE_RESTART_WINDOW_US;
-            while let Some(&ts) = self.supervisor.restarts.front() {
-                if now_mono_us.saturating_sub(ts) > rwin {
-                    let _ = self.supervisor.restarts.pop_front();
-                } else {
-                    break;
-                }
-            }
-            self.supervisor.restarts.push_back(now_mono_us);
+            let restart_count = record_deque_window(
+                &mut self.supervisor.restarts,
+                now_mono_us,
+                MO_LIMIT_SERVICE_RESTART_WINDOW_US,
+            );
             self.supervisor.total_restarts += 1;
-            let restart_count = self.supervisor.restarts.len() as u64;
 
             self.push_event_summary(ServiceEventSummary {
                 number: 0,
@@ -1548,30 +1542,14 @@ fn replay_one_message(
         Outcome::Returned(v) => v,
         Outcome::Failed(_) | Outcome::Stopped(_) => return Err(ServiceStatus::Corrupt),
     };
-    let next_state = if timer {
-        out_val
+    let reply_ty = if timer {
+        state_ty
     } else {
-        let reply_ty = svc.tools[handler as usize].result_type;
-        let rdef = file.types.get(reply_ty);
-        let is_result = rdef.kind == mo_bytecode::TypeKind::Choice
-            && rdef
-                .name
-                .as_deref()
-                .is_some_and(|n| n.starts_with("Result("));
-        let pair_val = if is_result {
-            if out_val.as_tag() != 0 {
-                return Err(ServiceStatus::Corrupt);
-            }
-            extract_choice_field(&file.types, reply_ty, &out_val, 0)
-                .ok_or(ServiceStatus::Corrupt)?
-        } else {
-            out_val
-        };
-        match pair_val.as_heap_ref().obj() {
-            mo_heap::HeapObj::Tuple { fields, .. } if fields.len() == 2 => fields[0].clone(),
-            _ => return Err(ServiceStatus::Corrupt),
-        }
+        svc.tools[handler as usize].result_type
     };
+    let next_state =
+        extract_replacement(proc.heap(), file, svc, timer, handler, reply_ty, &out_val)
+            .ok_or(ServiceStatus::Corrupt)?;
     let mut next_enc = Vec::new();
     encode_value(&file.types, state_ty, &next_state, &mut next_enc)
         .map_err(|_| ServiceStatus::Corrupt)?;

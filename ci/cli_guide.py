@@ -595,16 +595,16 @@ def guide_claims(binary):
          "Run standalone servers with `mo run [--watch] FILE`",
          "In `mo test`, `Web.handle(router, ctx, req)` and `Mcp.handle_json(srv, ctx, raw)` "
          "dispatch directly in memory with zero sockets")
-    says("This build also checks, formats, fixes, tests and runs composable in-process "
-         "`actor Name ... end` and persistent `durable actor Name ... end` capabilities (reference 11.7, E0111).",
+    says("This build also checks, formats, fixes, tests and runs composable persistent "
+         "`durable actor Name ... end` capabilities (reference 11.7, E0111).",
          "`mo test` automatically runs `Module.service.recovery` and `Module.service.promise.N` "
-         "on every `actor`.")
+         "on every `durable actor`.")
     with tempfile.TemporaryDirectory() as folder:
         source = pathlib.Path(folder) / "main.mo"
         source.write_text(
             "module Main\nuse HttpServer\nuse Web\n\n"
             "struct Count\n  value: Int\nend\n\n"
-            "actor Counter\n"
+            "durable actor Counter\n"
             "  state Count = Count(value: 0)\n"
             "  calls add, current\n"
             "  promise on add\n"

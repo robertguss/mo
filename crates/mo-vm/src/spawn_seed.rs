@@ -9,8 +9,8 @@ use mo_heap::table::{MoMap, MoSet};
 use mo_heap::{Heap, HeapError, HeapObj, ProcessPid, Value};
 use mo_host::{HostContext, HostError, ProcessCapability, WorkerCapability};
 
+use crate::actor_bridge::{ProcessActor, SendProcessActor, process_actor};
 use crate::scheduler::ProcessesCap;
-use crate::simulation::{ProcessActor, SendProcessActor, process_actor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SpawnSeedError {

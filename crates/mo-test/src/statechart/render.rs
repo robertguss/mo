@@ -10,14 +10,9 @@ use super::{StatechartReport, StatechartStep, StatechartViolation};
 
 pub fn render_statechart_text(report: &StatechartReport) -> String {
     let mut out = String::new();
-    let kind = if report.is_durable {
-        "durable actor"
-    } else {
-        "actor"
-    };
     let _ = writeln!(
         out,
-        "{kind} {}.{} — {} concrete states, {} projected states, {} transitions, depth {}{}",
+        "durable actor {}.{} — {} concrete states, {} projected states, {} transitions, depth {}{}",
         report.module_name,
         report.actor_name,
         report.concrete_states,
@@ -140,8 +135,7 @@ pub fn render_statechart_json(report: &StatechartReport) -> String {
     push_json_str(&mut out, &report.module_name);
     let _ = write!(
         out,
-        ",\"durable\":{},\"concrete_states\":{},\"projected_states\":{},\"transitions\":{},\"max_depth_reached\":{},\"truncated\":{},\"nodes\":[",
-        report.is_durable,
+        ",\"durable\":true,\"concrete_states\":{},\"projected_states\":{},\"transitions\":{},\"max_depth_reached\":{},\"truncated\":{},\"nodes\":[",
         report.concrete_states,
         report.projected_states,
         report.transitions,

@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+pub mod actor_bridge;
+pub mod actor_core;
+pub mod actor_sim;
 mod code_server;
 mod coverage;
 mod decode;
@@ -12,7 +15,6 @@ mod jit_runtime;
 mod number;
 pub mod rewind;
 mod scheduler;
-pub mod simulation;
 mod spawn_seed;
 mod swap_state;
 pub mod upgrade_bridge;
@@ -23,14 +25,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+pub use actor_bridge::{ActorBackend, ActorCallReply, ActorReplySink};
 pub use coverage::{CoverageCollector, FunctionCoverage};
 pub use engine::{Engine, EngineError};
 pub use scheduler::{
     SimConfig, SimFaultEvent, SimReport, SimTraceEvent, make_simulated_processes_capability,
-};
-pub use simulation::{
-    ActorBackend, ActorCallReply, ActorInspectInfo, ActorReplySink, ExportedActorState,
-    SharedActorRuntime, inspect_actor_state,
 };
 pub use upgrade_bridge::{
     CodeUpgradeHandle, CodeUpgradeReceiver, DrainOutcome, PendingActivateHandle,
@@ -663,7 +662,7 @@ pub(crate) fn build_main_entry_stack(
                 )
                 .map_err(|e| Box::new(host_error_to_defect(e.into(), limits.heap_size)))?
             } else {
-                let Some(svc_idx) = simulation::find_actor_service_for_param(
+                let Some(svc_idx) = actor_bridge::find_actor_service_for_param(
                     &image.file,
                     main_fn,
                     param_idx as u32,
@@ -679,22 +678,14 @@ pub(crate) fn build_main_entry_stack(
                     }));
                 };
                 let actor_res = if let Some(backend) = external_actors.get(&svc_idx) {
-                    simulation::make_external_actor_capability(
+                    actor_bridge::make_external_actor_capability(
                         heap,
                         p.ty,
                         svc_idx,
                         Arc::clone(backend),
                     )
-                } else if is_durable_actor_service(&image.file, svc_idx as usize) {
-                    Err("durable actor requires mo serve".to_string())
                 } else {
-                    simulation::make_live_actor_capability(
-                        image,
-                        image.engine(),
-                        heap,
-                        p.ty,
-                        svc_idx,
-                    )
+                    Err("durable actor requires mo serve".to_string())
                 };
                 actor_res.map_err(|reason| {
                     Box::new(Defect {
@@ -956,26 +947,13 @@ impl<'a> Process<'a> {
         self.call_main_inner(main_fn, Some(max_steps))
     }
 
-    pub fn make_live_actor(&self, ty: u32, service_idx: u32) -> Result<Value, String> {
-        simulation::make_live_actor_capability(self.image, self.engine, &self.heap, ty, service_idx)
-    }
-
-    pub fn make_shared_live_actor(
-        &self,
-        ty: u32,
-        service_idx: u32,
-        runtime: Arc<SharedActorRuntime>,
-    ) -> Result<Value, String> {
-        simulation::make_shared_live_actor_capability(&self.heap, ty, service_idx, runtime)
-    }
-
     pub fn make_external_actor(
         &self,
         ty: u32,
         service_idx: u32,
         backend: Arc<dyn ActorBackend>,
     ) -> Result<Value, String> {
-        simulation::make_external_actor_capability(&self.heap, ty, service_idx, backend)
+        actor_bridge::make_external_actor_capability(&self.heap, ty, service_idx, backend)
     }
 
     pub fn make_real_capability(&mut self, ty: u32) -> Result<Value, mo_host::HostError> {
@@ -1013,7 +991,7 @@ impl<'a> Process<'a> {
                         }
                     }
                 } else {
-                    let Some(svc_idx) = simulation::find_actor_service_for_param(
+                    let Some(svc_idx) = actor_bridge::find_actor_service_for_param(
                         &self.image.file,
                         main_fn,
                         param_idx as u32,
@@ -1029,22 +1007,14 @@ impl<'a> Process<'a> {
                         })));
                     };
                     let actor_res = if let Some(backend) = self.external_actors.get(&svc_idx) {
-                        simulation::make_external_actor_capability(
+                        actor_bridge::make_external_actor_capability(
                             &self.heap,
                             p.ty,
                             svc_idx,
                             Arc::clone(backend),
                         )
-                    } else if is_durable_actor_service(&self.image.file, svc_idx as usize) {
-                        Err("durable actor requires mo serve".to_string())
                     } else {
-                        simulation::make_live_actor_capability(
-                            self.image,
-                            self.engine,
-                            &self.heap,
-                            p.ty,
-                            svc_idx,
-                        )
+                        Err("durable actor requires mo serve".to_string())
                     };
                     match actor_res {
                         Ok(v) => v,
@@ -1484,7 +1454,7 @@ impl<'a> Process<'a> {
                     !ctx.stack
                         .regs
                         .iter()
-                        .any(simulation::is_in_memory_simulation)
+                        .any(actor_bridge::is_in_memory_simulation)
                 })
                 .map(|_| VmCheckpoint {
                     stack: VmCheckpoint::clone_stack(ctx.stack),
@@ -2793,7 +2763,7 @@ impl ExecCtx<'_, '_, '_> {
                         .stack
                         .scratch_args
                         .first()
-                        .is_some_and(simulation::is_in_memory_simulation);
+                        .is_some_and(actor_bridge::is_in_memory_simulation);
                 let player = if record_boundary {
                     self.host.trace_player()
                 } else {
@@ -2809,7 +2779,7 @@ impl ExecCtx<'_, '_, '_> {
                     )
                 } else {
                     if self.can_suspend && self.offload_sim_calls {
-                        match simulation::prepare_async_sim_send(
+                        match actor_bridge::prepare_async_sim_send(
                             self.file,
                             sim_op,
                             descriptor,
@@ -2849,7 +2819,7 @@ impl ExecCtx<'_, '_, '_> {
                             }
                         }
                     }
-                    let prog = simulation::ProgramView {
+                    let prog = actor_core::ProgramView {
                         #[cfg(feature = "jit")]
                         native: self.native,
                         file: self.file,
@@ -2859,7 +2829,7 @@ impl ExecCtx<'_, '_, '_> {
                         globals: self.globals.as_slice(),
                         trace: self.trace,
                     };
-                    let res = simulation::exec_sim(
+                    let res = actor_sim::exec_sim(
                         &prog,
                         self.heap,
                         sim_op,
@@ -2995,16 +2965,6 @@ pub(crate) fn build_defect_from_stack(
 
 #[must_use]
 pub fn is_actor_service(file: &BytecodeFile, svc_idx: usize) -> bool {
-    file.services.get(svc_idx).is_some_and(|svc| {
-        matches!(
-            file.string(svc.token_env),
-            "_MO_ACTOR" | "_MO_DURABLE_ACTOR"
-        )
-    })
-}
-
-#[must_use]
-pub fn is_durable_actor_service(file: &BytecodeFile, svc_idx: usize) -> bool {
     file.services
         .get(svc_idx)
         .is_some_and(|svc| file.string(svc.token_env) == "_MO_DURABLE_ACTOR")
@@ -3016,7 +2976,7 @@ pub fn find_actor_service_for_param(
     main_fn: u32,
     param_idx: u32,
 ) -> Option<u32> {
-    simulation::find_actor_service_for_param(file, main_fn, param_idx)
+    actor_bridge::find_actor_service_for_param(file, main_fn, param_idx)
 }
 
 #[must_use]

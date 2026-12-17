@@ -2327,22 +2327,14 @@ impl<'a, 'd> Parser<'a, 'd> {
             || is_ability_decl
             || matches!(
                 token,
-                TokenKind::Fn
-                    | TokenKind::Struct
-                    | TokenKind::Enum
-                    | TokenKind::Test
-                    | TokenKind::Actor
+                TokenKind::Fn | TokenKind::Struct | TokenKind::Enum | TokenKind::Test
             );
         if nested {
             self.enter()?;
         }
         let mut valid = true;
-        let n = if token == TokenKind::Actor || is_durable_actor {
-            let durable_leaf = if is_durable_actor {
-                Some(self.leaf()?)
-            } else {
-                None
-            };
+        let n = if is_durable_actor {
+            let durable_leaf = Some(self.leaf()?);
             let (ok, parts) = self.declaration_header(DeclHeaderKind::Actor)?;
             valid = ok;
             let clauses = self.sequence()?;
@@ -2358,15 +2350,11 @@ impl<'a, 'd> Parser<'a, 'd> {
             } else {
                 self.previous = self.current.span;
             }
-            if durable_leaf.is_some() {
-                self.node(
-                    SyntaxKind::Actor,
-                    start,
-                    &[parts[0], Some(clauses), durable_leaf],
-                )?
-            } else {
-                self.node(SyntaxKind::Actor, start, &[parts[0], Some(clauses)])?
-            }
+            self.node(
+                SyntaxKind::Actor,
+                start,
+                &[parts[0], Some(clauses), durable_leaf],
+            )?
         } else if matches!(token, TokenKind::Struct | TokenKind::Enum) {
             let decl_kind = if token == TokenKind::Struct {
                 DeclHeaderKind::Struct

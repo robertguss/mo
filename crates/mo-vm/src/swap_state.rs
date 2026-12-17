@@ -11,7 +11,7 @@ use mo_heap::table::{MoMap, MoSet};
 use mo_heap::{Heap, HeapObj, MailboxHandle, ProcessPid, Value};
 
 use crate::ActorBackend;
-use crate::simulation::{ActorRebindError, rebind_actor_for_swap};
+use crate::actor_bridge::{ActorRebindError, rebind_actor_for_swap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SwapStateError {
@@ -601,7 +601,7 @@ mod tests {
 
     type ChoiceCaseSpec<'a> = (&'a str, bool, Vec<(&'a str, u32)>);
     use crate::ActorCallReply;
-    use crate::simulation::make_external_actor_capability;
+    use crate::actor_bridge::make_external_actor_capability;
 
     struct DummyActor;
 

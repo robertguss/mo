@@ -261,7 +261,7 @@ fn actor_diagnostics_and_retired_names() -> Result<(), Box<dyn Error>> {
     let state_ok = write_case(
         "state_ok",
         r#"module Main
-actor Box
+durable actor Box
   state Int = 7
   calls bump
 end
@@ -289,7 +289,7 @@ end
     let state_bad = write_case(
         "state_bad",
         r#"module Main
-actor Box
+durable actor Box
   state Int = 7
   calls bump
 end

@@ -9,7 +9,7 @@ use mo_def::limits::{MO_CLI_RECOVERY_STEPS, MO_LIMIT_SERVICE_WORK};
 use mo_heap::Value;
 use mo_heap::saved::{copy_saved, decode_value};
 use mo_host::HostContext;
-use mo_vm::simulation::SimulationSent;
+use mo_vm::actor_sim::SimulationSent;
 use mo_vm::{CallObserver, ControlledOutcome, Defect, Image, Limits, Process};
 
 use crate::promises::{PromiseVacuity, promise_vacuity_plan, vacuity_missing_line};
@@ -268,7 +268,7 @@ fn extract_reply_from(
     service: u32,
     tool: u32,
     sent: SimulationSent,
-    reply: &mo_vm::simulation::SimulationReply,
+    reply: &mo_vm::actor_sim::SimulationReply,
 ) -> (u32, Value) {
     let mut ty = reply.ty;
     let mut value = reply.reply.clone().unwrap_or(Value::Unit);

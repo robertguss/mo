@@ -2044,7 +2044,7 @@ fn run_emit(args: &[String], mut out: impl Write, mut err: impl Write) -> u8 {
     if result.ok()
         && let Some(checked) = result.program.as_ref()
     {
-        let has_entry_service = checked.services.iter().any(|s| s.is_durable);
+        let has_entry_service = !checked.services.is_empty();
         if !tests_mode && !has_entry_service && checked.entry.function.is_none() {
             let span = checked.modules.module(ModuleId(0)).syntax.span;
             let _ = result.diags.push(

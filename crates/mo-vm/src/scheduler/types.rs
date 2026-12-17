@@ -292,7 +292,7 @@ pub(crate) struct BlockingIoSuspend {
 }
 
 pub(crate) struct SimCallSuspend {
-    pub(crate) target: crate::simulation::AsyncSimTarget,
+    pub(crate) target: crate::actor_bridge::AsyncSimTarget,
     pub(crate) descriptor: u32,
     pub(crate) tool: u32,
     pub(crate) tool_name: String,
@@ -323,7 +323,7 @@ pub(crate) struct IoCompletion {
 pub(crate) struct SimCompletion {
     pub(crate) pid: u64,
     pub(crate) call_id: u64,
-    pub(crate) reply: crate::simulation::ActorCallReply,
+    pub(crate) reply: crate::actor_bridge::ActorCallReply,
 }
 
 pub(crate) struct SimFlightToken {

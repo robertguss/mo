@@ -1493,16 +1493,16 @@ end
 
 ### 11.7 Actors
 
-A module declares at most one in-process stateful actor capability with `actor Name ... end` or persistent `durable actor Name ... end` (E0111, E0099). Its clauses occur in order: `state Type = expr`, `calls fn1, fn2, ...` naming at least one local handler, zero or more `every Duration fn` timers, and zero or more `promise` or `promise on call` invariants (section 12.2); an `actor` has no `token` clause (E0111). `actor` and `Actor` are reserved, while `durable` and `calls` remain ordinary identifiers outside their clause positions.
+A module declares at most one persistent stateful actor capability with `durable actor Name ... end` (E0111, E0099). Its clauses occur in order: `state Type = expr`, `calls fn1, fn2, ...` naming at least one local handler, zero or more `every Duration fn` timers, and zero or more `promise` or `promise on call` invariants (section 12.2); a `durable actor` has no `token` clause (E0111). `actor` and `Actor` are reserved, while `durable` and `calls` remain ordinary identifiers outside their clause positions.
 
 `Name` is an opaque capability type (without abilities and never exposed with `(..)`): it can be listed once per actor type on `main` (section 11.2), passed as a function parameter, or started deterministically in tests with `Actor.start(Name)` or `Actor.start_at(Name, at)` and inspected with `Actor.state(handle)` (section 12.4). Actor state, call inputs and replies follow section 11.5's purity, visibility and update rules: a handler takes `(State, Time, ...)` and returns `Reply` (read-only), `(State, Reply)` (updating), or `Result((State, Reply), E)` (updating on `Ok`).
 
-Calling `handle.call(args...)` (or `handle.call` with no extra arguments) sends a synchronous message into the actor's isolated heap and projects the state out, returning `Reply` or `Result(Reply, E)` and stopping the caller if the actor is stopped or the handler fails with a bug; `Actor.send(handle, Name.call, args...)` returns `Result(ProjectedReply, SimulationError)` instead. In `mo serve` and `mo run`, each non-durable `actor` runs in memory with serialized mailbox access, timers and supervisor restarts (5 failures in 60 seconds restart from its initial state, and 3 restarts in 10 minutes stop it); a `durable actor` started under `mo serve --data DIR` persists state transitions in SQLite WAL/snapshots (`<data>/service.sqlite` when one durable actor exists, or `<data>/actors/<Name>.sqlite` when more than one exists) across restarts and `mo push` reloads. `mo test` runs `Module.service.recovery` and `Module.service.promise.N` on every actor.
+Calling `handle.call(args...)` (or `handle.call` with no extra arguments) sends a synchronous message into the actor's isolated heap and projects the state out, returning `Reply` or `Result(Reply, E)` and stopping the caller if the actor is stopped or the handler fails with a bug; `Actor.send(handle, Name.call, args...)` returns `Result(ProjectedReply, SimulationError)` instead. Under `mo serve --data DIR`, each `durable actor` runs with serialized mailbox access, timers, supervisor restarts (5 failures in 60 seconds restart from its persisted state, and 3 restarts in 10 minutes stop it), and SQLite WAL/snapshots (`<data>/service.sqlite` when one durable actor exists, or `<data>/actors/<Name>.sqlite` when more than one exists) across restarts and `mo push` reloads. For ephemeral in-memory concurrency in `mo run`, spawn lightweight `Process` workers with `Processes`. `mo test` runs `Module.service.recovery` and `Module.service.promise.N` on every `durable actor`.
 
 ```mo
 module RateLimit
 
-actor RateLimiter
+durable actor RateLimiter
   state Map(Text, Int) = {}
   calls allow, hits
   every 1.minute clear
@@ -1620,7 +1620,7 @@ shrinks values separately for each instance, and a failure names its concrete
 types. This checks those instances, not every possible substitution for the
 function's type parameters.
 
-A promise about a whole actor is written in its `actor` or `durable actor`
+A promise about a whole actor is written in its `durable actor`
 block, after `calls` and any `every` timers. A step promise holds across every
 step the actor takes: a call, a clock advance, or a crash and restart. Its
 body reads `before`, `after` and `now`. A call promise, `promise on submit` (or
@@ -1633,7 +1633,7 @@ a failure as a short sequence that still fails.
 ```mo
 module Counter
 
-actor Counter
+durable actor Counter
   state Int = 0
   calls add
 
@@ -1929,7 +1929,7 @@ for each failing test and shrunk promise counterexample. `mo diff [OLD] NEW [--m
 compares `NEW` against `OLD`, or against Git `HEAD` when `OLD` is omitted. It reports authority changes (capability
 parameters, literal `within`, `read_only`, `allow_hosts`, `allow_programs` and `max_children` narrowings, and widened `mo.toml` dependency `allow` ceilings as `capability_widened`),
 exposed signature and actor call changes (`public_api_breaking`), wire/JSON schema breaks (`wire_schema_breaking`), saved state schema changes (`migration_unverified`, automatically rehearsed when `--migrate Module.fn` is given against `--data DIR` or a synthetic initial snapshot), deleted or relaxed specifications (`spec_deleted`, `spec_relaxed` executing `OLD`'s `forbids` anchors against edited `NEW` promises), and runs
-`OLD`'s promises, actor promises and examples against `NEW`, exiting 3 when any Trust Receipt alarm fires (unless `--allow-alarms` is passed) and 1 when a contract fails or stops. `mo statechart FILE [--actor NAME] [--view Module.fn] [--max-states N] [--max-depth N] [--to-test PATH] [--json]` explores a compiled `actor` or `durable actor`'s reachable states deterministically over exact VM states, renders a structural-shape Mermaid `stateDiagram-v2` (or custom `--view Module.fn` labels), flags any `promise` violation with its shortest real-code counterexample, and writes a runnable failing regression test with `--to-test PATH`. `mo bench FILE [FILE_B] [--compare fn_a:fn_b] [--trials N] [--warmup N] [--allow-debug] [--json]` runs release-only anti-lying benchmarks (`--allow-debug` overrides the debug-build refusal) enforcing alternating `A/B` trials (`>= 5` per side), black-box anti-DCE sinks, non-`Unit` / non-`Error` return checks, `A/B` output equality, non-overlapping `[min..max]` verdicts (`inconclusive` on overlap), and deterministic VM instruction, allocation, and Perceus RC-reuse counters. `mo emit FILE -o OUT` checks the program as `mo check` does
+`OLD`'s promises, actor promises and examples against `NEW`, exiting 3 when any Trust Receipt alarm fires (unless `--allow-alarms` is passed) and 1 when a contract fails or stops. `mo statechart FILE [--actor NAME] [--view Module.fn] [--max-states N] [--max-depth N] [--to-test PATH] [--json]` explores a compiled `durable actor`'s reachable states deterministically over exact VM states, renders a structural-shape Mermaid `stateDiagram-v2` (or custom `--view Module.fn` labels), flags any `promise` violation with its shortest real-code counterexample, and writes a runnable failing regression test with `--to-test PATH`. `mo bench FILE [FILE_B] [--compare fn_a:fn_b] [--trials N] [--warmup N] [--allow-debug] [--json]` runs release-only anti-lying benchmarks (`--allow-debug` overrides the debug-build refusal) enforcing alternating `A/B` trials (`>= 5` per side), black-box anti-DCE sinks, non-`Unit` / non-`Error` return checks, `A/B` output equality, non-overlapping `[min..max]` verdicts (`inconclusive` on overlap), and deterministic VM instruction, allocation, and Perceus RC-reuse counters. `mo emit FILE -o OUT` checks the program as `mo check` does
 and writes its bytecode to `OUT`; `-o` is required, and a library module has no
 main to emit (E0079). `mo build [--root DIR] [--state-dir DIR] [--asset-dir DIR]
 [--json] FILE -o OUT` packages a program's verified bytecode with the Mo VM in a

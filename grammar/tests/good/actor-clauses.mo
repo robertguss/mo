@@ -1,6 +1,6 @@
 module Main
 
-actor RateLimiter
+durable actor RateLimiter
   state Map(Text, Int) = {}
   calls allow, remaining, reset
   every 1.minute cleanup
