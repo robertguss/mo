@@ -814,6 +814,59 @@ fn parse_sse_frame(raw_frame: Text) : Option(SseEvent)
   Some(SseEvent(id: id_opt, event: ev_opt, data: parsed_data))
 end
 
+fn sse_frame_round_trip(ev_raw: Text, id_raw: Text, data: Text) : Bool
+  promise "parse_sse_frame recovers event, id, and normalized multiline data"
+    result
+  end
+
+  clean_ev = ev_raw.replace("\r", "").replace("\n", "").trim
+  clean_id = id_raw.replace("\r", "").replace("\n", "").replace("\u{0}", "").trim
+  expected_ev = if clean_ev.empty?: None else: Some(clean_ev)
+  expected_id = if clean_id.empty?: None else: Some(clean_id)
+  norm_data = data.replace("\r\n", "\n").replace("\r", "\n")
+  var lines: List(Text) = []
+  if expected_ev is Some(e)
+    lines = lines.append("event: #{e}")
+  end
+  if expected_id is Some(i)
+    lines = lines.append("id: #{i}")
+  end
+  for dl in norm_data.split("\n")
+    lines = lines.append("data: #{dl}")
+  end
+  parse_sse_frame(lines.join("\n")) ==
+    Some(SseEvent(id: expected_id, event: expected_ev, data: norm_data))
+end
+
+fn http_wire_round_trip(code_seed: Int, body: Text) : Bool
+  promise "HTTP/1.1 response parser recovers status and Content-Length body"
+    result
+  end
+
+  raw_rem = code_seed % 400
+  offset = if raw_rem < 0: -raw_rem else: raw_rem
+  st = 200 + offset
+  body_bytes = body.bytes
+  wire = "HTTP/1.1 #{st} OK\r\nContent-Length: #{body_bytes.size}\r\n\r\n#{body}".bytes
+  expected_body = if st == 204 or st == 304: "".bytes else: body_bytes
+  case read("GET", wire, false, limits(), start())
+    Ok(resp): resp.status == st and resp.body == expected_body
+    Error(_): false
+  end
+end
+
+fn form_query_round_trip(pairs: List((Text, Text))) : Bool
+  promise "Http.form encodes query pairs that Url.decode_query decodes losslessly"
+    result
+  end
+
+  req = post("http://example.org/submit").form(pairs)
+  case req.body.decode_utf8
+    Some(txt): Url.decode_query(txt) == Some(pairs)
+    None: false
+  end
+end
+
 fn next_sse_event(stream: Stream) : Result((Option(SseEvent), Stream), HttpError)
   var cur = stream
   while true

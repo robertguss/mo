@@ -766,7 +766,7 @@ fn vopr_1000_seeds_code_swap_pubsub_determinism_and_minimal_shrink() -> TestResu
     let ok_path = ok_dir.join("main.mo");
     let ok_src = r##"module Main
 use Process
-use Web
+use PubSub
 
 enum CounterCmd
   Inc(n: Int)
@@ -805,10 +805,10 @@ end
 
 test "pubsub and stateful counter survive code swaps with zero lost messages"
   procs = Processes.simulated(1)
-  pubsub = Web.pubsub_start[Int](procs) or stop "pubsub"
+  pubsub = PubSub.start[Int](procs) or stop "pubsub"
   ps_id_before = pubsub.id
   (sub_pid, sub_inbox) = procs.open_mailbox(16) or stop "sub"
-  assert Web.pubsub_subscribe(procs, pubsub, "events", sub_pid) == Ok(Unit)
+  assert PubSub.subscribe(procs, pubsub, "events", sub_pid) == Ok(Unit)
 
   counter = Process.spawn[CounterCmd](procs, fn(inbox)
     counter_loop(inbox, 0)
@@ -816,7 +816,7 @@ test "pubsub and stateful counter survive code swaps with zero lost messages"
   ctr_id_before = counter.id
 
   for i in 1..6
-    case Web.pubsub_publish(pubsub, "events", i)
+    case PubSub.publish(pubsub, "events", i)
       Ok(_): Unit
       Error(_): stop "publish"
     end
@@ -839,7 +839,7 @@ test "pubsub and stateful counter survive code swaps with zero lost messages"
   assert counter.id == ctr_id_before
 
   assert Process.ask(procs, counter, 5.seconds, fn(r) Stop(reply: r) end) == Ok(Unit)
-  assert Web.pubsub_stop(procs, pubsub)
+  assert PubSub.shutdown(procs, pubsub)
 end
 "##;
     fs::write(&ok_path, ok_src)?;
@@ -990,6 +990,7 @@ fn live_soak_program(version: &str) -> String {
     format!(
         r##"module Main
 use HttpServer
+use PubSub
 use Web
 use Process
 
@@ -1055,7 +1056,7 @@ struct Ctx
   clock: Clock
 end
 
-fn relay_loop(inbox: Mailbox(Unit), state: (Processes, Pid(Web.PubSubCmd(Int)), Ledger, Int)) : Unit
+fn relay_loop(inbox: Mailbox(Unit), state: (Processes, Pid(PubSub.PubSubCmd(Int)), Ledger, Int)) : Unit
   (procs, ps, ledger, seq_init) = state
   var seq = seq_init
   var running = true
@@ -1070,11 +1071,11 @@ fn relay_loop(inbox: Mailbox(Unit), state: (Processes, Pid(Web.PubSubCmd(Int)), 
         case procs.open_mailbox[Int](4)
           Error(_): running = false
           Ok((sub_pid, sub_inbox)):
-            case Web.pubsub_subscribe(procs, ps, "tick-#{{seq}}", sub_pid)
+            case PubSub.subscribe(procs, ps, "tick-#{{seq}}", sub_pid)
               Ok(_): Unit
               Error(_): Unit
             end
-            case Web.pubsub_publish(ps, "tick-#{{seq}}", seq)
+            case PubSub.publish(ps, "tick-#{{seq}}", seq)
               Ok(_): Unit
               Error(_): Unit
             end
@@ -1082,7 +1083,7 @@ fn relay_loop(inbox: Mailbox(Unit), state: (Processes, Pid(Web.PubSubCmd(Int)), 
               Ok(v): v == seq
               Error(_): false
             end
-            case Web.pubsub_unsubscribe(ps, "tick-#{{seq}}", sub_pid)
+            case PubSub.unsubscribe(ps, "tick-#{{seq}}", sub_pid)
               Ok(_): Unit
               Error(_): Unit
             end
@@ -1103,7 +1104,7 @@ fn main(http: HttpServer, procs: Processes, env: Env, clock: Clock, ledger: Ledg
   end
   ready = ledger.relay_ready
   if not ready
-    ps = Web.pubsub_start[Int](procs) or stop "pubsub"
+    ps = PubSub.start[Int](procs) or stop "pubsub"
     ledger.mark_relay(ps.id.to_text)
     _ = procs.spawn[Unit](
       Process.SpawnOptions(mailbox_capacity: 64, max_heap_bytes: 1073741824),
@@ -1893,6 +1894,7 @@ fn job_pool_upgrade_program(version: &str) -> String {
     format!(
         r##"module Main
 use HttpServer
+use JobPool
 use Web
 use Process
 use Supervisor
@@ -1930,7 +1932,7 @@ end
 
 struct App
   audit: Audit
-  pool: Web.JobPool(JobReq)
+  pool: JobPool.JobPool(JobReq)
 end
 
 fn sup_worker_loop(inbox: Mailbox(Unit), audit: Audit) : Unit
@@ -1956,7 +1958,7 @@ fn main(http: HttpServer, procs: Processes, clock: Clock, env: Env, audit: Audit
     Some(s): s.to_int or 0
     None: 0
   end
-  pool = Web.job_pool_start[JobReq, (Audit, Clock)](
+  pool = JobPool.start[JobReq, (Audit, Clock)](
     procs,
     (audit, clock),
     4,
@@ -1990,7 +1992,7 @@ fn main(http: HttpServer, procs: Processes, clock: Clock, env: Env, audit: Audit
   end).get("/enqueue", fn(a, w)
     id = Web.query_text(w, "id").ok or "0"
     slow = (Web.query_text(w, "slow").ok or "0") == "1"
-    case Web.job_pool_enqueue(a.pool, JobReq(id: id, slow: slow))
+    case JobPool.enqueue(a.pool, JobReq(id: id, slow: slow))
       Ok(_): HttpServer.text(200, "queued:{version}:#{{id}}")
       Error(_): HttpServer.text(503, "queue-closed")
     end
@@ -2192,15 +2194,16 @@ fn live_mo_serve_jit_three_generations_job_pool_and_supervisor_without_force_pur
 }
 
 fn pubsub_schema_change_program(version: &str, event_decl: &str, start_broker: bool) -> String {
+    let pubsub_use = if start_broker { "use PubSub\n" } else { "" };
     let broker_stmt = if start_broker {
-        "  _ = Web.pubsub_start[Event](procs) or stop \"pubsub\"\n"
+        "  _ = PubSub.start[Event](procs) or stop \"pubsub\"\n"
     } else {
         ""
     };
     format!(
         r##"module Main
 use HttpServer
-use Web
+{pubsub_use}use Web
 
 {event_decl}
 
@@ -2331,16 +2334,17 @@ fn vopr_sim_code_swaps_keeps_http_supervisor_and_job_pool_alive() -> TestResult<
         &prog,
         r##"module Main
 use HttpServer
+use JobPool
 use Web
 use Process
 use Supervisor
 
-test "HttpServer, Supervisor, and Web.JobPool ignore single-generation simulated CodeSwap"
+test "HttpServer, Supervisor, and JobPool ignore single-generation simulated CodeSwap"
   procs = Processes.simulated(11)
   http = HttpServer.fake()
 
   (done_pid, done_mb) = Processes.open_mailbox[Int](procs, 16) or stop "done"
-  pool = Web.job_pool_start[Int, Pid(Int)](
+  pool = JobPool.start[Int, Pid(Int)](
     procs,
     done_pid,
     2,
@@ -2395,7 +2399,7 @@ test "HttpServer, Supervisor, and Web.JobPool ignore single-generation simulated
     stop "start"
 
   for i in 1..6
-    assert Web.job_pool_enqueue(pool, i) == Ok(Unit)
+    assert JobPool.enqueue(pool, i) == Ok(Unit)
     (st, _, reader) = http.open_fake(port, "GET", "/ok", [], [], "".bytes, 2.seconds) or stop "http"
     assert st == 200
     body = HttpServer.read_all_chunks(reader, 2.seconds) or stop "body"
@@ -2403,7 +2407,7 @@ test "HttpServer, Supervisor, and Web.JobPool ignore single-generation simulated
     assert procs.alive?(sup.id)
   end
 
-  assert Web.job_pool_drain(procs, pool, 5.seconds)
+  assert JobPool.drain(procs, pool, 5.seconds)
   var got: List(Int) = []
   for _ in 1..6
     got = got.append(done_mb.receive(1.second) or stop "job result")
@@ -2412,7 +2416,7 @@ test "HttpServer, Supervisor, and Web.JobPool ignore single-generation simulated
 
   assert HttpServer.shutdown(procs, srv, 2.seconds)
   assert procs.stop_process(sup.id, 2.seconds) is Ok(_)
-  Web.job_pool_stop(procs, pool)
+  JobPool.shutdown(procs, pool)
   done_mb.close
 end
 "##,

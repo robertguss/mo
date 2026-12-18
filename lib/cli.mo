@@ -141,6 +141,46 @@ fn help(spec: Spec) : Text
   render_help(spec, spec.name)
 end
 
+fn parse_double_dash_round_trip(rest: List(Text)) : Bool
+  promise "arguments after double-dash are always preserved verbatim as positionals"
+    result
+  end
+
+  app = spec("demo", "Demo").flag("verbose", Some('v'), "Verbose").option(
+    "out",
+    Some('o'),
+    "FILE",
+    "Output"
+  )
+  case parse(app, ["--"].concat(rest))
+    Ok(Arguments(parsed)): parsed.positionals == rest and
+      parsed.flags.empty? and
+      parsed.options.empty?
+    Ok(Help(_)) | Error(_): false
+  end
+end
+
+fn parse_option_value_round_trip(val: Text) : Bool
+  promise "inline and separate option forms both preserve arbitrary option values"
+    result
+  end
+
+  app = spec("demo", "Demo").option("out", Some('o'), "FILE", "Output")
+  inline_ok = case parse(app, ["--out=#{val}"])
+    Ok(Arguments(parsed)): parsed.value("out") == Some(val)
+    Ok(Help(_)) | Error(_): false
+  end
+  sep_ok = if val == "--"
+    parse(app, ["--out", val]) == Error(MissingValue("--out"))
+  else
+    case parse(app, ["--out", val])
+      Ok(Arguments(parsed)): parsed.value("out") == Some(val)
+      Ok(Help(_)) | Error(_): false
+    end
+  end
+  inline_ok and sep_ok
+end
+
 fn render_help(spec: Spec, invocation: Text) : Text
   subcommand = if spec.commands.empty?: "" else: " [COMMAND]"
   var lines = ["Usage: #{invocation} [OPTIONS]#{subcommand} [ARGS...]"]

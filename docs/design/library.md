@@ -993,7 +993,19 @@ opt-in and happens after parsing a complete response.
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
-| `new`, `route`, `get`, `post`, `put`, `patch`, `delete`, `get_json`, `post_json`, `post_json_status`, `put_json`, `patch_json`, `delete_json`, `ws`, `sse`, `scope`, `wrap`, `cors`, `static_dir`, `static_response`, `openapi_spec`, `openapi_docs_html`, `with_openapi`, `handle`, `serve`, `start`, `domain_error`, `json_result`, `map_errors`, `pubsub_start`, `job_pool_start` | Mo | `lib/web.mo` | Pure-Mo HTTP router, middleware, OpenAPI 3.1 generator, static files, pub/sub, and bounded job pool |
+| `new`, `route`, `get`, `post`, `put`, `patch`, `delete`, `get_json`, `post_json`, `post_json_status`, `put_json`, `patch_json`, `delete_json`, `ws`, `sse`, `scope`, `wrap`, `cors`, `static_dir`, `static_response`, `openapi_spec`, `openapi_docs_html`, `with_openapi`, `handle`, `serve`, `start`, `domain_error`, `json_result`, `map_errors` | Mo | `lib/web.mo` | Pure-Mo HTTP router, middleware, OpenAPI 3.1 generator, and static files |
+
+## PubSub
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `start`, `child_spec`, `subscribe`, `unsubscribe`, `publish`, `subscriber_count`, `shutdown` | Mo | `lib/pub-sub.mo` | Pure-Mo map-indexed process pub/sub broker with monitor-based pruning and live code-swap handoff |
+
+## JobPool
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `start`, `enqueue`, `drain`, `shutdown` | Mo | `lib/job-pool.mo` | Pure-Mo bounded supervised ephemeral worker pool |
 
 ## Mcp
 

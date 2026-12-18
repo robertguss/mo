@@ -19,6 +19,7 @@ query_param,
 query_params,
 percent_encode,
 percent_decode,
+percent_decode_form,
 encode_query,
 decode_query
 use BytesBuilder
@@ -46,7 +47,12 @@ struct Reference
   fragment: Option(Text)
 end
 
-subdelims = "!$&'()*+,;="
+enum ComponentKind
+  Host
+  Userinfo
+  Path
+  QueryOrFragment
+end
 
 fn round_trip_http_url(port: Int, segment: List(Char), qval: List(Char)) : Option(Url)
   promise "any constructed HTTP URL parses and formats back to an identical URL"
@@ -128,7 +134,7 @@ fn render_authority(parts: Authority) : Text
 end
 
 fn with_path(url: Url, path: Text) : Option(Url)
-  return None if not component?(path, "#{subdelims}:@/")
+  return None if not component?(path, Path)
   if url.authority.some?
     return None if not path.empty? and not path.starts_with?("/")
   else
@@ -140,7 +146,7 @@ fn with_path(url: Url, path: Text) : Option(Url)
 end
 
 fn with_query(url: Url, query: Option(Text)) : Option(Url)
-  return None if not (query.map(fn(q) component?(q, "#{subdelims}:@/?") end) or true)
+  return None if not (query.map(fn(q) component?(q, QueryOrFragment) end) or true)
   var next = url
   next.query = query
   Some(next)
@@ -190,29 +196,38 @@ fn merge_path(base: Url, suffix: Text) : Text
 end
 
 fn normalized_path(path: Text) : Text
-  var input = path
-  var pieces = []
-  while not input.empty?
-    if input.starts_with?("../")
-      input = input.slice(3, input.char_count)
-    else if input.starts_with?("./")
-      input = input.slice(2, input.char_count)
-    else if input.starts_with?("/./")
-      input = input.slice(2, input.char_count)
-    else if input == "/."
-      input = "/"
-    else if input.starts_with?("/../") or input == "/.."
-      input = if input == "/..": "/" else: input.slice(3, input.char_count)
-      pieces = pieces.pop_last.1
-    else if input == "." or input == ".."
-      input = ""
+  promise "normalizing an already normalized path is idempotent"
+    normalized_path(result) == result
+  end
+
+  return "" if path.empty?
+  segs = path.split("/")
+  n = segs.size
+  var pieces: List(Text) = []
+  var had_slash = path.starts_with?("/")
+  var i = if had_slash: 1 else: 0
+  while i < n
+    seg = segs.get(i) or ""
+    if not had_slash
+      if seg != "." and seg != ".."
+        pieces = pieces.append(seg)
+        had_slash = true
+      end
     else
-      remaining = input.drop_prefix("/") or input
-      segment = remaining.split_once("/").map(fn(part) part.0 end) or remaining
-      length = segment.char_count + (if input.starts_with?("/"): 1 else: 0)
-      pieces = pieces.append(input.slice(0, length))
-      input = input.slice(length, input.char_count)
+      if seg == "."
+        if i == n - 1
+          pieces = pieces.append("/")
+        end
+      else if seg == ".."
+        pieces = pieces.pop_last.1
+        if i == n - 1
+          pieces = pieces.append("/")
+        end
+      else
+        pieces = pieces.append("/#{seg}")
+      end
     end
+    i += 1
   end
   pieces.join("")
 end
@@ -220,8 +235,8 @@ end
 fn reference(text: Text) : Option(Reference)
   (left, fragment) = separate(text, "#")
   (hier, query) = separate(left, "?")
-  return None if not (query.map(fn(q) component?(q, "#{subdelims}:@/?") end) or true)
-  return None if not (fragment.map(fn(f) component?(f, "#{subdelims}:@/?") end) or true)
+  return None if not (query.map(fn(q) component?(q, QueryOrFragment) end) or true)
+  return None if not (fragment.map(fn(f) component?(f, QueryOrFragment) end) or true)
   (scheme, rest) = case hier.split_once(":")
     Some((name, body)) if not name.contains?("/"):
       return None if not scheme?(name)
@@ -237,7 +252,7 @@ fn reference(text: Text) : Option(Reference)
       (Some(try parse_authority(name)), path)
     None: (None, rest)
   end
-  return None if not component?(path, "#{subdelims}:@/")
+  return None if not component?(path, Path)
   Some(
     Reference(scheme: scheme, authority: authority, path: path, query: query, fragment: fragment)
   )
@@ -250,16 +265,35 @@ fn separate(text: Text, separator: Text) : (Text, Option(Text))
   end
 end
 
+fn ascii_letter_byte?(b: Int) : Bool
+  (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+end
+
+fn ascii_digit_byte?(b: Int) : Bool
+  b >= 48 and b <= 57
+end
+
 fn scheme?(name: Text) : Bool
-  chars = name.chars
-  (chars.first.map(fn(c) c.ascii_letter? end) or false) and
-    chars.drop(1).all?(fn(c) c.ascii_letter? or c.ascii_digit? or ['+', '-', '.'].contains?(c) end)
+  data = name.bytes
+  n = data.size
+  return false if n == 0
+  first = (data.get(0) or b'\0').to_int
+  return false if not ascii_letter_byte?(first)
+  var i = 1
+  while i < n
+    b = (data.get(i) or b'\0').to_int
+    if not ascii_letter_byte?(b) and not ascii_digit_byte?(b) and b != 43 and b != 45 and b != 46
+      return false
+    end
+    i += 1
+  end
+  true
 end
 
 fn parse_authority(text: Text) : Option(Authority)
   (user, server) = case text.split_once("@")
     Some((user, host)):
-      return None if not component?(user, "#{subdelims}:")
+      return None if not component?(user, Userinfo)
       (Some(user), host)
     None: (None, text)
   end
@@ -272,12 +306,19 @@ fn parse_authority(text: Text) : Option(Authority)
     return Some(Authority(userinfo: user, host: address, literal?: true, port: port))
   end
   (host, port) = separate(server, ":")
-  return None if not component?(host, subdelims) or not (port.map(decimal_digits?) or true)
+  return None if not component?(host, Host) or not (port.map(decimal_digits?) or true)
   Some(Authority(userinfo: user, host: host, literal?: false, port: port))
 end
 
 fn decimal_digits?(text: Text) : Bool
-  text.chars.all?(fn(c) c.ascii_digit? end)
+  data = text.bytes
+  var i = 0
+  while i < data.size
+    b = (data.get(i) or b'\0').to_int
+    return false if not ascii_digit_byte?(b)
+    i += 1
+  end
+  true
 end
 
 fn ipv4?(text: Text) : Bool
@@ -289,6 +330,17 @@ fn ipv4?(text: Text) : Bool
     return false if piece.empty? or piece.byte_count > 3 or not decimal_digits?(piece)
     return false if piece.byte_count > 1 and piece.starts_with?("0")
     return false if (piece.to_int or 256) > 255
+  end
+  true
+end
+
+fn hex_bytes?(text: Text) : Bool
+  data = text.bytes
+  var i = 0
+  while i < data.size
+    b = (data.get(i) or b'\0').to_int
+    return false if not hex_byte?(b)
+    i += 1
   end
   true
 end
@@ -307,7 +359,7 @@ fn ipv6?(text: Text) : Bool
       count += 2
     else
       return false if group.empty? or group.byte_count > 4
-      return false if not group.chars.all?(fn(c) hex?(c) end)
+      return false if not hex_bytes?(group)
       count += 1
     end
   end
@@ -316,33 +368,76 @@ end
 
 fn ipvfuture?(text: Text) : Bool
   case text.ascii_lowercase.drop_prefix("v").and_then(fn(rest) rest.split_once(".") end)
-    Some((version, body)): not version.empty? and
-      version.chars.all?(hex?) and
-      not body.empty? and
-      body.chars.all?(fn(c) unreserved?(c) or "#{subdelims}:".contains?(c.to_text) end)
+    Some((version, body)):
+      return false if version.empty? or body.empty? or not hex_bytes?(version)
+      data = body.bytes
+      var i = 0
+      while i < data.size
+        b = (data.get(i) or b'\0').to_int
+        return false if not unreserved_byte?(b) and not subdelim_byte?(b) and b != 58
+        i += 1
+      end
+      true
     None: false
   end
 end
 
-fn unreserved?(c: Char) : Bool
-  c.ascii_letter? or c.ascii_digit? or ['-', '.', '_', '~'].contains?(c)
+fn unreserved_byte?(b: Int) : Bool
+  ascii_letter_byte?(b) or ascii_digit_byte?(b) or b == 45 or b == 46 or b == 95 or b == 126
 end
 
-fn hex?(c: Char) : Bool
-  c.ascii_digit? or (c.ascii_lowercase >= 'a' and c.ascii_lowercase <= 'f')
+fn subdelim_byte?(b: Int) : Bool
+  b == 33 or b == 36 or b == 38 or (b >= 39 and b <= 44) or b == 59 or b == 61
 end
 
-fn component?(text: Text, extra: Text) : Bool
-  chars = text.chars
+fn hex_byte?(b: Int) : Bool
+  (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+end
+
+fn hex_nibble(b: Int) : Option(Int)
+  if b >= 48 and b <= 57
+    Some(b - 48)
+  else if b >= 65 and b <= 70
+    Some(b - 55)
+  else if b >= 97 and b <= 102
+    Some(b - 87)
+  else
+    None
+  end
+end
+
+fn hex_digit_byte(n: Int) : Byte
+  if n < 10
+    (48 + n).to_byte or b'0'
+  else
+    (55 + n).to_byte or b'A'
+  end
+end
+
+fn component_extra_byte?(b: Int, kind: ComponentKind) : Bool
+  return true if subdelim_byte?(b)
+  case kind
+    Host: false
+    Userinfo: b == 58
+    Path: b == 58 or b == 64 or b == 47
+    QueryOrFragment: b == 58 or b == 64 or b == 47 or b == 63
+  end
+end
+
+fn component?(text: Text, kind: ComponentKind) : Bool
+  data = text.bytes
+  n = data.size
   var i = 0
-  while i < chars.size
-    c = chars.get(i) or stop "URI character index"
-    if c == '%'
-      return false if not (chars.get(i + 1).map(hex?) or false)
-      return false if not (chars.get(i + 2).map(hex?) or false)
+  while i < n
+    b = (data.get(i) or b'\0').to_int
+    if b == 37
+      return false if i + 2 >= n
+      b1 = (data.get(i + 1) or b'\0').to_int
+      b2 = (data.get(i + 2) or b'\0').to_int
+      return false if not hex_byte?(b1) or not hex_byte?(b2)
       i += 3
     else
-      return false if not unreserved?(c) and not extra.contains?(c.to_text)
+      return false if not unreserved_byte?(b) and not component_extra_byte?(b, kind)
       i += 1
     end
   end
@@ -356,27 +451,33 @@ fn percent_encode(text: Text) : Text
 
   var out = BytesBuilder.new()
   data = text.bytes
-  for i in 0..data.size
+  n = data.size
+  var i = 0
+  while i < n
     b = data.get(i) or stop "URI encoding byte index"
-    if (b.to_int.to_char.map(unreserved?) or false)
+    v = b.to_int
+    if unreserved_byte?(v)
       out = out.push_byte(b)
     else
-      out = out.push_byte(b'%').push_text(Bytes.from_list([b]).to_hex.ascii_uppercase)
+      out = out.push_byte(b'%').push_byte(hex_digit_byte(v / 16)).push_byte(hex_digit_byte(v % 16))
     end
+    i += 1
   end
   out.build.decode_utf8 or stop "URI encoder emits ASCII"
 end
 
 fn percent_decode(text: Text) : Option(Text)
   data = text.bytes
+  n = data.size
   var out = BytesBuilder.new()
   var i = 0
-  while i < data.size
+  while i < n
     b = try data.get(i)
     if b == b'%'
-      pair = try data.slice(i + 1, i + 3).decode_utf8
-      return None if pair.byte_count != 2
-      out = out.push_bytes(try Bytes.from_hex(pair))
+      return None if i + 2 >= n
+      hi = try hex_nibble((try data.get(i + 1)).to_int)
+      lo = try hex_nibble((try data.get(i + 2)).to_int)
+      out = out.push_byte((hi * 16 + lo).to_byte or b'\0')
       i += 3
     else
       out = out.push_byte(b)
@@ -384,6 +485,10 @@ fn percent_decode(text: Text) : Option(Text)
     end
   end
   out.build.decode_utf8
+end
+
+fn percent_decode_form(text: Text) : Option(Text)
+  percent_decode(text.replace("+", " "))
 end
 
 fn encode_query(pairs: List((Text, Text))) : Text
@@ -438,6 +543,11 @@ test "RFC reference resolution preserves the path, empty query, and fragment rul
   assert base.resolve("g?y/../x").map(to_text) == Some("http://a/b/c/g?y/../x")
   assert base.resolve("g#s/../x").map(to_text) == Some("http://a/b/c/g#s/../x")
   assert base.resolve("../..").map(to_text) == Some("http://a/")
+  assert normalized_path("/a/b/c/./../../g") == "/a/g"
+  assert normalized_path("mid/content=5/../6") == "mid/6"
+  assert normalized_path("/a/b/.") == "/a/b/"
+  assert normalized_path("/a/b/..") == "/a/"
+  assert normalized_path("../a") == "a"
 end
 
 test "percent encoding preserves UTF-8 and query order"
@@ -446,4 +556,5 @@ test "percent encoding preserves UTF-8 and query order"
   assert decode_query(encode_query(pairs)) == Some(pairs)
   assert percent_decode("%C3") == None
   assert percent_decode("%2") == None
+  assert percent_decode_form("hello+world%2B1") == Some("hello world+1")
 end

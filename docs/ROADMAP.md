@@ -16,8 +16,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 
 ## Current Position
 
-- **Active Phase:** Phase 3 — Honest JIT Tiering, Stdlib Performance & Verification Quality (Phase 2 merged `#495`–`#498`; Phase 3 plan & Governance Gates `#2`/`#3` approved; PR 3.1 / Roadmap 3.1 ready for review)
-- **Next Required Action:** Review and merge PR 3.1 (tiered/shared Cranelift JIT & bounded RSS), then proceed to PR 3.2 (Roadmap 3.2 — stdlib hot paths, `lib/web.mo` split & Brick bar).
+- **Active Phase:** Phase 3 — Honest JIT Tiering, Stdlib Performance & Verification Quality (Phase 2 merged `#495`–`#498`; PR 3.1 merged `#499`; PR 3.2 / Roadmap 3.2 ready for review)
+- **Next Required Action:** Review and merge PR 3.2 (stdlib hot paths, `lib/web.mo` split & Brick bar), then proceed to PR 3.3 (Roadmap 3.3a — `mo diff`, `mo statechart`, `mo test --receipt`, `mo lsp`, `mo deps`).
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -212,12 +212,16 @@ Fix real-world performance cliffs, stdlib algorithmic bugs, and shallow verifica
     `run_loop_fast`, cross-batch `Linkage::Import` native calls, eager API retained for `mo-fe`
     differential checks); added direct `mo-jit` unit tests, lazy+OSR parity tests, shared-handle
     tests, and a 10-push JIT RSS soak test.
-- [ ] **3.2 Stdlib Hot-Path, Splitting & Brick Bar (`DF-004`)**
-  - Rewrite `lib/url.mo` and `lib/web.mo` (`escape_html`, pre-split routes, `Crypto.sha256` ETags,
-    `Map`-indexed `PubSub`) off O(n²) loops; delete `lib/http-server.mo`'s duplicate UTF-8
-    `percent_decode`; split 2,315-line `lib/web.mo` into `web.mo`, `pubsub.mo`, and `job-pool.mo`;
-    add missing `promise` suites (`http`, `http-server`, `websocket`, `mcp`, `cli`, `path`) and
-    differential tests (`list`).
+- [x] **3.2 Stdlib Hot-Path, Splitting & Brick Bar (`DF-004`)**
+  - Rewrote `lib/url.mo` (O(n) RFC 3986 path normalization, `BytesBuilder` percent encode/decode,
+    byte-level validators, exposed `Url.percent_decode_form`), deleted `lib/http-server.mo`'s
+    duplicate UTF-8 `percent_decode` and migrated callers to `Url`; split 2,315-line `lib/web.mo`
+    into `lib/web.mo`, `lib/pub-sub.mo` (`Map`-indexed `by_topic`/`by_monitor` with `Process.swap`
+    handoff), and `lib/job-pool.mo` (dropping unused `JobPoolCmd`); optimized `lib/web.mo`
+    (`escape_html`, pre-split `List(RouteSegment)` routing, `Crypto.sha256` ETags); added
+    `promise` suites (`http`, `http-server`, `websocket`, `mcp`, `cli`, `path`, `web`), seeded
+    differential reference-model tests (`list`), and `Cli`/`Path`/`Web` fuzzing in
+    `stdlib_fuzz_tests.rs`.
 - [ ] **3.3 Upgrade `mo diff`, `mo statechart`, `mo lsp`, `mo deps` & Benchmarks**
   - Fix `mo diff` (AST/Core comparison, fail-closed `forbids` splice, test-body assertion checks),
     `mo statechart` (feed harvested state scalars into structs, include `now_us` in `seen_states`),

@@ -29,7 +29,6 @@ with_json,
 with_text,
 with_bytes,
 bearer_token,
-percent_decode,
 parse_query_string,
 response,
 text,
@@ -51,6 +50,7 @@ body_json,
 ok?
 use Json
 use Process
+use Url
 
 struct TlsConfig
   cert_pem: Bytes
@@ -256,80 +256,6 @@ fn read_all_chunks(reader: HttpServer.BodyReader, timeout: Duration) : Result(
   Ok(Bytes.join(parts))
 end
 
-fn hex_nibble(b: Int) : Option(Int)
-  if b >= 48 and b <= 57
-    Some(b - 48)
-  else if b >= 65 and b <= 70
-    Some(b - 55)
-  else if b >= 97 and b <= 102
-    Some(b - 87)
-  else
-    None
-  end
-end
-
-fn percent_decode(raw: Text, plus_space?: Bool) : Option(Text)
-  src = raw.bytes
-  n = src.size
-  var decoded = []
-  var i = 0
-  while i < n
-    b = (try src.get(i)).to_int
-    if b == 37
-      return None if i + 2 >= n
-      hi = try hex_nibble((try src.get(i + 1)).to_int)
-      lo = try hex_nibble((try src.get(i + 2)).to_int)
-      decoded = decoded.append(hi * 16 + lo)
-      i += 3
-    else if plus_space? and b == 43
-      decoded = decoded.append(32)
-      i += 1
-    else
-      decoded = decoded.append(b)
-      i += 1
-    end
-  end
-  m = decoded.size
-  var chars = []
-  var at = 0
-  while at < m
-    b0 = try decoded.get(at)
-    if b0 < 128
-      chars = chars.append(try b0.to_char)
-      at += 1
-    else if b0 >= 194 and b0 <= 223
-      return None if at + 1 >= m
-      b1 = try decoded.get(at + 1)
-      return None if b1 < 128 or b1 > 191
-      cp = (b0 - 192) * 64 + (b1 - 128)
-      chars = chars.append(try cp.to_char)
-      at += 2
-    else if b0 >= 224 and b0 <= 239
-      return None if at + 2 >= m
-      b1 = try decoded.get(at + 1)
-      b2 = try decoded.get(at + 2)
-      return None if b1 < 128 or b1 > 191 or b2 < 128 or b2 > 191
-      cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
-      return None if cp < 2048
-      chars = chars.append(try cp.to_char)
-      at += 3
-    else if b0 >= 240 and b0 <= 244
-      return None if at + 3 >= m
-      b1 = try decoded.get(at + 1)
-      b2 = try decoded.get(at + 2)
-      b3 = try decoded.get(at + 3)
-      return None if b1 < 128 or b1 > 191 or b2 < 128 or b2 > 191 or b3 < 128 or b3 > 191
-      cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
-      return None if cp < 65536
-      chars = chars.append(try cp.to_char)
-      at += 4
-    else
-      return None
-    end
-  end
-  Some(Text.from_chars(chars))
-end
-
 fn parse_query_string(raw: Text) : List((Text, Text))
   return [] if raw.empty?
   var out = []
@@ -338,8 +264,8 @@ fn parse_query_string(raw: Text) : List((Text, Text))
     pieces = part.split("=")
     k_raw = pieces.first or ""
     v_raw = if pieces.size > 1: pieces.drop(1).join("=") else: ""
-    k = percent_decode(k_raw, true) or k_raw
-    v = percent_decode(v_raw, true) or v_raw
+    k = Url.percent_decode_form(k_raw) or k_raw
+    v = Url.percent_decode_form(v_raw) or v_raw
     out = out.append((k, v))
   end
   out
@@ -497,10 +423,18 @@ fn no_content() : Response
 end
 
 fn sanitize_sse_line(raw: Text) : Text
+  promise "sanitized SSE header lines contain no CR or LF"
+    not result.contains?("\r") and not result.contains?("\n")
+  end
+
   raw.replace("\r", "").replace("\n", "")
 end
 
 fn format_sse_event(ev: SseEvent) : Text
+  promise "formatted SSE frames end with a double newline and contain no CR"
+    result.ends_with?("\n\n") and not result.contains?("\r")
+  end
+
   head_event = case ev.event
     Some(name):
       clean = sanitize_sse_line(name).trim
@@ -546,6 +480,29 @@ end
 
 fn ok?(resp: Response) : Bool
   200 <= resp.status and resp.status < 300
+end
+
+fn query_string_round_trip(pairs: List((Text, Text))) : Bool
+  promise "parse_query_string decodes Url.encode_query pairs back losslessly"
+    result
+  end
+
+  encoded = Url.encode_query(pairs)
+  parse_query_string(encoded) == pairs
+end
+
+fn bearer_token_round_trip(token: Text) : Bool
+  promise "with_bearer and bearer_token round-trip non-empty trimmed tokens"
+    result
+  end
+
+  trimmed = token.trim
+  req = with_bearer(get("/"), token)
+  if trimmed.empty?
+    bearer_token(req) == None
+  else
+    bearer_token(req) == Some(trimmed)
+  end
 end
 
 fn header(req: Request, name: Text) : Option(Text)

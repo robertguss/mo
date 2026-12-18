@@ -45,10 +45,20 @@ fn render(rooted: Bool, parts: List(Text)) : Text
 end
 
 fn normalize(path: Text) : Text
+  promise "normalize is idempotent and preserves rootedness"
+    normalize(result) == result and
+      result.absolute? == path.absolute? and
+      not result.contains?("//")
+  end
+
   render(absolute?(path), parts(path))
 end
 
 fn join(path: Text, child: Text) : Text
+  promise "joining an absolute child yields the normalized child"
+    not child.absolute? or result == normalize(child)
+  end
+
   if child.absolute? or path.empty?
     normalize(child)
   else
@@ -106,7 +116,26 @@ fn relative_to(path: Text, base: Text) : Option(Text)
 end
 
 fn safe_relative?(path: Text) : Bool
+  promise "safe relative paths never start with root, NUL, or parent escape"
+    not result or (
+      not path.absolute? and not path.contains?("\u{0}") and not normalize(path).starts_with?("..")
+    )
+  end
+
   not path.absolute? and not path.contains?("\u{0}") and parts(path).first != Some("..")
+end
+
+fn relative_round_trip(a: Text, b: Text) : Bool
+  promise "relative_to between absolute paths round-trips through join"
+    result
+  end
+
+  abs_target = "/#{a}"
+  abs_base = "/#{b}"
+  case relative_to(abs_target, abs_base)
+    Some(rel): join(abs_base, rel) == normalize(abs_target)
+    None: false
+  end
 end
 
 test "POSIX lexical paths keep roots and refuse relative escapes"

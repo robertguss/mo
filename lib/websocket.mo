@@ -82,6 +82,15 @@ fn with_headers(network: Network, url: Text, headers: List((Text, Text)), within
 end
 
 fn allowed?(name: Text, value: Text) : Bool
+  promise "allowed headers never permit reserved handshake names or CRLF control characters"
+    not result or (
+      not name.empty? and
+        not name.ascii_lowercase.starts_with?("sec-websocket-") and
+        not value.contains?("\r") and
+        not value.contains?("\n")
+    )
+  end
+
   lower = name.ascii_lowercase
   if name.empty? or
     ["host", "connection", "upgrade", "transfer-encoding", "content-length"].contains?(lower)
@@ -93,6 +102,16 @@ fn allowed?(name: Text, value: Text) : Bool
       "!#$%&'*+-.^_\u{60}|~".chars.contains?(c)
   end) and
     value.chars.all?(fn(c) c.code >= 32 and c.code != 127 end)
+end
+
+fn rejects_reserved_and_crlf_headers(suffix: Text, value: Text) : Bool
+  promise "reserved Sec-WebSocket headers and CRLF-injected values are always rejected"
+    result
+  end
+
+  not allowed?("Sec-WebSocket-#{suffix}", value) and
+    not allowed?("X-Custom", "#{value}\r\nInjected: 1") and
+    not allowed?("Host", value)
 end
 
 fn handshake(conn: Connection, accept: Text) : Result(Bytes, WebSocketError)
@@ -152,12 +171,26 @@ fn ping(socket: Socket, bytes: Bytes) : Result(Unit, WebSocketError)
   send_frame(socket, Connection.WsPing(bytes))
 end
 
-fn close(socket: Socket, code: Int) : Result(Unit, WebSocketError)
+fn valid_close_code?(code: Int) : Bool
+  promise "valid close codes obey RFC 6455 status ranges"
+    not result or (
+      code >= 1000 and
+        code < 5000 and
+        not [1004, 1005, 1006, 1015].contains?(code) and (code <= 1014 or code >= 3000)
+    )
+  end
+
   if code < 1000 or
     code >= 5000 or
     [1004, 1005, 1006, 1015].contains?(code) or (code > 1014 and code < 3000)
-    return Error(InvalidFrame)
+    false
+  else
+    true
   end
+end
+
+fn close(socket: Socket, code: Int) : Result(Unit, WebSocketError)
+  return Error(InvalidFrame) if not valid_close_code?(code)
   send_frame(
     socket,
     Connection.WsClose(Bytes.from_list([(code / 256).to_byte or 0, (code % 256).to_byte or 0]))

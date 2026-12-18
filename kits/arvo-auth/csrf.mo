@@ -4,6 +4,7 @@ use HttpServer
 use Cookie
 use Session
 use Crypto
+use Url
 
 cookie_name = "XSRF-TOKEN"
 header_name = "X-XSRF-TOKEN"
@@ -31,7 +32,7 @@ fn verify(req: HttpServer.Request, session: Session.Session) : Bool
     Some(v): v.trim
     None: return false
   end
-  decoded = HttpServer.percent_decode(raw, false) or raw
+  decoded = Url.percent_decode(raw) or raw
   verify_token(decoded, session)
 end
 

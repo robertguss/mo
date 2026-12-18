@@ -3,9 +3,6 @@ expose Context(..),
 ParamError(..),
 RouteDoc(..),
 Router,
-PubSubCmd(..),
-JobPool,
-JobPoolCmd(..),
 new,
 route,
 get,
@@ -49,22 +46,11 @@ map_errors,
 domain_error,
 decode_json_body,
 body_decode_error,
-param_error_response,
-pubsub_start,
-pubsub_child_spec,
-pubsub_subscribe,
-pubsub_unsubscribe,
-pubsub_publish,
-pubsub_subscriber_count,
-pubsub_stop,
-job_pool_start,
-job_pool_enqueue,
-job_pool_drain,
-job_pool_stop
+param_error_response
+use Crypto
 use HttpServer
 use Json
-use Process
-use Supervisor
+use Url
 
 struct Context
   request: HttpServer.Request
@@ -87,20 +73,29 @@ struct RouteDoc
   success_status: Int
 end
 
+enum RouteSegment
+  Literal(Text)
+  Param(Text)
+  Wildcard(Text)
+end
+
 struct RouteEntry(C)
   method: Text
   path: Text
+  segments: List(RouteSegment)
   handler: fn(C, Context) : HttpServer.Response
 end
 
 struct WsRoute(C)
   path: Text
+  segments: List(RouteSegment)
   middlewares: List(fn(C, Context, fn(C, Context) : HttpServer.Response) : HttpServer.Response)
   handler: fn(C, Context, HttpServer.WebSocket) : Unit
 end
 
 struct SseRoute(C)
   path: Text
+  segments: List(RouteSegment)
   middlewares: List(fn(C, Context, fn(C, Context) : HttpServer.Response) : HttpServer.Response)
   handler: fn(C, Context, HttpServer.SseStream) : Unit
 end
@@ -133,14 +128,22 @@ fn new[C]() : Router(C)
 end
 
 fn normalize_path(path: Text) : Text
-  trimmed = path.trim
-  return "/" if trimmed.empty? or trimmed == "/"
-  with_slash = if trimmed.starts_with?("/"): trimmed else: "/#{trimmed}"
-  if with_slash.byte_count > 1 and with_slash.ends_with?("/")
-    with_slash.drop_suffix("/") or with_slash
-  else
-    with_slash
+  promise "normalized paths start with a slash and normalize idempotently"
+    result.starts_with?("/") and normalize_path(result) == result
   end
+
+  var out = path.trim
+  return "/" if out.empty?
+  if not out.starts_with?("/")
+    out = "/#{out}"
+  end
+  while out.byte_count > 1 and out.ends_with?("/")
+    out = (out.drop_suffix("/") or break).trim
+    if not out.starts_with?("/")
+      out = "/#{out}"
+    end
+  end
+  out
 end
 
 fn join_scope_path(prefix: Text, path: Text) : Text
@@ -161,9 +164,15 @@ fn route[C](
   path: Text,
   handler: fn(C, Context) : HttpServer.Response
 ) : Router(C)
+  norm = normalize_path(path)
   var next = router
   next.routes = router.routes.append(
-    RouteEntry(method: method.ascii_uppercase, path: normalize_path(path), handler: handler)
+    RouteEntry(
+      method: method.ascii_uppercase,
+      path: norm,
+      segments: compile_segments(norm),
+      handler: handler
+    )
   )
   next
 end
@@ -195,9 +204,10 @@ end
 fn ws[C](router: Router(C), path: Text, handler: fn(C, Context, HttpServer.WebSocket) : Unit) : Router(
   C
 )
+  norm = normalize_path(path)
   var next = router
   next.ws_routes = router.ws_routes.append(
-    WsRoute(path: normalize_path(path), middlewares: [], handler: handler)
+    WsRoute(path: norm, segments: compile_segments(norm), middlewares: [], handler: handler)
   )
   next
 end
@@ -205,9 +215,10 @@ end
 fn sse[C](router: Router(C), path: Text, handler: fn(C, Context, HttpServer.SseStream) : Unit) : Router(
   C
 )
+  norm = normalize_path(path)
   var next = router
   next.sse_routes = router.sse_routes.append(
-    SseRoute(path: normalize_path(path), middlewares: [], handler: handler)
+    SseRoute(path: norm, segments: compile_segments(norm), middlewares: [], handler: handler)
   )
   next
 end
@@ -253,6 +264,7 @@ end
 fn scope[C](router: Router(C), prefix: Text, sub: Router(C)) : Router(C)
   var next = router
   norm_prefix = normalize_path(prefix)
+  prefix_segs = compile_segments(norm_prefix)
   if not sub.middlewares.empty?
     next.scopes = next.scopes.append(ScopeEntry(prefix: norm_prefix, middlewares: sub.middlewares))
   end
@@ -270,6 +282,7 @@ fn scope[C](router: Router(C), prefix: Text, sub: Router(C)) : Router(C)
       RouteEntry(
         method: entry.method,
         path: join_scope_path(norm_prefix, entry.path),
+        segments: prefix_segs.concat(entry.segments),
         handler: wrapped
       )
     )
@@ -278,6 +291,7 @@ fn scope[C](router: Router(C), prefix: Text, sub: Router(C)) : Router(C)
     next.ws_routes = next.ws_routes.append(
       WsRoute(
         path: join_scope_path(norm_prefix, w.path),
+        segments: prefix_segs.concat(w.segments),
         middlewares: sub.middlewares.concat(w.middlewares),
         handler: w.handler
       )
@@ -287,6 +301,7 @@ fn scope[C](router: Router(C), prefix: Text, sub: Router(C)) : Router(C)
     next.sse_routes = next.sse_routes.append(
       SseRoute(
         path: join_scope_path(norm_prefix, s.path),
+        segments: prefix_segs.concat(s.segments),
         middlewares: sub.middlewares.concat(s.middlewares),
         handler: s.handler
       )
@@ -307,45 +322,65 @@ fn scope[C](router: Router(C), prefix: Text, sub: Router(C)) : Router(C)
   next
 end
 
-fn split_segments(path: Text) : List(Text)
-  norm = normalize_path(path)
+fn split_normalized_segments(norm: Text) : List(Text)
   return [] if norm == "/"
   stripped = norm.drop_prefix("/") or norm
   stripped.split("/")
 end
 
-fn match_template(template: Text, actual_path: Text) : Option((Map(Text, Text), Text))
-  t_segs = split_segments(template)
-  a_segs = split_segments(actual_path)
+fn split_segments(path: Text) : List(Text)
+  split_normalized_segments(normalize_path(path))
+end
+
+fn compile_segments(norm_path: Text) : List(RouteSegment)
+  var out: List(RouteSegment) = []
+  for seg in split_normalized_segments(norm_path)
+    if seg.starts_with?("*")
+      out = out.append(Wildcard(seg.drop_prefix("*") or "tail"))
+    else if seg.starts_with?(":")
+      out = out.append(Param(seg.drop_prefix(":") or ""))
+    else
+      out = out.append(Literal(seg))
+    end
+  end
+  out
+end
+
+fn match_segments(template: List(RouteSegment), a_segs: List(Text)) : Option(
+  (Map(Text, Text), Text)
+)
   var params: Map(Text, Text) = {}
   var i = 0
-  while i < t_segs.size
-    t_seg = t_segs.get(i) or return None
-    if t_seg.starts_with?("*")
-      name = t_seg.drop_prefix("*") or "tail"
-      rest_segs = a_segs.drop(i)
-      var decoded_rest: List(Text) = []
-      for seg in rest_segs
-        dec = try HttpServer.percent_decode(seg, false)
-        decoded_rest = decoded_rest.append(dec)
-      end
-      tail_val = decoded_rest.join("/")
-      if not name.empty?
-        params = params.set(name, tail_val)
-      end
-      return Some((params, tail_val))
-    end
-    a_seg = try a_segs.get(i)
-    if t_seg.starts_with?(":")
-      name = t_seg.drop_prefix(":") or return None
-      dec = try HttpServer.percent_decode(a_seg, false)
-      params = params.set(name, dec)
-    else if t_seg != a_seg
-      return None
+  t_len = template.size
+  a_len = a_segs.size
+  while i < t_len
+    t_seg = template.get(i) or return None
+    case t_seg
+      Wildcard(name):
+        var decoded_rest: List(Text) = []
+        var j = i
+        while j < a_len
+          seg = a_segs.get(j) or return None
+          dec = try Url.percent_decode(seg)
+          decoded_rest = decoded_rest.append(dec)
+          j += 1
+        end
+        tail_val = decoded_rest.join("/")
+        if not name.empty?
+          params = params.set(name, tail_val)
+        end
+        return Some((params, tail_val))
+      Param(name):
+        a_seg = try a_segs.get(i)
+        dec = try Url.percent_decode(a_seg)
+        params = params.set(name, dec)
+      Literal(expected):
+        a_seg = try a_segs.get(i)
+        return None if expected != a_seg
     end
     i += 1
   end
-  return None if a_segs.size != t_segs.size
+  return None if a_len != t_len
   Some((params, ""))
 end
 
@@ -739,16 +774,8 @@ fn static_fingerprinted?(rel_path: Text) : Bool
 end
 
 fn static_etag_bytes(content: Bytes) : Text
-  var h = 2166136261
-  n = content.size
-  var i = 0
-  while i < n
-    b = (content.get(i) or 0).to_int
-    h = (h.bit_xor(b)).wrapping_mul(16777619)
-    i += 1
-  end
-  tag_num = if h < 0: -(h.wrapping_add(1)) else: h
-  "\"#{n}-#{tag_num}\""
+  digest = Crypto.sha256(content).slice(0, 16).to_hex
+  "\"#{content.size}-#{digest}\""
 end
 
 fn etag_matches?(inm_values: List(Text), etag: Text) : Bool
@@ -764,6 +791,15 @@ fn etag_matches?(inm_values: List(Text), etag: Text) : Bool
 end
 
 fn valid_static_subpath?(sub: Text) : Bool
+  promise "valid static subpaths never contain dot-dot traversal, backslashes, or NUL bytes"
+    not result or (
+      not sub.starts_with?("/") and
+        not sub.contains?("\\") and
+        not sub.contains?("\u{0}") and
+        not sub.split("/").contains?("..")
+    )
+  end
+
   return false if sub.empty? or sub.starts_with?("/") or sub.ends_with?("/")
   return false if sub.contains?("\\") or sub.contains?("\u{0}")
   for seg in sub.split("/")
@@ -971,23 +1007,15 @@ fn openapi_spec[C](router: Router(C), title: Text, version: Text) : Json.Json
 end
 
 fn escape_html(raw: Text) : Text
-  var out = ""
-  for ch in raw.chars
-    if ch == '&'
-      out = "#{out}&amp;"
-    else if ch == '<'
-      out = "#{out}&lt;"
-    else if ch == '>'
-      out = "#{out}&gt;"
-    else if ch == '"'
-      out = "#{out}&quot;"
-    else if ch == '\''
-      out = "#{out}&#39;"
-    else
-      out = "#{out}#{ch.to_text}"
-    end
+  promise "escaped HTML contains no raw angle brackets or quotes"
+    not result.contains?("<") and
+      not result.contains?(">") and
+      not result.contains?("\"") and
+      not result.contains?("'")
   end
-  out
+
+  raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+    .replace("'", "&#39;")
 end
 
 fn openapi_docs_html(title: Text) : HttpServer.Response
@@ -1029,10 +1057,9 @@ fn with_openapi[C](router: Router(C), title: Text, version: Text) : Router(C)
   next
 end
 
-fn path_matches_scope?(prefix: Text, actual_path: Text) : Bool
+fn path_matches_scope?(prefix: Text, norm_path: Text) : Bool
   return true if prefix == "/"
-  norm = normalize_path(actual_path)
-  norm == prefix or norm.starts_with?("#{prefix}/")
+  norm_path == prefix or norm_path.starts_with?("#{prefix}/")
 end
 
 fn upgrade_proceed_sentinel() : HttpServer.Response
@@ -1067,11 +1094,12 @@ end
 fn dispatch_core[C](router: Router(C), ctx: C, wctx: Context) : HttpServer.Response
   req = wctx.request
   norm_req_path = normalize_path(req.path)
+  req_segs = split_normalized_segments(norm_req_path)
   is_head = req.method == "HEAD"
   var allowed: List(Text) = []
   var fallback_get: Option((RouteEntry(C), Map(Text, Text), Text)) = None
   for entry in router.routes
-    if match_template(entry.path, req.path) is Some((params, tail))
+    if match_segments(entry.segments, req_segs) is Some((params, tail))
       if entry.method == req.method
         matched_ctx = Context(request: req, params: params, tail: tail, matched_route: entry.path)
         return entry.handler(ctx, matched_ctx)
@@ -1113,7 +1141,7 @@ fn dispatch_core[C](router: Router(C), ctx: C, wctx: Context) : HttpServer.Respo
     return HttpServer.response(res.status, hdrs, "".bytes)
   end
   if req.method == "GET" and
-    match_ws_route(router.ws_routes, req.path) is Some((ws_route, params, tail))
+    match_ws_route(router.ws_routes, req_segs) is Some((ws_route, params, tail))
     ws_ctx = Context(request: req, params: params, tail: tail, matched_route: ws_route.path)
     return case check_upgrade_gate(ws_route.middlewares, ctx, ws_ctx)
       Error(denied): denied
@@ -1136,7 +1164,7 @@ fn dispatch_core[C](router: Router(C), ctx: C, wctx: Context) : HttpServer.Respo
     ) =
     []
     for sc in router.scopes
-      if path_matches_scope?(sc.prefix, req.path)
+      if path_matches_scope?(sc.prefix, norm_req_path)
         matching_mws = matching_mws.concat(sc.middlewares)
       end
     end
@@ -1167,22 +1195,22 @@ fn ignore_http_res[T, E](res: Result(T, E)) : Unit
   end
 end
 
-fn match_ws_route[C](routes: List(WsRoute(C)), path: Text) : Option(
+fn match_ws_route[C](routes: List(WsRoute(C)), req_segs: List(Text)) : Option(
   (WsRoute(C), Map(Text, Text), Text)
 )
   for entry in routes
-    if match_template(entry.path, path) is Some((params, tail))
+    if match_segments(entry.segments, req_segs) is Some((params, tail))
       return Some((entry, params, tail))
     end
   end
   None
 end
 
-fn match_sse_route[C](routes: List(SseRoute(C)), path: Text) : Option(
+fn match_sse_route[C](routes: List(SseRoute(C)), req_segs: List(Text)) : Option(
   (SseRoute(C), Map(Text, Text), Text)
 )
   for entry in routes
-    if match_template(entry.path, path) is Some((params, tail))
+    if match_segments(entry.segments, req_segs) is Some((params, tail))
       return Some((entry, params, tail))
     end
   end
@@ -1218,36 +1246,37 @@ fn serve_exchange[C](router: Router(C), ctx: C, exchange: HttpServer.Exchange) :
         return Unit
       Error(_): return Unit
       Ok(req):
-        if req.method == "GET" and
-          match_ws_route(router.ws_routes, req.path) is Some((ws_route, params, tail))
-          wctx = Context(request: req, params: params, tail: tail, matched_route: ws_route.path)
-          all_mws = router.middlewares.concat(ws_route.middlewares)
-          case check_upgrade_gate(all_mws, ctx, wctx)
-            Error(denied_res): ignore_http_res(HttpServer.respond(exchange, denied_res))
-            Ok(_extra_headers):
-              case exchange.upgrade_ws
-                Ok(sock): ws_route.handler(ctx, wctx, sock)
-                Error(HttpServer.ProtocolError(reason: _)): ignore_http_res(
-                  HttpServer.respond(exchange, upgrade_required_response())
-                )
-                Error(_): Unit
-              end
+        if req.method == "GET" and (not router.ws_routes.empty? or not router.sse_routes.empty?)
+          req_segs = split_segments(req.path)
+          if match_ws_route(router.ws_routes, req_segs) is Some((ws_route, params, tail))
+            wctx = Context(request: req, params: params, tail: tail, matched_route: ws_route.path)
+            all_mws = router.middlewares.concat(ws_route.middlewares)
+            case check_upgrade_gate(all_mws, ctx, wctx)
+              Error(denied_res): ignore_http_res(HttpServer.respond(exchange, denied_res))
+              Ok(_extra_headers):
+                case exchange.upgrade_ws
+                  Ok(sock): ws_route.handler(ctx, wctx, sock)
+                  Error(HttpServer.ProtocolError(reason: _)): ignore_http_res(
+                    HttpServer.respond(exchange, upgrade_required_response())
+                  )
+                  Error(_): Unit
+                end
+            end
+            return Unit
           end
-          return Unit
-        end
-        if req.method == "GET" and
-          match_sse_route(router.sse_routes, req.path) is Some((sse_route, params, tail))
-          wctx = Context(request: req, params: params, tail: tail, matched_route: sse_route.path)
-          all_mws = router.middlewares.concat(sse_route.middlewares)
-          case check_upgrade_gate(all_mws, ctx, wctx)
-            Error(denied_res): ignore_http_res(HttpServer.respond(exchange, denied_res))
-            Ok(extra_headers):
-              case exchange.start_sse(extra_headers)
-                Ok(stream): sse_route.handler(ctx, wctx, stream)
-                Error(_): Unit
-              end
+          if match_sse_route(router.sse_routes, req_segs) is Some((sse_route, params, tail))
+            wctx = Context(request: req, params: params, tail: tail, matched_route: sse_route.path)
+            all_mws = router.middlewares.concat(sse_route.middlewares)
+            case check_upgrade_gate(all_mws, ctx, wctx)
+              Error(denied_res): ignore_http_res(HttpServer.respond(exchange, denied_res))
+              Ok(extra_headers):
+                case exchange.start_sse(extra_headers)
+                  Ok(stream): sse_route.handler(ctx, wctx, stream)
+                  Error(_): Unit
+                end
+            end
+            return Unit
           end
-          return Unit
         end
         res = handle(router, ctx, req)
         case HttpServer.respond(exchange, res)
@@ -1288,655 +1317,6 @@ fn start[C](
   )
 end
 
-enum PubSubCmd(Msg)
-  Subscribe(topic: Text, subscriber: Pid(Msg), reply: Pid(Unit))
-  Unsubscribe(topic: Text, subscriber: Pid(Msg))
-  Publish(topic: Text, message: Msg)
-  SubscriberCount(topic: Text, reply: Pid(Int))
-  StopPubSub(reply: Pid(Unit))
-end
-
-struct PubSubEntry(Msg)
-  topic: Text
-  subscriber: Pid(Msg)
-  monitor: MonitorRef
-end
-
-fn pubsub_loop_state[Msg](
-  inbox: Mailbox(PubSubCmd(Msg)),
-  state: (Processes, List(PubSubEntry(Msg)))
-) : Unit
-  (processes, initial_entries) = state
-  var entries: List(PubSubEntry(Msg)) = initial_entries
-  var running = true
-  while running
-    case inbox.receive_signal(60.seconds)
-      Error(Process.TimedOut): Unit
-      Error(Process.Closed): running = false
-      Ok(Process.Exit(from: _, reason: _)): Unit
-      Ok(Process.CodeSwap):
-        case Process.swap(inbox, pubsub_loop_state[Msg], (processes, entries))
-          Ok(_): Unit
-          Error(_):
-            for e in entries
-              processes.demonitor(e.monitor)
-            end
-            entries = []
-            running = false
-        end
-      Ok(Process.Down(monitor: mon, reason: _)): entries = entries.filter(
-        fn(e) e.monitor != mon end
-      )
-      Ok(Process.Message(cmd)):
-        case cmd
-          Subscribe(topic: topic, subscriber: sub, reply: reply):
-            already = entries.any?(fn(e) e.topic == topic and e.subscriber.id == sub.id end)
-            if not already and processes.alive?(sub.id)
-              case Process.monitor(processes, inbox, sub)
-                Ok(mon):
-                  if processes.alive?(sub.id)
-                    entries = entries.append(
-                      PubSubEntry(topic: topic, subscriber: sub, monitor: mon)
-                    )
-                  else
-                    processes.demonitor(mon)
-                  end
-                Error(_): Unit
-              end
-            end
-            ignore_http_res(reply.send(Unit))
-          Unsubscribe(topic: topic, subscriber: sub):
-            var kept: List(PubSubEntry(Msg)) = []
-            for e in entries
-              if e.topic == topic and e.subscriber.id == sub.id
-                processes.demonitor(e.monitor)
-              else
-                kept = kept.append(e)
-              end
-            end
-            entries = kept
-          Publish(topic: topic, message: message):
-            var kept: List(PubSubEntry(Msg)) = []
-            for e in entries
-              if e.topic == topic
-                case e.subscriber.send(message)
-                  Ok(_): kept = kept.append(e)
-                  Error(Process.Dead): processes.demonitor(e.monitor)
-                  Error(Process.Full) | Error(Process.TooLarge): kept = kept.append(e)
-                end
-              else
-                kept = kept.append(e)
-              end
-            end
-            entries = kept
-          SubscriberCount(topic: topic, reply: reply):
-            count = entries.filter(fn(e) e.topic == topic end).size
-            ignore_http_res(reply.send(count))
-          StopPubSub(reply: reply):
-            for e in entries
-              processes.demonitor(e.monitor)
-            end
-            entries = []
-            running = false
-            ignore_http_res(reply.send(Unit))
-        end
-    end
-  end
-  inbox.close
-end
-
-fn pubsub_start[Msg](processes: Processes) : Result(Pid(PubSubCmd(Msg)), Process.SpawnError)
-  Process.spawn[PubSubCmd(Msg)](
-    processes,
-    fn(inbox)
-      pubsub_loop_state(inbox, (processes, []))
-    end
-  )
-end
-
-fn pubsub_child_spec[Msg, C](id: Text, on_started: fn(C, Pid(PubSubCmd(Msg))) : Unit) : Supervisor
-  .ChildSpec(C)
-  Supervisor.child[C](
-    id,
-    Supervisor.Permanent,
-    2.seconds,
-    fn(procs, ctx)
-      pid = try pubsub_start[Msg](procs)
-      on_started(ctx, pid)
-      Ok(pid.id)
-    end
-  )
-end
-
-fn pubsub_subscribe[Msg](
-  processes: Processes,
-  broker: Pid(PubSubCmd(Msg)),
-  topic: Text,
-  subscriber: Pid(Msg)
-) : Result(Unit, Process.AskError)
-  Process.ask[PubSubCmd(Msg), Unit](
-    processes,
-    broker,
-    5.seconds,
-    fn(reply) Subscribe(topic: topic, subscriber: subscriber, reply: reply) end
-  )
-end
-
-fn pubsub_unsubscribe[Msg](broker: Pid(PubSubCmd(Msg)), topic: Text, subscriber: Pid(Msg)) : Result(
-  Unit,
-  Process.SendError
-)
-  broker.send(Unsubscribe(topic: topic, subscriber: subscriber))
-end
-
-fn pubsub_publish[Msg](broker: Pid(PubSubCmd(Msg)), topic: Text, message: Msg) : Result(
-  Unit,
-  Process.SendError
-)
-  broker.send(Publish(topic: topic, message: message))
-end
-
-fn pubsub_subscriber_count[Msg](processes: Processes, broker: Pid(PubSubCmd(Msg)), topic: Text) : Result(
-  Int,
-  Process.AskError
-)
-  Process.ask[PubSubCmd(Msg), Int](
-    processes,
-    broker,
-    5.seconds,
-    fn(reply) SubscriberCount(topic: topic, reply: reply) end
-  )
-end
-
-fn pubsub_stop[Msg](processes: Processes, broker: Pid(PubSubCmd(Msg))) : Bool
-  case Process.ask[PubSubCmd(Msg), Unit](
-    processes,
-    broker,
-    5.seconds,
-    fn(reply) StopPubSub(reply: reply) end
-  )
-    Ok(Unit): true
-    Error(_): false
-  end
-end
-
-enum JobPoolCmd(Job)
-  EnqueueJob(job: Job)
-  PullJob(worker: ProcessId, reply: Pid(Option(Job)))
-  JobDone(worker: ProcessId)
-  WaitIdle(reply: Pid(Unit))
-  StopQueue(reply: Pid(Unit))
-end
-
-enum JobQueueInternal(Job)
-  DispatchJob(job: Job, reply: Pid(Bool))
-  PullJobInternal(worker: ProcessId, reply: Pid(Option(Job)))
-  JobDoneInternal(worker: ProcessId)
-  WaitIdleInternal(reply: Pid(Unit))
-  WatchAdmissionInternal(admission: ProcessId)
-  DrainAndStopInternal
-  StopQueueInternal(reply: Pid(Unit))
-end
-
-enum JobAdmissionMsg(Job)
-  SubmitJob(job: Job)
-  DrainJobs(reply: Pid(Unit))
-  StopAdmission
-end
-
-struct JobPool(Job)
-  queue: Pid(JobQueueInternal(Job))
-  admission: Pid(JobAdmissionMsg(Job))
-  supervisor: Pid(Supervisor.Msg)
-end
-
-struct JobWorkerCtx(Job, C)
-  queue: Pid(JobQueueInternal(Job))
-  app: C
-  handler: fn(C, Job) : Unit
-end
-
-max_job_pool_pending = 4096
-
-fn wake_idle_waiters(
-  processes: Processes,
-  has_pending?: Bool,
-  active_len: Int,
-  waiters: List(Pid(Unit))
-) : List(Pid(Unit))
-  live_waiters = waiters.filter(fn(w) processes.alive?(w.id) end)
-  return live_waiters if has_pending? or active_len > 0
-  for w in live_waiters
-    ignore_http_res(w.send(Unit))
-  end
-  []
-end
-
-fn drop_idle_worker[Job](
-  processes: Processes,
-  idle_workers: List((ProcessId, Pid(Option(Job)), MonitorRef)),
-  wid: ProcessId
-) : List((ProcessId, Pid(Option(Job)), MonitorRef))
-  var kept: List((ProcessId, Pid(Option(Job)), MonitorRef)) = []
-  for w in idle_workers
-    if w.0 == wid
-      processes.demonitor(w.2)
-    else
-      kept = kept.append(w)
-    end
-  end
-  kept
-end
-
-fn finish_job_queue_shutdown[Job](
-  processes: Processes,
-  admission_mon: Option(MonitorRef),
-  idle_workers: List((ProcessId, Pid(Option(Job)), MonitorRef)),
-  active: List((ProcessId, MonitorRef)),
-  drain_waiters: List(Pid(Unit))
-) : Unit
-  case admission_mon
-    Some(mon): processes.demonitor(mon)
-    None: Unit
-  end
-  for w in idle_workers
-    processes.demonitor(w.2)
-    ignore_http_res(w.1.send(None))
-  end
-  for a in active
-    processes.demonitor(a.1)
-  end
-  for dw in drain_waiters
-    ignore_http_res(dw.send(Unit))
-  end
-end
-
-fn job_queue_loop[Job](processes: Processes, inbox: Mailbox(JobQueueInternal(Job))) : Unit
-  var waiting_dispatch: Option((Job, Pid(Bool))) = None
-  var idle_workers: List((ProcessId, Pid(Option(Job)), MonitorRef)) = []
-  var active: List((ProcessId, MonitorRef)) = []
-  var drain_waiters: List(Pid(Unit)) = []
-  var admission_mon: Option(MonitorRef) = None
-  var draining = false
-  var admission_done = false
-  var running = true
-  while running
-    case inbox.receive_signal(60.seconds)
-      Error(Process.TimedOut): drain_waiters = drain_waiters.filter(
-        fn(w) processes.alive?(w.id) end
-      )
-      Error(Process.Closed): running = false
-      Ok(Process.Exit(from: _, reason: _)): Unit
-      Ok(Process.CodeSwap):
-        if Process.code_upgraded?(processes)
-          draining = true
-        end
-      Ok(Process.Down(monitor: mon, reason: _)):
-        if admission_mon == Some(mon)
-          admission_mon = None
-          admission_done = true
-        else
-          idle_workers = idle_workers.filter(fn(w) w.2 != mon end)
-          active = active.filter(fn(a) a.1 != mon end)
-          drain_waiters = wake_idle_waiters(
-            processes,
-            waiting_dispatch is Some(_),
-            active.size,
-            drain_waiters
-          )
-        end
-      Ok(Process.Message(cmd)):
-        case cmd
-          DispatchJob(job: job, reply: disp_reply):
-            var dispatched = false
-            while not dispatched and not idle_workers.empty?
-              w = idle_workers.first or break
-              idle_workers = idle_workers.drop(1)
-              case w.1.send(Some(job))
-                Ok(_):
-                  dispatched = true
-                  active = active.append((w.0, w.2))
-                Error(_): processes.demonitor(w.2)
-              end
-            end
-            if dispatched
-              ignore_http_res(disp_reply.send(true))
-            else
-              waiting_dispatch = Some((job, disp_reply))
-            end
-          PullJobInternal(worker: wid, reply: reply):
-            idle_workers = drop_idle_worker(processes, idle_workers, wid)
-            case waiting_dispatch
-              Some((job, disp_reply)):
-                case reply.send(Some(job))
-                  Ok(_):
-                    waiting_dispatch = None
-                    case processes.monitor(inbox, wid)
-                      Ok(mon): active = active.append((wid, mon))
-                      Error(_): Unit
-                    end
-                    ignore_http_res(disp_reply.send(true))
-                  Error(_): Unit
-                end
-              None:
-                if draining and admission_done
-                  ignore_http_res(reply.send(None))
-                else
-                  case processes.monitor(inbox, wid)
-                    Ok(mon): idle_workers = idle_workers.append((wid, reply, mon))
-                    Error(_): ignore_http_res(reply.send(None))
-                  end
-                end
-            end
-          JobDoneInternal(worker: wid):
-            var kept: List((ProcessId, MonitorRef)) = []
-            for a in active
-              if a.0 == wid
-                processes.demonitor(a.1)
-              else
-                kept = kept.append(a)
-              end
-            end
-            active = kept
-            drain_waiters = wake_idle_waiters(
-              processes,
-              waiting_dispatch is Some(_),
-              active.size,
-              drain_waiters
-            )
-          WaitIdleInternal(reply: reply):
-            if waiting_dispatch is None and active.empty?
-              ignore_http_res(reply.send(Unit))
-            else
-              drain_waiters = drain_waiters.filter(fn(w) processes.alive?(w.id) end).append(reply)
-            end
-          WatchAdmissionInternal(admission: aid):
-            case admission_mon
-              Some(old_mon): processes.demonitor(old_mon)
-              None: Unit
-            end
-            admission_mon = None
-            if processes.alive?(aid)
-              case processes.monitor(inbox, aid)
-                Ok(mon): admission_mon = Some(mon)
-                Error(_): admission_done = true
-              end
-            else
-              admission_done = true
-            end
-          DrainAndStopInternal:
-            draining = true
-            admission_done = true
-          StopQueueInternal(reply: reply):
-            case waiting_dispatch
-              Some((_, disp_reply)): ignore_http_res(disp_reply.send(false))
-              None: Unit
-            end
-            waiting_dispatch = None
-            finish_job_queue_shutdown(processes, admission_mon, idle_workers, active, drain_waiters)
-            admission_mon = None
-            idle_workers = []
-            active = []
-            drain_waiters = []
-            running = false
-            ignore_http_res(reply.send(Unit))
-        end
-    end
-    if draining and running and admission_done and waiting_dispatch is None and active.empty?
-      finish_job_queue_shutdown(processes, admission_mon, idle_workers, active, drain_waiters)
-      admission_mon = None
-      idle_workers = []
-      active = []
-      drain_waiters = []
-      running = false
-    end
-  end
-  inbox.close
-end
-
-fn job_admission_loop[Job](
-  processes: Processes,
-  queue: Pid(JobQueueInternal(Job)),
-  inbox: Mailbox(JobAdmissionMsg(Job))
-) : Unit
-  (ack_pid, ack_box) = case Processes.open_mailbox[Bool](processes, 1)
-    Ok(pair): pair
-    Error(_):
-      inbox.close
-      return Unit
-  end
-  var draining = false
-  var running = true
-  while running
-    wait_dur = if draining: 100.milliseconds else: 200.milliseconds
-    case inbox.receive_signal(wait_dur)
-      Error(Process.TimedOut):
-        if draining
-          ignore_http_res(queue.send(DrainAndStopInternal))
-          running = false
-        else if not processes.alive?(queue.id)
-          running = false
-        end
-      Error(Process.Closed): running = false
-      Ok(Process.Exit(from: _, reason: _)): Unit
-      Ok(Process.Down(monitor: _, reason: _)): Unit
-      Ok(Process.CodeSwap):
-        ignore_http_res(ack_box.receive_signal(0.milliseconds))
-        if Process.code_upgraded?(processes)
-          draining = true
-        end
-      Ok(Process.Message(cmd)):
-        case cmd
-          StopAdmission: running = false
-          DrainJobs(reply: reply):
-            case queue.send(WaitIdleInternal(reply: reply))
-              Ok(_): Unit
-              Error(_):
-                ignore_http_res(reply.send(Unit))
-                running = false
-            end
-          SubmitJob(job: job):
-            case queue.send(DispatchJob(job: job, reply: ack_pid))
-              Ok(_):
-                var waiting = true
-                while waiting
-                  case ack_box.receive_signal(500.milliseconds)
-                    Ok(Process.Message(true)): waiting = false
-                    Ok(Process.Message(false)):
-                      waiting = false
-                      running = false
-                    Ok(Process.CodeSwap):
-                      if Process.code_upgraded?(processes)
-                        draining = true
-                      end
-                    Ok(Process.Exit(from: _, reason: _)) | Ok(Process.Down(monitor: _, reason: _)): Unit
-                    Error(Process.TimedOut):
-                      if not processes.alive?(queue.id)
-                        waiting = false
-                        running = false
-                      end
-                    Error(Process.Closed):
-                      waiting = false
-                      running = false
-                  end
-                end
-              Error(_): running = false
-            end
-        end
-    end
-  end
-  ack_box.close
-  inbox.close
-end
-
-fn job_worker_loop[Job, C](processes: Processes, wctx: JobWorkerCtx(Job, C), inbox: Mailbox(Unit)) : Unit
-  inbox.close
-  self_id = processes.self_id
-  (pull_pid, pull_box) = case Processes.open_mailbox[Option(Job)](processes, 1)
-    Ok(pair): pair
-    Error(_): return Unit
-  end
-  ignore_http_res(pull_box.trap_exits(true))
-  queue_mon = case processes.monitor(pull_box, wctx.queue.id)
-    Ok(m): m
-    Error(_):
-      pull_box.close
-      return Unit
-  end
-  var running = true
-  while running
-    case wctx.queue.send(PullJobInternal(worker: self_id, reply: pull_pid))
-      Error(_): running = false
-      Ok(_):
-        var waiting = true
-        while waiting and running
-          case pull_box.receive_signal(5.seconds)
-            Ok(Process.Message(Some(job))):
-              waiting = false
-              wctx.handler(wctx.app, job)
-              ignore_http_res(wctx.queue.send(JobDoneInternal(worker: self_id)))
-            Ok(Process.Message(None)):
-              waiting = false
-              running = false
-            Ok(Process.Down(monitor: _, reason: _)):
-              waiting = false
-              running = false
-            Ok(Process.Exit(from: _, reason: _)):
-              if not Process.code_upgraded?(processes)
-                waiting = false
-                running = false
-              end
-            Ok(Process.CodeSwap): Unit
-            Error(Process.TimedOut):
-              if not processes.alive?(wctx.queue.id)
-                waiting = false
-                running = false
-              end
-            Error(Process.Closed):
-              waiting = false
-              running = false
-          end
-        end
-    end
-  end
-  processes.demonitor(queue_mon)
-  pull_box.close
-end
-
-fn job_pool_start[Job, C](
-  processes: Processes,
-  app: C,
-  concurrency: Int,
-  handler: fn(C, Job) : Unit
-) : Result(JobPool(Job), Process.SpawnError)
-  return Error(Process.InvalidOptions) if concurrency < 1 or concurrency > 64
-  queue_pid = try Process.spawn[JobQueueInternal(Job)](
-    processes,
-    fn(inbox)
-      job_queue_loop(processes, inbox)
-    end
-  )
-  admission_opts = Process.SpawnOptions(
-    mailbox_capacity: max_job_pool_pending,
-    max_heap_bytes: 1073741824
-  )
-  admission_pid = case processes.spawn[JobAdmissionMsg(Job)](
-    admission_opts,
-    fn(inbox)
-      job_admission_loop(processes, queue_pid, inbox)
-    end
-  )
-    Ok(pid): pid
-    Error(err):
-      ignore_http_res(
-        Process.ask[JobQueueInternal(Job), Unit](
-          processes,
-          queue_pid,
-          2.seconds,
-          fn(reply) StopQueueInternal(reply: reply) end
-        )
-      )
-      return Error(err)
-  end
-  ignore_http_res(queue_pid.send(WatchAdmissionInternal(admission: admission_pid.id)))
-  wctx = JobWorkerCtx(queue: queue_pid, app: app, handler: handler)
-  var children: List(Supervisor.ChildSpec(JobWorkerCtx(Job, C))) = []
-  var idx = 0
-  while idx < concurrency
-    worker_name = "job-worker-#{idx}"
-    children = children.append(
-      Supervisor.child[JobWorkerCtx(Job, C)](
-        worker_name,
-        Supervisor.Transient,
-        2.seconds,
-        fn(procs, ctx)
-          pid = try Process.spawn[Unit](
-            procs,
-            fn(mb)
-              job_worker_loop(procs, ctx, mb)
-            end
-          )
-          Ok(pid.id)
-        end
-      )
-    )
-    idx += 1
-  end
-  sup_spec = Supervisor.spec[JobWorkerCtx(Job, C)](Supervisor.OneForOne, 16, 10.seconds, children)
-  case Supervisor.start[JobWorkerCtx(Job, C)](processes, wctx, sup_spec)
-    Ok(sup_pid): Ok(JobPool(queue: queue_pid, admission: admission_pid, supervisor: sup_pid))
-    Error(err):
-      ignore_http_res(admission_pid.send(StopAdmission))
-      ignore_http_res(
-        Process.ask[JobQueueInternal(Job), Unit](
-          processes,
-          queue_pid,
-          2.seconds,
-          fn(reply) StopQueueInternal(reply: reply) end
-        )
-      )
-      Error(err)
-  end
-end
-
-fn job_pool_enqueue[Job](pool: JobPool(Job), job: Job) : Result(Unit, Process.SendError)
-  pool.admission.send(SubmitJob(job: job))
-end
-
-fn job_pool_drain[Job](processes: Processes, pool: JobPool(Job), timeout: Duration) : Bool
-  case Processes.open_mailbox[Unit](processes, 1)
-    Ok((reply_pid, reply_box)):
-      sent = case pool.admission.send_wait(DrainJobs(reply: reply_pid), timeout)
-        Ok(_): true
-        Error(_): false
-      end
-      done = if sent
-        case reply_box.receive(timeout)
-          Ok(Unit): true
-          Error(_): false
-        end
-      else
-        false
-      end
-      reply_box.close
-      done
-    Error(_): false
-  end
-end
-
-fn job_pool_stop[Job](processes: Processes, pool: JobPool(Job)) : Unit
-  ignore_http_res(pool.supervisor.send(Supervisor.Shutdown))
-  ignore_http_res(pool.admission.send(StopAdmission))
-  ignore_http_res(
-    Process.ask[JobQueueInternal(Job), Unit](
-      processes,
-      pool.queue,
-      5.seconds,
-      fn(reply) StopQueueInternal(reply: reply) end
-    )
-  )
-end
-
 struct DemoUser
   id: Int
   name: Text
@@ -1960,7 +1340,6 @@ end
 
 struct DemoApp
   files: ReadFiles
-  pub_sub: Option(Pid(PubSubCmd(Text)))
 end
 
 fn map_demo_err(err: DemoErr) : HttpServer.Response
@@ -1975,7 +1354,7 @@ test "Web.Router handles params, scope, CORS, static ETag/304, exhaustive errors
     "public/app-a1b2c3d4.js": "console.log('mo');",
     "public/notes.txt": "hello"
   }).read_only
-  app = DemoApp(files: files, pub_sub: None)
+  app = DemoApp(files: files)
   api_sub = new[DemoApp]().get_json[DemoApp, DemoUser, DemoErr](
     "/users/:id",
     "Fetch user",
@@ -2088,81 +1467,11 @@ test "Web.Router handles params, scope, CORS, static ETag/304, exhaustive errors
   assert (late_oa.body_text or "").contains?("/scoped/item")
 end
 
-test "Web.PubSub prunes dead subscribers and Web.JobPool recovers crashed workers under sim"
-  procs = Processes.simulated(42)
-  broker = pubsub_start[Text](procs) or stop "broker"
-  (sub1_pid, sub1_mb) = Processes.open_mailbox[Text](procs, 8) or stop "sub1"
-  assert pubsub_subscribe(procs, broker, "news", sub1_pid) == Ok(Unit)
-
-  worker_pid = Process.spawn[Text](
-    procs,
-    fn(mb)
-      ignore_http_res(mb.receive(10.milliseconds))
-      mb.close
-    end
-  ) or
-    stop "worker"
-  assert pubsub_subscribe(procs, broker, "news", worker_pid) == Ok(Unit)
-  assert pubsub_subscriber_count(procs, broker, "news") == Ok(2)
-
-  assert pubsub_publish(broker, "news", "hello") == Ok(Unit)
-  assert sub1_mb.receive(1.second) == Ok("hello")
-
-  ignore_http_res(procs.stop_process(worker_pid.id, 1.second))
-  var pruned = false
-  var tries = 0
-  while tries < 20 and not pruned
-    if pubsub_subscriber_count(procs, broker, "news") == Ok(1)
-      pruned = true
-    else
-      ignore_http_res(sub1_mb.receive(10.milliseconds))
-    end
-    tries += 1
-  end
-  assert pruned
-  sub1_mb.close
-  assert pubsub_stop(procs, broker)
-
-  (done_pid, done_mb) = Processes.open_mailbox[Int](procs, 16) or stop "done"
-  pool = job_pool_start[Int, Pid(Int)](
-    procs,
-    done_pid,
-    2,
-    fn(sink, n)
-      if n == 2
-        stop "simulated worker crash"
-      end
-      ignore_http_res(sink.send(n * 10))
-    end
-  ) or
-    stop "pool"
-  assert job_pool_enqueue(pool, 1) == Ok(Unit)
-  assert job_pool_enqueue(pool, 2) == Ok(Unit)
-  assert job_pool_enqueue(pool, 3) == Ok(Unit)
-  assert job_pool_enqueue(pool, 4) == Ok(Unit)
-  assert job_pool_drain(procs, pool, 5.seconds)
-
-  var results: List(Int) = []
-  var r = 0
-  while r < 3
-    val = done_mb.receive(1.second) or stop "missing job output"
-    results = results.append(val)
-    r += 1
-  end
-  assert results.sort == [10, 30, 40]
-  done_mb.close
-  job_pool_stop(procs, pool)
-
-  big_pool = job_pool_start[Int, Unit](procs, Unit, 24, fn(_u, _n) Unit end) or stop "big_pool"
-  job_pool_stop(procs, big_pool)
-end
-
 test "Web.Router serves SSE and WebSocket via HttpServer.fake under sim"
   procs = Processes.simulated(99)
   http = HttpServer.fake()
   files = Files.in_memory({}).read_only
-  broker = pubsub_start[Text](procs) or stop "broker"
-  app = DemoApp(files: files, pub_sub: Some(broker))
+  app = DemoApp(files: files)
 
   router = new[DemoApp]().sse(
     "/events",
@@ -2200,7 +1509,6 @@ test "Web.Router serves SSE and WebSocket via HttpServer.fake under sim"
   assert client_ws.close(1000, "bye") == Ok(Unit)
 
   assert HttpServer.shutdown(procs, srv, 2.seconds)
-  assert pubsub_stop(procs, broker)
 
   gated_sub = new[DemoApp]().wrap(fn(a, wctx, next)
     if wctx.request.bearer_token != Some("secret-tok")
@@ -2261,55 +1569,32 @@ test "Web.Router serves SSE and WebSocket via HttpServer.fake under sim"
   assert HttpServer.shutdown(procs, gsrv, 2.seconds)
 end
 
-test "job_pool_enqueue returns Full instead of dropping accepted jobs"
-  procs = Processes.simulated(7)
-  (gate_pid, gate_box) = Processes.open_mailbox[Unit](procs, 1) or stop "gate"
-  (started_pid, started_box) = Processes.open_mailbox[Unit](procs, 1) or stop "started"
-  (done_pid, done_box) = Processes.open_mailbox[Int](procs, 8) or stop "done"
-  pool = job_pool_start[Int, (Pid(Unit), Pid(Int), Pid(Unit))](
-    procs,
-    (started_pid, done_pid, gate_pid),
-    1,
-    fn(ctx, n)
-      if n == 0
-        ignore_http_res(ctx.0.send(Unit))
-        ignore_http_res(ctx.2.send_wait(Unit, 5.seconds))
-        ignore_http_res(ctx.2.send_wait(Unit, 5.seconds))
-      end
-      if n >= 4095
-        ignore_http_res(ctx.1.send(n))
-      end
-    end
-  ) or
-    stop "job_pool_start"
-
-  assert job_pool_enqueue(pool, 0) == Ok(Unit)
-  assert started_box.receive(2.seconds) == Ok(Unit)
-  var accepted = 1
-  var full_seen = 0
-  for i in 1..4200
-    case job_pool_enqueue(pool, i)
-      Ok(_): accepted += 1
-      Error(Process.Full): full_seen += 1
-      Error(_): stop "unexpected send error"
-    end
+fn route_match_round_trip(raw_id: Text, raw_tail: Text) : Bool
+  promise "pre-split route matching round-trips percent-encoded params and wildcards"
+    result
   end
-  assert full_seen > 0
-  assert accepted <= max_job_pool_pending + 2
 
-  assert gate_box.receive(2.seconds) == Ok(Unit)
-  assert gate_box.receive(2.seconds) == Ok(Unit)
-  assert job_pool_drain(procs, pool, 30.seconds)
-  var tail_done = 0
-  while true
-    case done_box.receive(50.milliseconds)
-      Ok(_): tail_done += 1
-      Error(_): break
-    end
+  enc_id = Url.percent_encode(raw_id)
+  enc_tail = Url.percent_encode(raw_tail)
+  return true if enc_id.empty? or enc_tail.empty?
+  segs = compile_segments("/items/:id/*rest")
+  req_segs = split_segments("/items/#{enc_id}/#{enc_tail}")
+  case match_segments(segs, req_segs)
+    Some((params, tail)): params.get("id") == Some(raw_id) and
+      params.get("rest") == Some(raw_tail) and
+      tail == raw_tail
+    None: false
   end
-  assert tail_done == accepted - 4095
-  job_pool_stop(procs, pool)
-  gate_box.close
-  started_box.close
-  done_box.close
+end
+
+fn rejects_traversal_subpaths(a: Text, b: Text) : Bool
+  promise "valid_static_subpath? always rejects constructed traversal, backslash, NUL, and rooted paths"
+    result
+  end
+
+  not valid_static_subpath?("../#{a}") and
+    not valid_static_subpath?("#{a}/../#{b}") and
+    not valid_static_subpath?("#{a}\\#{b}") and
+    not valid_static_subpath?("#{a}\u{0}#{b}") and
+    not valid_static_subpath?("/#{a}")
 end
