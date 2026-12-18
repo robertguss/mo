@@ -91,6 +91,9 @@ use Http
 use Websocket
 use Mcp
 use HttpServer
+use Cli
+use Path
+use Web
 
 struct FuzzToolIn
   value: Option(Text)
@@ -153,7 +156,7 @@ fn fuzz_pure(raw_bytes: Bytes, raw_text: Text) : Bool
   _ = Crypto.verify_password(raw_text, raw_text)
   _ = Crypto.verify_signature(Crypto.Ed25519, raw_bytes, raw_bytes, raw_bytes).ok?
   _ = HttpServer.parse_query_string(raw_text).size
-  _ = HttpServer.percent_decode(raw_text, true).some?
+  _ = Url.percent_decode_form(raw_text).some?
   srv = Mcp.server[Unit]("fuzz", "0.1").tool[Unit, FuzzToolIn, FuzzToolOut, FuzzToolErr](
     "probe",
     "Probe tool",
@@ -162,6 +165,25 @@ fn fuzz_pure(raw_bytes: Bytes, raw_text: Text) : Bool
     end
   )
   _ = Mcp.handle_json(srv, Unit, raw_text)
+  cli_app = Cli.spec("fuzz", "Fuzz CLI").flag("verbose", Some('v'), "Verbose").option(
+    "out",
+    Some('o'),
+    "FILE",
+    "Output"
+  ).subcommand(Cli.spec("run", "Run"))
+  _ = Cli.parse(cli_app, raw_text.split(" ")).ok?
+  _ = Path.normalize(raw_text).byte_count
+  _ = Path.relative_to(raw_text, "/a/b").some?
+  _ = Path.safe_relative?(raw_text)
+  _ = Path.with_extension(raw_text, "txt").some?
+  web_router = Web.new[Unit]().get(
+    "/items/:id/*rest",
+    fn(_c, wctx)
+      HttpServer.text(200, wctx.tail)
+    end
+  )
+  _ = Web.handle(web_router, Unit, HttpServer.get(raw_text)).status
+  _ = Web.openapi_docs_html(raw_text).status
   true
 end
 

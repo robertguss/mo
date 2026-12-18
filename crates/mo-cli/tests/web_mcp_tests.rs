@@ -227,6 +227,7 @@ fn live_loopback_web_openapi_static_pubsub_and_mcp() -> Result<(), Box<dyn std::
         r#"module Main
 use HttpServer
 use Mcp
+use PubSub
 use Web
 
 struct EchoIn
@@ -240,7 +241,7 @@ end
 struct App
   files: ReadFiles
   procs: Processes
-  broker: Pid(Web.PubSubCmd(Text))
+  broker: Pid(PubSub.PubSubCmd(Text))
   stop_pid: Pid(Unit)
 end
 
@@ -252,7 +253,7 @@ fn ignore_r[T, E](res: Result(T, E)) : Unit
 end
 
 fn main(console: Console, files: ReadFiles, http: HttpServer, procs: Processes) : Int
-  broker = Web.pubsub_start[Text](procs) or stop "broker"
+  broker = PubSub.start[Text](procs) or stop "broker"
   (stop_pid, stop_mb) = Processes.open_mailbox[Unit](procs, 1) or stop "stop mb"
   app = App(files: files, procs: procs, broker: broker, stop_pid: stop_pid)
 
@@ -278,7 +279,7 @@ fn main(console: Console, files: ReadFiles, http: HttpServer, procs: Processes) 
       "/api/broadcast",
       fn(a, wctx)
         msg = wctx.request.body_text or ""
-        ignore_r(Web.pubsub_publish(a.broker, "live", msg))
+        ignore_r(PubSub.publish(a.broker, "live", msg))
         HttpServer.text(200, "sent")
       end
     )
@@ -288,7 +289,7 @@ fn main(console: Console, files: ReadFiles, http: HttpServer, procs: Processes) 
         case Processes.open_mailbox[Text](a.procs, 4)
           Error(_): stream.close
           Ok((sub_pid, sub_mb)):
-            ignore_r(Web.pubsub_subscribe(a.procs, a.broker, "live", sub_pid))
+            ignore_r(PubSub.subscribe(a.procs, a.broker, "live", sub_pid))
             ignore_r(
               HttpServer.send(
                 stream,
@@ -305,7 +306,7 @@ fn main(console: Console, files: ReadFiles, http: HttpServer, procs: Processes) 
                 )
               Error(_): Unit
             end
-            ignore_r(Web.pubsub_unsubscribe(a.broker, "live", sub_pid))
+            ignore_r(PubSub.unsubscribe(a.broker, "live", sub_pid))
             sub_mb.close
             stream.close
         end
@@ -327,7 +328,7 @@ fn main(console: Console, files: ReadFiles, http: HttpServer, procs: Processes) 
   ignore_r(stop_mb.receive(30.seconds))
   stop_mb.close
   _ = HttpServer.shutdown(procs, srv, 5.seconds)
-  _ = Web.pubsub_stop(procs, broker)
+  _ = PubSub.shutdown(procs, broker)
   0
 end
 "#,

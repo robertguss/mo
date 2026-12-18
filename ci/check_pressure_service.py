@@ -215,7 +215,7 @@ def main() -> None:
                 """module VoprDriver
 use Main
 use Process
-use Web
+use PubSub
 
 fn coord_loop(inbox: Mailbox(Int), state: (Main.TaskQueue, Pid(Int), Int)) : Unit
   (queue, reply, left) = state
@@ -252,16 +252,16 @@ test "task-queue under concurrent Process chaos and code swaps"
   t0 = Time.parse("2026-12-08T12:00:00Z") or stop "t0"
   queue = Actor.start_at(Main.TaskQueue, t0)
   procs = Processes.simulated(7)
-  ps = Web.pubsub_start[Int](procs) or stop "ps"
+  ps = PubSub.start[Int](procs) or stop "ps"
   (done_pid, done_box) = Processes.open_mailbox[Int](procs, 4) or stop "done"
   coord = Process.spawn[Int](procs, fn(mb) coord_loop(mb, (queue, done_pid, 3)) end) or stop "coord"
-  case Web.pubsub_subscribe(procs, ps, "jobs", coord)
+  case PubSub.subscribe(procs, ps, "jobs", coord)
     Ok(_): Unit
     Error(_): Unit
   end
   for i in 0..3
     assert queue.submit("vopr-#{i}") is Ok(_)
-    case Web.pubsub_publish(ps, "jobs", i)
+    case PubSub.publish(ps, "jobs", i)
       Ok(_): Unit
       Error(_): Unit
     end
@@ -272,7 +272,7 @@ test "task-queue under concurrent Process chaos and code swaps"
   end
   assert queue.stats.total == 3
   assert queue.stats.done <= 3
-  assert Web.pubsub_stop(procs, ps)
+  assert PubSub.shutdown(procs, ps)
 end
 """,
                 encoding="utf-8",

@@ -366,7 +366,7 @@ fn fuzz_http_request_parts(raw_text: Text) : Bool
   _ = Url.parse(raw_text).some?
   _ = Url.decode_query(raw_text).some?
   _ = HttpServer.parse_query_string(raw_text).size
-  _ = HttpServer.percent_decode(raw_text, true).some?
+  _ = Url.percent_decode_form(raw_text).some?
   _ = Json.parse(raw_text).ok?
   true
 end

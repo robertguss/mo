@@ -35,7 +35,7 @@ use crate::packages::{
 };
 use crate::types::{capability_allowed, is_capability_name};
 
-pub const ON_USE_LIBRARY_MODULES: [&str; 28] = [
+pub const ON_USE_LIBRARY_MODULES: [&str; 30] = [
     "BTreeMap",
     "Base64",
     "Cli",
@@ -46,6 +46,7 @@ pub const ON_USE_LIBRARY_MODULES: [&str; 28] = [
     "Date",
     "Http",
     "HttpServer",
+    "JobPool",
     "Json",
     "Mcp",
     "Ndjson",
@@ -53,6 +54,7 @@ pub const ON_USE_LIBRARY_MODULES: [&str; 28] = [
     "Path",
     "PriorityQueue",
     "Process",
+    "PubSub",
     "Regex",
     "Sqlite",
     "Supervisor",

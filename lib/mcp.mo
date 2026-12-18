@@ -350,6 +350,72 @@ fn http_handler[C](srv: Server(C)) : fn(C, Web.Context) : HttpServer.Response
   end
 end
 
+fn handle_json_never_corrupts_envelope(raw: Text) : Bool
+  promise "handle_json returns either 202 empty or 200 valid JSON-RPC 2.0 response for any text"
+    result
+  end
+
+  srv = server[Unit]("prop", "0.1.0")
+  (status, body) = handle_json(srv, Unit, raw)
+  if status == 202
+    body.empty?
+  else if status == 200
+    case Json.parse(body)
+      Ok(Json.Object(entries)): entries.get("jsonrpc") == Some(Json.String("2.0")) and (
+        entries.has?("result") or entries.has?("error")
+      )
+      else: false
+    end
+  else
+    false
+  end
+end
+
+fn ping_round_trip(id_text: Text) : Bool
+  promise "JSON-RPC ping echoes back the exact request id"
+    result
+  end
+
+  srv = server[Unit]("prop", "0.1.0")
+  req = Json.Object({
+    "jsonrpc": Json.String("2.0"),
+    "id": Json.String(id_text),
+    "method": Json.String("ping")
+  })
+  (status, body) = handle_json(srv, Unit, req.to_text)
+  status == 200 and
+    case Json.parse(body)
+      Ok(Json.Object(entries)): entries.get("id") == Some(Json.String(id_text)) and
+        entries.get("result") == Some(Json.Object({}))
+      else: false
+    end
+end
+
+fn output_schema_and_call_result_laws(kind: Text, is_err: Bool) : Bool
+  promise "normalize_output_schema is idempotent and format_call_result preserves isError and content"
+    result
+  end
+
+  sample = Json.Object({"type": Json.String(kind)})
+  norm = normalize_output_schema(sample)
+  norm_ok = (
+    null_output_schema?(norm) or (
+      case norm
+        Json.Object(entries): entries.get("type") == Some(Json.String("object"))
+        else: false
+      end
+    )
+  ) and
+    normalize_output_schema(norm) == norm
+  res = format_call_result(Json.String(kind), is_err)
+  res_ok = case res
+    Json.Object(entries): entries.get("content") is Some(Json.Array(_)) and
+      entries.get("isError") == Some(Json.Boolean(is_err))
+    else: false
+  end
+  norm_ok and res_ok
+end
+
 struct AddArgs
   a: Int
   b: Int

@@ -14,6 +14,7 @@ inertia_page
 use HttpServer
 use Csrf
 use Json
+use Url
 
 struct Client
   cookies: Map(Text, Text)
@@ -82,7 +83,7 @@ fn prepare_inner(client: Client, req: HttpServer.Request, inject_csrf?: Bool) : 
   if inject_csrf? and not Csrf.safe_method?(out) and out.header(Csrf.header_name) == None
     if client.cookies.get(Csrf.cookie_name) is Some(xsrf)
       if not xsrf.empty?
-        decoded = HttpServer.percent_decode(xsrf, false) or xsrf
+        decoded = Url.percent_decode(xsrf) or xsrf
         out = out.with_header(Csrf.header_name, decoded)
       end
     end

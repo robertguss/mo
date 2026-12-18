@@ -127,6 +127,18 @@ fn sort(items: List(T)) : List(T) where T: Order
     [2.0, 1.0].sort == [1.0, 2.0]
   end
 
+  promise "sort preserves length and orders adjacent elements non-decreasingly"
+    result.size == items.size and (
+      result.size < 2 or
+        result.windows(2).all?(fn(w)
+          case (w.first, w.last)
+            (Some(a), Some(b)): b.compare(a) != Less
+            _: false
+          end
+        end)
+    )
+  end
+
   keyed = items.map(fn(item) (item, item) end)
   sorted = sort_keyed(keyed)
   sorted.map(fn(pair) pair.1 end)
@@ -167,6 +179,13 @@ fn min(items: List(T)) : Option(T) where T: Order
     [3, 1, 2].min == Some(1)
     [1].drop(1).min == None
     [(1, "a"), (1, "b")].min == Some((1, "a"))
+  end
+
+  promise "min is None iff empty and never greater than any element"
+    case result
+      None: items.empty?
+      Some(m): not items.empty? and items.all?(fn(x) x.compare(m) != Less end)
+    end
   end
 
   var best = None
@@ -288,6 +307,13 @@ fn max(items: List(T)) : Option(T) where T: Order
     [3, 1, 2].max == Some(3)
     [1].drop(1).max == None
     [(1, "a"), (0, "b")].max == Some((1, "a"))
+  end
+
+  promise "max is None iff empty and never less than any element"
+    case result
+      None: items.empty?
+      Some(m): not items.empty? and items.all?(fn(x) m.compare(x) != Less end)
+    end
   end
 
   var best = None
@@ -415,6 +441,10 @@ fn drop_while(items: List(T), pred: fn(T) : Bool) : List(T)
 end
 
 fn slice(items: List(T), start: Int, end_at: Int) : List(T)
+  promise "slice length matches clamped bounds"
+    result.size == end_at.min(items.size).max(start.max(0)) - start.max(0)
+  end
+
   from = start.max(0)
   to = end_at.min(items.size).max(from)
   var out = []
@@ -428,6 +458,11 @@ fn slice(items: List(T), start: Int, end_at: Int) : List(T)
 end
 
 fn chunks(items: List(T), width: Int) : List(List(T))
+  promise "chunks respects width bounds and preserves total item count"
+    if width < 1: result.empty? else: result.all?(fn(c) c.size >= 1 and c.size <= width end) and
+      result.reduce(0, fn(acc, c) acc + c.size end) == items.size
+  end
+
   return [] if width < 1
   step = width.min(items.size)
   var out = []
@@ -441,6 +476,11 @@ fn chunks(items: List(T), width: Int) : List(List(T))
 end
 
 fn windows(items: List(T), width: Int) : List(List(T))
+  promise "windows returns exact window count and width"
+    if width < 1 or width > items.size: result.empty? else: result.size == items.size - width + 1 and
+      result.all?(fn(w) w.size == width end)
+  end
+
   return [] if width < 1 or width > items.size
   var out = []
   for start in 0..(items.size - width + 1)
@@ -460,5 +500,102 @@ fn pop_last(items: List(T)) : (Option(T), List(T))
   case items.last
     Some(item): (Some(item), items.take(items.size - 1))
     None: (None, items)
+  end
+end
+
+test "List operations match naive reference models across seeded random lists"
+  var state = 1337
+  for trial in 0..40
+    len = trial % 25
+    var xs: List(Int) = []
+    var k = 0
+    while k < len
+      state = (state.wrapping_mul(1103515245).wrapping_add(12345)) % 2147483647
+      v = (state % 19) - 9
+      xs = xs.append(v)
+      k += 1
+    end
+    var ref_sorted: List(Int) = []
+    for x in xs
+      var inserted = false
+      var next_ref: List(Int) = []
+      for y in ref_sorted
+        if not inserted and x < y
+          next_ref = next_ref.append(x)
+          inserted = true
+        end
+        next_ref = next_ref.append(y)
+      end
+      if not inserted
+        next_ref = next_ref.append(x)
+      end
+      ref_sorted = next_ref
+    end
+    assert xs.sort == ref_sorted
+    assert xs.sort_by_desc(fn(n) n end) == ref_sorted.reverse
+    assert xs.min == ref_sorted.first
+    assert xs.max == ref_sorted.last
+
+    var indexed: List((Int, Int)) = []
+    var idx = 0
+    for x in xs
+      indexed = indexed.append((x, idx))
+      idx += 1
+    end
+    stable = indexed.sort_by(fn(p) p.0 end)
+    var s_idx = 1
+    while s_idx < stable.size
+      prev = stable.get(s_idx - 1) or stop "prev"
+      curr = stable.get(s_idx) or stop "curr"
+      assert prev.0 < curr.0 or (prev.0 == curr.0 and prev.1 < curr.1)
+      s_idx += 1
+    end
+
+    pred = fn(n) n >= 0 end
+    (yes, no) = xs.partition(pred)
+    assert yes == xs.filter(pred)
+    assert no == xs.filter(fn(n) not pred(n) end)
+    assert xs.take_while(pred).concat(xs.drop_while(pred)) == xs
+
+    w = (trial % 5) + 1
+    assert xs.chunks(w).flat_map(fn(c) c end) == xs
+    wins = xs.windows(w)
+    expected_wins = if len < w: 0 else: len - w + 1
+    assert wins.size == expected_wins
+    assert wins.all?(fn(win) win.size == w end)
+
+    s_from = (trial % 7) - 2
+    s_to = s_from + (trial % 9)
+    c_from = s_from.max(0)
+    c_to = s_to.min(xs.size).max(c_from)
+    var ref_slice: List(Int) = []
+    for si in c_from..c_to
+      if xs.get(si) is Some(sv)
+        ref_slice = ref_slice.append(sv)
+      end
+    end
+    assert xs.slice(s_from, s_to) == ref_slice
+
+    grouped = xs.group_by(fn(n) n % 3 end)
+    var total_grouped = 0
+    for (_, members) in grouped.entries
+      total_grouped += members.size
+    end
+    assert total_grouped == xs.size
+
+    (hd, tl) = xs.pop_first
+    assert hd == xs.first
+    if xs.empty?
+      assert tl.empty?
+    else
+      assert [hd or 0].concat(tl) == xs
+    end
+    (last_item, init) = xs.pop_last
+    assert last_item == xs.last
+    if xs.empty?
+      assert init.empty?
+    else
+      assert init.append(last_item or 0) == xs
+    end
   end
 end

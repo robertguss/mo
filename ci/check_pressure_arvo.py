@@ -8,7 +8,7 @@ Exercises:
 - `Web.with_openapi` (`/openapi.json` & `/docs`)
 - `arvo-auth` AES-256-GCM SQLite sessions + double-submit CSRF + audit trail
 - `arvo-web` Inertia responses + SQLite migrations + flash
-- `Web.PubSub` live SSE (`/events`) + WebSocket (`/ws`) + persistent swapped relay
+- `PubSub` live SSE (`/events`) + WebSocket (`/ws`) + persistent swapped relay
 - `worker-pool` supervised SQLite background jobs
 - Sustained multi-threaded load across N sequential live `mo push` upgrades
   proving 0 dropped HTTP/SSE/WS requests, 0 lost jobs, and bounded RSS/FDs.
@@ -70,6 +70,7 @@ use Jobs
 use Json
 use Migrations
 use Process
+use PubSub
 use Session
 use Web
 use WebTest
@@ -221,7 +222,7 @@ struct Ctx
   rng: SecureRandom
   procs: Processes
   ledger: AppLedger
-  pubsub: Pid(Web.PubSubCmd(Text))
+  pubsub: Pid(PubSub.PubSubCmd(Text))
   session_key: Bytes
   db_path: Text
 end
@@ -382,7 +383,7 @@ fn handle_create_note(ctx: Ctx, wctx: Web.Context, body: NoteInput) : Result(Not
     Ok(_): Unit
     Error(e): return Error(ServerFailed(reason: "#{{e}}"))
   end
-  case Web.pubsub_publish(ctx.pubsub, "notes", "{version}:#{{body.title}}")
+  case PubSub.publish(ctx.pubsub, "notes", "{version}:#{{body.title}}")
     Ok(_): Unit
     Error(_): Unit
   end
@@ -447,9 +448,9 @@ fn handle_sse(ctx: Ctx, _wctx: Web.Context, stream: HttpServer.SseStream) : Unit
   case ctx.procs.open_mailbox[Text](8)
     Error(_): stream.close
     Ok((sub_pid, sub_box)):
-      case Web.pubsub_subscribe(ctx.procs, ctx.pubsub, "sse-ping", sub_pid)
+      case PubSub.subscribe(ctx.procs, ctx.pubsub, "sse-ping", sub_pid)
         Ok(_):
-          case Web.pubsub_publish(ctx.pubsub, "sse-ping", "live-{version}")
+          case PubSub.publish(ctx.pubsub, "sse-ping", "live-{version}")
             Ok(_): Unit
             Error(_): Unit
           end
@@ -464,7 +465,7 @@ fn handle_sse(ctx: Ctx, _wctx: Web.Context, stream: HttpServer.SseStream) : Unit
             Ok(_): Unit
             Error(_): Unit
           end
-          case Web.pubsub_unsubscribe(ctx.pubsub, "sse-ping", sub_pid)
+          case PubSub.unsubscribe(ctx.pubsub, "sse-ping", sub_pid)
             Ok(_): Unit
             Error(_): Unit
           end
@@ -483,11 +484,11 @@ fn handle_ws(ctx: Ctx, _wctx: Web.Context, sock: HttpServer.WebSocket) : Unit
         Error(_): Unit
       end
     Ok((sub_pid, sub_box)):
-      case Web.pubsub_subscribe(ctx.procs, ctx.pubsub, "ws-echo", sub_pid)
+      case PubSub.subscribe(ctx.procs, ctx.pubsub, "ws-echo", sub_pid)
         Ok(_):
           case sock.receive(5.seconds)
             Ok(HttpServer.WsText(msg)):
-              case Web.pubsub_publish(ctx.pubsub, "ws-echo", "{version}:#{{msg}}")
+              case PubSub.publish(ctx.pubsub, "ws-echo", "{version}:#{{msg}}")
                 Ok(_): Unit
                 Error(_): Unit
               end
@@ -501,7 +502,7 @@ fn handle_ws(ctx: Ctx, _wctx: Web.Context, sock: HttpServer.WebSocket) : Unit
               end
             Ok(_) | Error(_): Unit
           end
-          case Web.pubsub_unsubscribe(ctx.pubsub, "ws-echo", sub_pid)
+          case PubSub.unsubscribe(ctx.pubsub, "ws-echo", sub_pid)
             Ok(_): Unit
             Error(_): Unit
           end
@@ -534,7 +535,7 @@ fn build_router() : Web.Router(Ctx)
   Web.with_openapi(base, "Arvo Pressure", "0.9.5")
 end
 
-fn relay_loop(inbox: Mailbox(Unit), state: (Processes, Pid(Web.PubSubCmd(Text)), AppLedger, Int)) : Unit
+fn relay_loop(inbox: Mailbox(Unit), state: (Processes, Pid(PubSub.PubSubCmd(Text)), AppLedger, Int)) : Unit
   (procs, ps, ledger, seq_init) = state
   var seq = seq_init
   var running = true
@@ -550,11 +551,11 @@ fn relay_loop(inbox: Mailbox(Unit), state: (Processes, Pid(Web.PubSubCmd(Text)),
           Error(_): running = false
           Ok((sub_pid, sub_box)):
             topic = "relay-#{{seq}}"
-            case Web.pubsub_subscribe(procs, ps, topic, sub_pid)
+            case PubSub.subscribe(procs, ps, topic, sub_pid)
               Ok(_): Unit
               Error(_): Unit
             end
-            case Web.pubsub_publish(ps, topic, "{version}:#{{seq}}")
+            case PubSub.publish(ps, topic, "{version}:#{{seq}}")
               Ok(_): Unit
               Error(_): Unit
             end
@@ -562,7 +563,7 @@ fn relay_loop(inbox: Mailbox(Unit), state: (Processes, Pid(Web.PubSubCmd(Text)),
               Ok(v): v == "{version}:#{{seq}}"
               Error(_): false
             end
-            case Web.pubsub_unsubscribe(ps, topic, sub_pid)
+            case PubSub.unsubscribe(ps, topic, sub_pid)
               Ok(_): Unit
               Error(_): Unit
             end
@@ -602,7 +603,7 @@ fn main(
   end
 
   if not ledger.relay_ready
-    persistent_ps = Web.pubsub_start[Text](procs) or stop "persistent pubsub"
+    persistent_ps = PubSub.start[Text](procs) or stop "persistent pubsub"
     ledger.mark_relay(persistent_ps.id.to_text)
     _ = procs.spawn[Unit](
       Process.SpawnOptions(mailbox_capacity: 64, max_heap_bytes: 1073741824),
@@ -612,7 +613,7 @@ fn main(
     ) or stop "spawn relay"
   end
 
-  req_ps = Web.pubsub_start[Text](procs) or stop "req pubsub"
+  req_ps = PubSub.start[Text](procs) or stop "req pubsub"
   worker_cfg = Jobs.WorkerConfig(
     sql: sql,
     db_path: db_path,
@@ -649,7 +650,7 @@ fn main(
   end
   clock.sleep(300.milliseconds)
   Worker.stop_pool(pool)
-  _ = Web.pubsub_stop(procs, req_ps)
+  _ = PubSub.shutdown(procs, req_ps)
   Unit
 end
 
@@ -660,7 +661,7 @@ test "zero-socket WebTest exercises Arvo auth, CSRF, Inertia, OpenAPI, and SQLit
   rng = SecureRandom.seeded(99)
   procs = Processes.simulated(17)
   ledger = Actor.start_at(AppLedger, t0)
-  ps = Web.pubsub_start[Text](procs) or stop "ps"
+  ps = PubSub.start[Text](procs) or stop "ps"
   key = Bytes.from_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") or stop "key"
   ctx = Ctx(
     sql: sql,
@@ -705,7 +706,7 @@ test "zero-socket WebTest exercises Arvo auth, CSRF, Inertia, OpenAPI, and SQLit
     WebTest.prepare(c1, HttpServer.post("/notes").with_json(NoteInput(title: "hello-arvo")))
   )
   assert ok_note.status == 201
-  assert Web.pubsub_stop(procs, ps)
+  assert PubSub.shutdown(procs, ps)
 end
 '''
 

@@ -7,6 +7,7 @@ parse_multipart,
 field,
 file
 use HttpServer
+use Url
 
 max_urlencoded_bytes = 1048576
 max_urlencoded_fields = 1024
@@ -72,8 +73,8 @@ fn parse_urlencoded(req: HttpServer.Request) : Result(Map(Text, List(Text)), For
     pieces = part.split("=")
     k_raw = pieces.first or ""
     v_raw = if pieces.size > 1: pieces.drop(1).join("=") else: ""
-    k = try HttpServer.percent_decode(k_raw, true).or_fail(InvalidUtf8)
-    v = try HttpServer.percent_decode(v_raw, true).or_fail(InvalidUtf8)
+    k = try Url.percent_decode_form(k_raw).or_fail(InvalidUtf8)
+    v = try Url.percent_decode_form(v_raw).or_fail(InvalidUtf8)
     out = append_field(out, k, v)
   end
   Ok(out)
