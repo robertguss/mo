@@ -321,6 +321,25 @@ fn format_stdin(options: FormatOptions, output: &mut dyn Write, errors: &mut dyn
 }
 
 #[must_use]
+pub(crate) fn format_source_str(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    if (bytes.len() as u64) > MO_LIMIT_FILE_SIZE {
+        return None;
+    }
+    let mut sources = SourceMap::new();
+    let mut diags = DiagBag::new();
+    sources
+        .add_bytes(b"<stdin>".to_vec(), bytes.to_vec())
+        .ok()?;
+    let options = FormatOptions::new(100, display_width_bytes);
+    let rendered = run_parse_and_format(&sources, &mut diags, options).ok()??;
+    if diags.has_any() {
+        return None;
+    }
+    String::from_utf8(rendered).ok()
+}
+
+#[must_use]
 pub fn format_files(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     let options = FormatOptions::new(100, display_width_bytes);
     if cli.stdin_mode {

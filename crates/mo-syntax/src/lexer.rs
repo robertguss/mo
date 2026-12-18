@@ -13,6 +13,22 @@ pub struct Token {
     pub column: u32,
 }
 
+#[must_use]
+pub fn lex_tokens(source: &SourceFile, file: u32, budget: usize) -> Vec<Token> {
+    let mut lexer = Lexer::new(source, file);
+    let mut tree = SyntaxTree::with_budget(budget);
+    let mut diags = DiagBag::new();
+    let mut tokens = Vec::new();
+    loop {
+        let tok = lexer.next_token(&mut tree, &mut diags);
+        if tok.kind == TokenKind::Eof {
+            break;
+        }
+        tokens.push(tok);
+    }
+    tokens
+}
+
 impl Token {
     #[must_use]
     pub const fn empty(file: u32) -> Self {

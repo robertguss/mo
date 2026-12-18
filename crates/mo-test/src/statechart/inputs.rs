@@ -10,6 +10,7 @@ use mo_heap::saved::encode_canonical_value;
 use mo_heap::{Heap, HeapObj, Value};
 
 use crate::inputs::{InputLimits, InputResult, Inputs};
+use crate::recovery::RECOVERY_EPOCH;
 
 pub(super) struct HarvestedScalars {
     pub ints: Vec<i64>,
@@ -111,6 +112,56 @@ pub(super) fn harvest_scalars(
     }
 }
 
+fn combine_field_domains(field_domains: &[Vec<Value>], max_combos: usize) -> Vec<Vec<Value>> {
+    if field_domains.is_empty() || field_domains.iter().any(Vec::is_empty) {
+        return Vec::new();
+    }
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    let base: Vec<Value> = field_domains.iter().map(|d| d[0].clone()).collect();
+    out.push(base.clone());
+    if out.len() >= max_combos {
+        return out;
+    }
+    for (pos, dom) in field_domains.iter().enumerate() {
+        for val in dom.iter().skip(1).take(3) {
+            if out.len() >= max_combos {
+                return out;
+            }
+            let mut combo = base.clone();
+            combo[pos] = val.clone();
+            out.push(combo);
+        }
+    }
+    let mut idx = vec![0usize; field_domains.len()];
+    loop {
+        if out.len() >= max_combos {
+            break;
+        }
+        let non_zero_count = idx.iter().filter(|&&i| i != 0).count();
+        if non_zero_count >= 2 {
+            let combo: Vec<Value> = field_domains
+                .iter()
+                .zip(idx.iter())
+                .map(|(dom, &i)| dom[i].clone())
+                .collect();
+            out.push(combo);
+        }
+        let mut pos = field_domains.len();
+        while pos > 0 {
+            pos -= 1;
+            idx[pos] += 1;
+            if idx[pos] < field_domains[pos].len().min(3) {
+                break;
+            }
+            idx[pos] = 0;
+            if pos == 0 {
+                return out;
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn small_values_for_type(
     types: &TypeTable,
     heap: &Heap,
@@ -139,6 +190,18 @@ pub(super) fn small_values_for_type(
             }
             Some(vals.into_iter().take(6).map(Value::Int).collect())
         }
+        TypeKind::Time => {
+            let mut vals = Vec::new();
+            for &t in &scalars.future_times {
+                if vals.len() < 4 && !vals.contains(&t) {
+                    vals.push(t);
+                }
+            }
+            if !vals.contains(&RECOVERY_EPOCH) {
+                vals.push(RECOVERY_EPOCH);
+            }
+            Some(vals.into_iter().take(4).map(Value::Time).collect())
+        }
         TypeKind::Text => {
             let mut vals = Vec::new();
             for s in &scalars.texts {
@@ -154,6 +217,54 @@ pub(super) fn small_values_for_type(
             let mut out = Vec::new();
             for s in vals.into_iter().take(4) {
                 if let Ok(v) = heap.alloc_text(s) {
+                    out.push(v);
+                }
+            }
+            if out.is_empty() { None } else { Some(out) }
+        }
+        TypeKind::Record => {
+            let layout = types.find_record_layout(ty)?;
+            if td.fields.is_empty() {
+                return heap
+                    .construct(types, layout, Vec::new())
+                    .ok()
+                    .map(|v| vec![v]);
+            }
+            let mut field_domains = Vec::with_capacity(td.fields.len());
+            for f in &td.fields {
+                let dom = small_values_for_type(types, heap, f.ty, scalars, depth + 1)?;
+                if dom.is_empty() {
+                    return None;
+                }
+                field_domains.push(dom);
+            }
+            let mut out = Vec::new();
+            for fields in combine_field_domains(&field_domains, 8) {
+                if let Ok(v) = heap.construct(types, layout, fields) {
+                    out.push(v);
+                }
+            }
+            if out.is_empty() { None } else { Some(out) }
+        }
+        TypeKind::Tuple => {
+            let layout = types.find_tuple_layout(ty)?;
+            if td.parameters.is_empty() {
+                return heap
+                    .construct(types, layout, Vec::new())
+                    .ok()
+                    .map(|v| vec![v]);
+            }
+            let mut field_domains = Vec::with_capacity(td.parameters.len());
+            for &pty in &td.parameters {
+                let dom = small_values_for_type(types, heap, pty, scalars, depth + 1)?;
+                if dom.is_empty() {
+                    return None;
+                }
+                field_domains.push(dom);
+            }
+            let mut out = Vec::new();
+            for fields in combine_field_domains(&field_domains, 8) {
+                if let Ok(v) = heap.construct(types, layout, fields) {
                     out.push(v);
                 }
             }
@@ -185,15 +296,7 @@ pub(super) fn small_values_for_type(
                     has_unbuilt_payload_case = true;
                     continue;
                 }
-                let samples = if field_domains.len() == 1 {
-                    field_domains[0]
-                        .iter()
-                        .take(2)
-                        .map(|v| vec![v.clone()])
-                        .collect::<Vec<_>>()
-                } else {
-                    vec![field_domains.iter().map(|d| d[0].clone()).collect()]
-                };
+                let samples = combine_field_domains(&field_domains, 4);
                 for args in samples {
                     if let Ok(v) = heap.make_case(types, ty, tag as u32, args) {
                         out.push(v);

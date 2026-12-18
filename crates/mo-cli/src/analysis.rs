@@ -2,8 +2,8 @@ use mo_base::{DiagBag, SourceMap, Span};
 use mo_check::load::{SyntaxCache, load_program_for_ide};
 use mo_check::{
     CheckOptions, CheckedBindingId, CheckedBody, CheckedProgram, LibraryMode, LoadOptions,
-    ModuleId, SymRef, check_program, check_program_with_options, default_embedded_library,
-    load_program_overlay,
+    ModuleId, ModuleSet, SymRef, check_program, check_program_with_options,
+    default_embedded_library,
 };
 use mo_core::check_program_services;
 use mo_def::limits::MO_CLI_CHECK_SIZE;
@@ -20,39 +20,18 @@ pub struct Analysis {
     pub program: Option<CheckedProgram>,
 }
 
-pub(crate) fn analyze(
-    entry: &[u8],
-    library: Option<&[u8]>,
-    overlay: &[(Vec<u8>, Vec<u8>)],
-) -> Analysis {
-    let mut sources = SourceMap::new();
-    let mut diags = DiagBag::new();
-    let options = load_options(library);
-    let program = run_on_source_stack(|| {
-        let modules = load_program_overlay(&mut sources, entry, &options, overlay, &mut diags)?;
-        if diags.has_any() {
-            return None;
-        }
-        let program = check_program(Some(&sources), modules, &mut diags)?;
-        if diags.has_any() {
-            return None;
-        }
-        if let Some(lowered) = lower_services(&program, Some(&sources), &mut diags)
-            && !diags.has_any()
-        {
-            let services = (!lowered.services.items.is_empty()).then_some(&lowered.services);
-            let _ = check_program_services(&lowered.arena, &lowered.program, services, &mut diags);
-        }
-        Some(program)
+fn modules_have_specs(modules: &ModuleSet) -> bool {
+    modules.modules.iter().filter(|m| !m.library).any(|m| {
+        let tree = &m.syntax.tree;
+        (0..tree.node_count()).any(|id| {
+            matches!(
+                tree.node(mo_syntax::NodeId(id as u32)).kind,
+                mo_syntax::SyntaxKind::Examples
+                    | mo_syntax::SyntaxKind::Promise
+                    | mo_syntax::SyntaxKind::Test
+            )
+        })
     })
-    .ok()
-    .flatten();
-    diags.sort();
-    Analysis {
-        sources,
-        diags,
-        program,
-    }
 }
 
 fn load_options(library: Option<&[u8]>) -> LoadOptions {
@@ -116,37 +95,77 @@ impl WorkspaceCache {
         library: Option<&[u8]>,
         overlay: &[(Vec<u8>, Vec<u8>)],
     ) -> Analysis {
-        let fast = self.analyze(entry, library, overlay);
-        if !fast.diags.has_any()
-            && fast.program.as_ref().is_some_and(|program| {
-                program
-                    .modules
-                    .modules
-                    .iter()
-                    .filter(|m| !m.library)
-                    .any(|m| {
-                        let tree = &m.syntax.tree;
-                        (0..tree.node_count()).any(|id| {
-                            matches!(
-                                tree.node(mo_syntax::NodeId(id as u32)).kind,
-                                mo_syntax::SyntaxKind::Examples
-                                    | mo_syntax::SyntaxKind::Promise
-                                    | mo_syntax::SyntaxKind::Test
-                            )
-                        })
-                    })
-            })
-        {
-            let checked = analyze(entry, library, overlay);
-            if checked.program.is_some() {
-                return checked;
-            }
+        let mut sources = SourceMap::new();
+        let mut diags = DiagBag::new();
+        let options = load_options(library);
+        let Some(modules) = run_on_source_stack(|| {
+            load_program_for_ide(
+                &mut sources,
+                entry,
+                &options,
+                overlay,
+                &mut diags,
+                &mut self.syntax,
+            )
+        })
+        .ok()
+        .flatten() else {
+            diags.sort();
             return Analysis {
-                diags: checked.diags,
-                ..fast
+                sources,
+                diags,
+                program: None,
             };
+        };
+        if !diags.has_any() && modules_have_specs(&modules) {
+            let program = run_on_source_stack(|| {
+                let program = check_program(Some(&sources), modules, &mut diags)?;
+                if diags.has_any() {
+                    return None;
+                }
+                if let Some(lowered) = lower_services(&program, Some(&sources), &mut diags)
+                    && !diags.has_any()
+                {
+                    let services =
+                        (!lowered.services.items.is_empty()).then_some(&lowered.services);
+                    let _ = check_program_services(
+                        &lowered.arena,
+                        &lowered.program,
+                        services,
+                        &mut diags,
+                    );
+                }
+                Some(program)
+            })
+            .ok()
+            .flatten();
+            diags.sort();
+            if program.is_some() {
+                return Analysis {
+                    sources,
+                    diags,
+                    program,
+                };
+            }
+            let partial = self.analyze(entry, library, overlay);
+            return Analysis { diags, ..partial };
         }
-        fast
+        let program = run_on_source_stack(|| {
+            check_program_with_options(
+                Some(&sources),
+                modules,
+                &mut diags,
+                CheckOptions { ide_mode: true },
+            )
+        })
+        .ok()
+        .flatten();
+        diags.sort();
+        Analysis {
+            sources,
+            diags,
+            program,
+        }
     }
 }
 

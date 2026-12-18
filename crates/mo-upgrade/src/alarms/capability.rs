@@ -2,69 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mo_check::capability_allowed;
 
-use crate::diff::CapabilityWidening;
+use crate::diff::{AttenuationArg, AttenuationCall, CapabilityWidening};
 
 use super::DiffAlarm;
-
-fn attenuation_prefix(entry: &str) -> &str {
-    entry.split('(').next().unwrap_or(entry)
-}
-
-fn parse_string_list_items(entry: &str) -> Option<BTreeSet<String>> {
-    let start = entry.find('[')?;
-    let end = entry.rfind(']')?;
-    if end <= start {
-        return None;
-    }
-    let slice = &entry[start + 1..end];
-    let mut set = BTreeSet::new();
-    let mut cur = String::new();
-    let mut in_str = false;
-    let mut escaped = false;
-    let mut saw_str = false;
-    for ch in slice.chars() {
-        if in_str {
-            if escaped {
-                cur.push(ch);
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_str = false;
-                set.insert(std::mem::take(&mut cur));
-            } else {
-                cur.push(ch);
-            }
-        } else if ch == '"' {
-            in_str = true;
-            saw_str = true;
-        }
-    }
-    if saw_str && !in_str { Some(set) } else { None }
-}
-
-fn parse_single_string_arg(entry: &str) -> Option<String> {
-    let start = entry.find('(')?;
-    let end = entry.rfind(')')?;
-    if end <= start {
-        return None;
-    }
-    let inner = entry[start + 1..end].trim();
-    if inner.starts_with('"') && inner.ends_with('"') && inner.len() >= 2 {
-        Some(inner[1..inner.len() - 1].to_string())
-    } else {
-        None
-    }
-}
-
-fn parse_single_int_arg(entry: &str) -> Option<i64> {
-    let start = entry.find('(')?;
-    let end = entry.rfind(')')?;
-    if end <= start {
-        return None;
-    }
-    entry[start + 1..end].trim().parse::<i64>().ok()
-}
 
 fn path_is_within_or_equal(child: &str, parent: &str) -> bool {
     let c = child.trim_end_matches('/');
@@ -75,37 +15,31 @@ fn path_is_within_or_equal(child: &str, parent: &str) -> bool {
     c == p || c.strip_prefix(p).is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn attenuation_covered_by(new_entry: &str, old_entry: &str) -> bool {
+fn attenuation_covered_by(new_entry: &AttenuationCall, old_entry: &AttenuationCall) -> bool {
     if new_entry == old_entry {
         return true;
     }
-    if attenuation_prefix(new_entry) != attenuation_prefix(old_entry) {
+    if new_entry.native != old_entry.native {
         return false;
     }
-    if let (Some(oset), Some(nset)) = (
-        parse_string_list_items(old_entry),
-        parse_string_list_items(new_entry),
-    ) {
-        return nset.iter().all(|x| oset.contains(x));
+    match (old_entry.args.as_slice(), new_entry.args.as_slice()) {
+        ([AttenuationArg::TextList(old_items)], [AttenuationArg::TextList(new_items)]) => {
+            let old_set: BTreeSet<&str> = old_items.iter().map(String::as_str).collect();
+            new_items.iter().all(|x| old_set.contains(x.as_str()))
+        }
+        ([AttenuationArg::Text(old_path)], [AttenuationArg::Text(new_path)])
+            if new_entry.native.ends_with(".within") =>
+        {
+            path_is_within_or_equal(new_path, old_path)
+        }
+        ([AttenuationArg::Int(old_n)], [AttenuationArg::Int(new_n)])
+            if new_entry.native.ends_with(".max_children")
+                || new_entry.native.ends_with(".limit") =>
+        {
+            *new_n >= 0 && *new_n <= *old_n
+        }
+        _ => false,
     }
-    let prefix = attenuation_prefix(new_entry);
-    if prefix.ends_with(".within")
-        && let (Some(op), Some(np)) = (
-            parse_single_string_arg(old_entry),
-            parse_single_string_arg(new_entry),
-        )
-    {
-        return path_is_within_or_equal(&np, &op);
-    }
-    if (prefix.ends_with(".max_children") || prefix.ends_with(".limit"))
-        && let (Some(on), Some(nn)) = (
-            parse_single_int_arg(old_entry),
-            parse_single_int_arg(new_entry),
-        )
-    {
-        return nn >= 0 && nn <= on;
-    }
-    false
 }
 
 #[expect(
@@ -115,10 +49,10 @@ fn attenuation_covered_by(new_entry: &str, old_entry: &str) -> bool {
 pub(super) fn check_capability_alarms(
     old_caps: &[String],
     added_caps: &[String],
-    old_att: &[String],
-    new_att: &[String],
-    added_att: &[String],
-    removed_att: &[String],
+    old_att: &[AttenuationCall],
+    new_att: &[AttenuationCall],
+    added_att: &[AttenuationCall],
+    removed_att: &[AttenuationCall],
     dep_widened: &[CapabilityWidening],
     alarms: &mut Vec<DiffAlarm>,
 ) {
@@ -143,36 +77,30 @@ pub(super) fn check_capability_alarms(
         });
     }
 
-    let mut old_by_prefix: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut old_by_prefix: BTreeMap<&str, Vec<&AttenuationCall>> = BTreeMap::new();
     for a in old_att {
-        old_by_prefix
-            .entry(attenuation_prefix(a))
-            .or_default()
-            .push(a.as_str());
+        old_by_prefix.entry(a.native.as_str()).or_default().push(a);
     }
-    let mut new_by_prefix: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut new_by_prefix: BTreeMap<&str, Vec<&AttenuationCall>> = BTreeMap::new();
     for a in new_att {
-        new_by_prefix
-            .entry(attenuation_prefix(a))
-            .or_default()
-            .push(a.as_str());
+        new_by_prefix.entry(a.native.as_str()).or_default().push(a);
     }
 
     for add in added_att {
-        let prefix = attenuation_prefix(add);
+        let prefix = add.native.as_str();
         if let Some(old_list) = old_by_prefix.get(prefix)
             && !old_list.iter().any(|old| attenuation_covered_by(add, old))
         {
             alarms.push(DiffAlarm {
                 kind: "capability_widened",
                 subject: prefix.to_string(),
-                detail: format!("attenuation widened: added {add}"),
+                detail: format!("attenuation widened: added {}", add.display),
             });
         }
     }
 
     for rem in removed_att {
-        let prefix = attenuation_prefix(rem);
+        let prefix = rem.native.as_str();
         let replaced_by_narrower = added_att.iter().any(|add| attenuation_covered_by(add, rem));
         let new_count = new_by_prefix.get(prefix).map_or(0, Vec::len);
         let old_count = old_by_prefix.get(prefix).map_or(0, Vec::len);
@@ -180,7 +108,7 @@ pub(super) fn check_capability_alarms(
             alarms.push(DiffAlarm {
                 kind: "capability_widened",
                 subject: prefix.to_string(),
-                detail: format!("attenuation removed: {rem}"),
+                detail: format!("attenuation removed: {}", rem.display),
             });
         }
     }

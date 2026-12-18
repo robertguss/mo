@@ -10,6 +10,8 @@ use mo_codegen::compile_services;
 use mo_def::ErrorCode;
 use mo_def::limits::{MO_CLI_ANCHOR_INSTRUCTIONS, MO_CLI_CHECK_SIZE};
 use mo_lower::lower_test_services;
+use mo_syntax::lexer::lex_tokens;
+use mo_syntax::{NodeId, SyntaxKind, SyntaxTree, TokenKind};
 use mo_test::anchors::check_anchors;
 use mo_vm::{Image, Limits};
 
@@ -29,6 +31,51 @@ fn raw_slice(sources: &SourceMap, span: Span) -> Option<String> {
     let sf = sources.get(span.file)?;
     let bytes = sf.bytes().get(span.start as usize..span.end as usize)?;
     std::str::from_utf8(bytes).ok().map(str::to_string)
+}
+
+fn unwrap_group(tree: &SyntaxTree, mut id: NodeId) -> NodeId {
+    while tree.node(id).kind == SyntaxKind::Group {
+        let Some(inner) = tree.node(id).children.first().copied().flatten() else {
+            break;
+        };
+        id = inner;
+    }
+    id
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn ast_fingerprint_into(tree: &SyntaxTree, id: NodeId, out: &mut Vec<u8>) {
+    let nid = unwrap_group(tree, id);
+    let node = tree.node(nid);
+    out.push(node.kind as u8);
+    out.push(node.token as u8);
+    match tree.node_text(nid) {
+        Some(bytes) => {
+            out.push(1);
+            push_u32(out, bytes.len() as u32);
+            out.extend_from_slice(bytes);
+        }
+        None => out.push(0),
+    }
+    push_u32(out, node.children.len() as u32);
+    for child in &node.children {
+        match child {
+            Some(cid) => {
+                out.push(1);
+                ast_fingerprint_into(tree, *cid, out);
+            }
+            None => out.push(0),
+        }
+    }
+}
+
+fn ast_fingerprint(tree: &SyntaxTree, id: NodeId) -> Vec<u8> {
+    let mut out = Vec::new();
+    ast_fingerprint_into(tree, id, &mut out);
+    out
 }
 
 fn fn_key(prog: &CheckedProgram, fid: CheckedFuncId) -> String {
@@ -52,6 +99,14 @@ fn promise_conditions(sp: &CheckedSpec) -> Vec<String> {
         .collect()
 }
 
+fn promise_condition_fps(prog: &CheckedProgram, sp: &CheckedSpec) -> Vec<Vec<u8>> {
+    let tree = &prog.modules.module(sp.module).syntax.tree;
+    sp.conditions
+        .iter()
+        .map(|c| ast_fingerprint(tree, sp.body.expr(c.expression).syntax))
+        .collect()
+}
+
 fn anchor_text(prog: &CheckedProgram, sources: &SourceMap, anchor: &CheckedSpec) -> String {
     let span = prog
         .modules
@@ -65,18 +120,79 @@ fn anchor_text(prog: &CheckedProgram, sources: &SourceMap, anchor: &CheckedSpec)
         .unwrap_or_default()
 }
 
+fn anchor_fingerprint(prog: &CheckedProgram, anchor: &CheckedSpec) -> Vec<u8> {
+    ast_fingerprint(
+        &prog.modules.module(anchor.module).syntax.tree,
+        anchor.syntax,
+    )
+}
+
+fn lex_fragment_tokens(text: &str) -> Vec<(TokenKind, usize, usize)> {
+    let mut sm = SourceMap::new();
+    let Ok(fid) = sm.add_bytes(b"<fragment>".to_vec(), text.as_bytes().to_vec()) else {
+        return Vec::new();
+    };
+    let Some(sf) = sm.get(fid) else {
+        return Vec::new();
+    };
+    lex_tokens(sf, fid, MO_CLI_CHECK_SIZE as usize)
+        .into_iter()
+        .map(|tok| (tok.kind, tok.span.start as usize, tok.span.end as usize))
+        .collect()
+}
+
+fn find_promise_end_offset(prom_slice: &str) -> Option<usize> {
+    let tokens = lex_fragment_tokens(prom_slice);
+    tokens
+        .into_iter()
+        .rev()
+        .find(|(kind, _, _)| *kind == TokenKind::End)
+        .map(|(_, start, _)| start)
+}
+
 fn rewrite_param_labels(line: &str, old_params: &[String], new_params: &[String]) -> String {
     if old_params.len() != new_params.len() {
         return line.to_string();
     }
-    let mut out = line.to_string();
+    let mut rename_map: BTreeMap<&str, &str> = BTreeMap::new();
     for (op, np) in old_params.iter().zip(new_params.iter()) {
         if op != np && !op.is_empty() && !np.is_empty() {
-            let from = format!("{op}:");
-            let to = format!("{np}:");
-            out = out.replace(&from, &to);
+            rename_map.insert(op.as_str(), np.as_str());
         }
     }
+    if rename_map.is_empty() {
+        return line.to_string();
+    }
+    let tokens: Vec<(TokenKind, usize, usize)> = lex_fragment_tokens(line)
+        .into_iter()
+        .filter(|(k, _, _)| *k != TokenKind::Nl)
+        .collect();
+    let mut edits: Vec<(usize, usize, &str)> = Vec::new();
+    for i in 0..tokens.len() {
+        let (kind, start, end) = tokens[i];
+        if kind == TokenKind::Name
+            && tokens
+                .get(i + 1)
+                .is_some_and(|(next_k, _, _)| *next_k == TokenKind::Colon)
+            && let Some(ident) = line.get(start..end)
+            && let Some(&replacement) = rename_map.get(ident)
+        {
+            edits.push((start, end, replacement));
+        }
+    }
+    if edits.is_empty() {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    for (start, end, replacement) in edits {
+        if start >= cursor && end <= line.len() {
+            out.push_str(&line[cursor..start]);
+            out.push_str(replacement);
+            cursor = end;
+        }
+    }
+    out.push_str(&line[cursor..]);
     out
 }
 
@@ -88,27 +204,20 @@ fn function_param_names(prog: &CheckedProgram, fid: CheckedFuncId) -> Vec<String
         .collect()
 }
 
-fn modules_with_changed_defs(
-    old_s: &Side,
-    old_p: &CheckedProgram,
-    new_s: &Side,
-    new_p: &CheckedProgram,
-) -> BTreeSet<String> {
-    let collect = |s: &Side, p: &CheckedProgram| -> BTreeMap<String, BTreeMap<String, String>> {
-        let mut by_mod: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+fn modules_with_changed_defs(old_p: &CheckedProgram, new_p: &CheckedProgram) -> BTreeSet<String> {
+    let collect = |p: &CheckedProgram| -> BTreeMap<String, BTreeMap<String, Vec<u8>>> {
+        let mut by_mod: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
         for (idx, f) in p.functions.iter().enumerate() {
             let sym = p.interfaces.symbol(f.symbol);
             let m = p.modules.module(sym.module);
             if is_ignored_module(m) || m.is_black_box_test {
                 continue;
             }
-            let text = raw_slice(&s.sources, sym.declaration_span)
-                .map(|t| normalize_ws(&t))
-                .unwrap_or_default();
+            let fp = ast_fingerprint(&m.syntax.tree, sym.declaration);
             by_mod
                 .entry(m.name.clone())
                 .or_default()
-                .insert(fn_key(p, CheckedFuncId(idx as u32)), text);
+                .insert(fn_key(p, CheckedFuncId(idx as u32)), fp);
         }
         for c in &p.constants {
             let sym = p.interfaces.symbol(c.symbol);
@@ -116,18 +225,16 @@ fn modules_with_changed_defs(
             if is_ignored_module(m) || m.is_black_box_test {
                 continue;
             }
-            let text = raw_slice(&s.sources, sym.declaration_span)
-                .map(|t| normalize_ws(&t))
-                .unwrap_or_default();
+            let fp = ast_fingerprint(&m.syntax.tree, sym.declaration);
             by_mod
                 .entry(m.name.clone())
                 .or_default()
-                .insert(format!("const:{}.{}", m.name, sym.name), text);
+                .insert(format!("const:{}.{}", m.name, sym.name), fp);
         }
         by_mod
     };
-    let old_defs = collect(old_s, old_p);
-    let new_defs = collect(new_s, new_p);
+    let old_defs = collect(old_p);
+    let new_defs = collect(new_p);
     let mut changed = BTreeSet::new();
     for (mname, omap) in &old_defs {
         if new_defs.get(mname) != Some(omap) {
@@ -137,6 +244,30 @@ fn modules_with_changed_defs(
     changed
 }
 
+struct ForbidsSpliceReport {
+    accepted: Vec<String>,
+    unverified: Vec<(String, &'static str)>,
+}
+
+impl ForbidsSpliceReport {
+    fn empty() -> Self {
+        Self {
+            accepted: Vec::new(),
+            unverified: Vec::new(),
+        }
+    }
+
+    fn all_unverified(forbids_lines: &[String], reason: &'static str) -> Self {
+        Self {
+            accepted: Vec::new(),
+            unverified: forbids_lines
+                .iter()
+                .map(|line| (normalize_ws(line), reason))
+                .collect(),
+        }
+    }
+}
+
 fn test_old_forbids_against_new_promise(
     new_s: &Side,
     new_p: &CheckedProgram,
@@ -144,24 +275,27 @@ fn test_old_forbids_against_new_promise(
     new_prom_span: Span,
     forbids_lines: &[String],
     library: &LibraryMode,
-) -> Vec<String> {
+) -> ForbidsSpliceReport {
     if forbids_lines.is_empty() {
-        return Vec::new();
+        return ForbidsSpliceReport::empty();
     }
     let Some(sf) = new_s.sources.get(new_prom_span.file) else {
-        return Vec::new();
+        return ForbidsSpliceReport::all_unverified(forbids_lines, "missing promise source file");
     };
     let Ok(orig_text) = std::str::from_utf8(sf.bytes()) else {
-        return Vec::new();
+        return ForbidsSpliceReport::all_unverified(forbids_lines, "promise source is not UTF-8");
     };
     let end_pos = new_prom_span.end as usize;
     let start_pos = new_prom_span.start as usize;
     if start_pos >= end_pos || end_pos > orig_text.len() {
-        return Vec::new();
+        return ForbidsSpliceReport::all_unverified(forbids_lines, "invalid promise span");
     }
     let prom_slice = &orig_text[start_pos..end_pos];
-    let Some(end_rel) = prom_slice.rfind("end") else {
-        return Vec::new();
+    let Some(end_rel) = find_promise_end_offset(prom_slice) else {
+        return ForbidsSpliceReport::all_unverified(
+            forbids_lines,
+            "could not locate closing end token for promise",
+        );
     };
     let insert_at = start_pos + end_rel;
     let has_upgrade_old = new_p
@@ -170,7 +304,7 @@ fn test_old_forbids_against_new_promise(
         .iter()
         .any(|m| m.name == "UpgradeOld" || m.name.starts_with("UpgradeOld."));
 
-    let mut accepted = Vec::new();
+    let mut report = ForbidsSpliceReport::empty();
     for line in forbids_lines {
         let insertion = format!("\n    {line}\n");
         let insert_end = insert_at + insertion.len();
@@ -213,29 +347,47 @@ fn test_old_forbids_against_new_promise(
             &mut synth_diags,
         )
         .filter(|_| !synth_diags.has_any()) else {
+            report
+                .unverified
+                .push((normalize_ws(line), "spliced module failed to parse/load"));
             continue;
         };
         let Some(prog) = check_program(Some(&synth_sources), set, &mut synth_diags)
             .filter(|_| !synth_diags.has_any())
         else {
+            report
+                .unverified
+                .push((normalize_ws(line), "spliced anchor failed type checking"));
             continue;
         };
         let Some(lowered) = lower_test_services(&prog, Some(&synth_sources), &mut synth_diags)
             .filter(|_| !synth_diags.has_any())
         else {
+            report
+                .unverified
+                .push((normalize_ws(line), "spliced anchor failed lowering"));
             continue;
         };
         let svcs = (!lowered.services.items.is_empty()).then_some(&lowered.services);
         let Some(wire) = compile_services(&lowered.arena, &lowered.program, svcs, &mut synth_diags)
             .filter(|_| !synth_diags.has_any())
         else {
+            report
+                .unverified
+                .push((normalize_ws(line), "spliced anchor failed bytecode compile"));
             continue;
         };
         let Ok(bc) = load_bytecode(&wire) else {
+            report
+                .unverified
+                .push((normalize_ws(line), "spliced bytecode failed verification"));
             continue;
         };
         let Ok(image) = Image::init_bounded(bc, Limits::default(), MO_CLI_ANCHOR_INSTRUCTIONS)
         else {
+            report
+                .unverified
+                .push((normalize_ws(line), "spliced VM image failed initialization"));
             continue;
         };
         let mut anchor_diags = DiagBag::new();
@@ -254,10 +406,70 @@ fn test_old_forbids_against_new_promise(
                 && (d.primary.span.end as usize) <= insert_end
         });
         if spliced_hit {
-            accepted.push(normalize_ws(line));
+            report.accepted.push(normalize_ws(line));
         }
     }
-    accepted
+    report
+}
+
+fn is_trivial_assert_cond(tree: &SyntaxTree, id: NodeId) -> bool {
+    let nid = unwrap_group(tree, id);
+    let node = tree.node(nid);
+    match node.kind {
+        SyntaxKind::True => true,
+        SyntaxKind::Not => node
+            .children
+            .first()
+            .copied()
+            .flatten()
+            .is_some_and(|inner| tree.node(unwrap_group(tree, inner)).kind == SyntaxKind::False),
+        SyntaxKind::Binary if node.token == TokenKind::Eq => {
+            if let (Some(lhs), Some(rhs)) = (
+                node.children.first().copied().flatten(),
+                node.children.get(1).copied().flatten(),
+            ) {
+                ast_fingerprint(tree, lhs) == ast_fingerprint(tree, rhs)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TestSummary {
+    non_trivial_asserts: usize,
+    calls: usize,
+}
+
+fn summarize_test_body(tree: &SyntaxTree, root: NodeId) -> TestSummary {
+    let mut asserts = 0usize;
+    let mut calls = 0usize;
+    let mut stack = vec![root];
+    while let Some(nid) = stack.pop() {
+        let node = tree.node(nid);
+        match node.kind {
+            SyntaxKind::Assert => {
+                if let Some(cond) = node.children.first().copied().flatten()
+                    && !is_trivial_assert_cond(tree, cond)
+                {
+                    asserts += 1;
+                }
+            }
+            SyntaxKind::Call => {
+                calls += 1;
+            }
+            _ => {}
+        }
+        for child in node.children.iter().flatten() {
+            stack.push(*child);
+        }
+    }
+    TestSummary {
+        non_trivial_asserts: asserts,
+        calls,
+    }
 }
 
 struct AnchorSide<'a> {
@@ -275,20 +487,25 @@ fn check_anchor_deletions(
     let mut forbids_changed = false;
     for is_allows in [true, false] {
         let kind_label = if is_allows { "allows" } else { "forbids" };
-        let old_texts: Vec<String> = old
+        let old_items: Vec<(Vec<u8>, String)> = old
             .anchors
             .iter()
             .filter(|a| a.allows == is_allows)
-            .map(|a| anchor_text(old.program, &old.side.sources, a))
+            .map(|a| {
+                (
+                    anchor_fingerprint(old.program, a),
+                    anchor_text(old.program, &old.side.sources, a),
+                )
+            })
             .collect();
-        let mut remaining_new: Vec<String> = new
+        let mut remaining_new: Vec<Vec<u8>> = new
             .anchors
             .iter()
             .filter(|a| a.allows == is_allows)
-            .map(|a| anchor_text(new.program, &new.side.sources, a))
+            .map(|a| anchor_fingerprint(new.program, a))
             .collect();
-        for otext in &old_texts {
-            if let Some(pos) = remaining_new.iter().position(|n| n == otext) {
+        for (ofp, otext) in &old_items {
+            if let Some(pos) = remaining_new.iter().position(|n| n == ofp) {
                 remaining_new.remove(pos);
             } else {
                 if !is_allows {
@@ -321,8 +538,7 @@ where
             used_new[ni] = true;
         }
     }
-    for (oi, slot) in matched.iter_mut().enumerate() {
-        let _ = oi;
+    for slot in &mut matched {
         if slot.is_none()
             && let Some(ni) = used_new.iter().position(|u| !*u)
         {
@@ -390,7 +606,7 @@ fn check_service_spec_alarms(
             let oprom = &old_p.services[os].promises[op].spec;
             let nprom = &new_p.services[ns].promises[np].spec;
             (oprom.wording.is_some() && oprom.wording == nprom.wording)
-                || promise_conditions(oprom) == promise_conditions(nprom)
+                || promise_condition_fps(old_p, oprom) == promise_condition_fps(new_p, nprom)
         });
         for (idx, &(os, op)) in olist.iter().enumerate() {
             let oprom = &old_p.services[os].promises[op];
@@ -420,9 +636,9 @@ fn check_service_spec_alarms(
                 },
                 alarms,
             );
-            let oconds = promise_conditions(&oprom.spec);
-            let nconds = promise_conditions(&nprom.spec);
-            let all_preserved = oconds.iter().all(|oc| nconds.contains(oc));
+            let ocond_fps = promise_condition_fps(old_p, &oprom.spec);
+            let ncond_fps = promise_condition_fps(new_p, &nprom.spec);
+            let all_preserved = ocond_fps.iter().all(|oc| ncond_fps.contains(oc));
             let mod_changed = changed_mods.contains(&new_p.modules.module(nprom.spec.module).name);
             if !all_preserved || forbids_changed || mod_changed {
                 let old_forbids: Vec<String> = oprom
@@ -447,7 +663,7 @@ fn check_service_spec_alarms(
                     .tree
                     .node(nprom.spec.syntax)
                     .span;
-                let accepted = test_old_forbids_against_new_promise(
+                let report = test_old_forbids_against_new_promise(
                     new_s,
                     new_p,
                     nprom.spec.module,
@@ -455,17 +671,30 @@ fn check_service_spec_alarms(
                     &old_forbids,
                     library,
                 );
-                if !accepted.is_empty() {
-                    for line in accepted {
-                        alarms.push(DiffAlarm {
-                            kind: "spec_relaxed",
-                            subject: format!("{key}.{}", oprom.spec.number),
-                            detail: format!(
-                                "edited actor promise predicate now accepts previously forbidden anchor: {line}"
-                            ),
-                        });
-                    }
-                } else if !all_preserved {
+                let mut emitted_forbids = false;
+                for line in report.accepted {
+                    emitted_forbids = true;
+                    alarms.push(DiffAlarm {
+                        kind: "spec_relaxed",
+                        subject: format!("{key}.{}", oprom.spec.number),
+                        detail: format!(
+                            "edited actor promise predicate now accepts previously forbidden anchor: {line}"
+                        ),
+                    });
+                }
+                for (line, reason) in report.unverified {
+                    emitted_forbids = true;
+                    alarms.push(DiffAlarm {
+                        kind: "spec_relaxed",
+                        subject: format!("{key}.{}", oprom.spec.number),
+                        detail: format!(
+                            "could not verify old actor forbids anchor against edited promise ({reason}): {line}"
+                        ),
+                    });
+                }
+                if !emitted_forbids && !all_preserved {
+                    let oconds = promise_conditions(&oprom.spec);
+                    let nconds = promise_conditions(&nprom.spec);
                     alarms.push(DiffAlarm {
                         kind: "spec_relaxed",
                         subject: format!("{key}.{}", oprom.spec.number),
@@ -489,76 +718,120 @@ pub(super) fn check_spec_alarms(
     library: &LibraryMode,
     alarms: &mut Vec<DiffAlarm>,
 ) {
-    let mut old_tests: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut new_tests: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut old_examples: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut new_examples: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut old_tests: BTreeMap<String, Vec<(String, TestSummary)>> = BTreeMap::new();
+    let mut new_tests: BTreeMap<String, Vec<(String, TestSummary)>> = BTreeMap::new();
+    let mut old_examples: BTreeMap<String, Vec<(Vec<u8>, String)>> = BTreeMap::new();
+    let mut new_examples: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
     let mut old_promises: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut new_promises: BTreeMap<String, Vec<usize>> = BTreeMap::new();
 
-    let collect_specs = |s: &Side,
-                         p: &CheckedProgram,
-                         tests: &mut BTreeMap<String, Vec<String>>,
-                         examples: &mut BTreeMap<String, Vec<String>>,
-                         promises: &mut BTreeMap<String, Vec<usize>>| {
-        for (idx, sp) in p.specs.iter().enumerate() {
-            let m = p.modules.module(sp.module);
-            if is_ignored_module(m) {
-                continue;
-            }
-            let mname = m.name.clone();
-            match sp.kind {
-                CheckedSpecKind::Test => {
-                    let label = sp
-                        .wording
-                        .as_deref()
-                        .map(|w| String::from_utf8_lossy(w).into_owned())
-                        .unwrap_or_else(|| format!("test #{}", sp.number));
-                    tests.entry(mname).or_default().push(label);
-                }
-                CheckedSpecKind::Example => {
-                    if let Some(fid) = sp.subject {
-                        let span = m.syntax.tree.node(sp.syntax).span;
-                        let body = raw_slice(&s.sources, span)
-                            .map(|t| normalize_ws(&t))
-                            .unwrap_or_else(|| format!("example #{}", sp.number));
-                        examples.entry(fn_key(p, fid)).or_default().push(body);
-                    }
-                }
-                CheckedSpecKind::Promise => {
-                    if let Some(fid) = sp.subject {
-                        promises.entry(fn_key(p, fid)).or_default().push(idx);
-                    }
-                }
-                CheckedSpecKind::Anchor => {}
-            }
+    for (idx, sp) in old_p.specs.iter().enumerate() {
+        let m = old_p.modules.module(sp.module);
+        if is_ignored_module(m) {
+            continue;
         }
-    };
-    collect_specs(
-        old_s,
-        old_p,
-        &mut old_tests,
-        &mut old_examples,
-        &mut old_promises,
-    );
-    collect_specs(
-        new_s,
-        new_p,
-        &mut new_tests,
-        &mut new_examples,
-        &mut new_promises,
-    );
+        let mname = m.name.clone();
+        match sp.kind {
+            CheckedSpecKind::Test => {
+                let label = sp
+                    .wording
+                    .as_deref()
+                    .map(|w| String::from_utf8_lossy(w).into_owned())
+                    .unwrap_or_else(|| format!("test #{}", sp.number));
+                let summary = summarize_test_body(&m.syntax.tree, sp.syntax);
+                old_tests.entry(mname).or_default().push((label, summary));
+            }
+            CheckedSpecKind::Example => {
+                if let Some(fid) = sp.subject {
+                    let span = m.syntax.tree.node(sp.syntax).span;
+                    let fp = ast_fingerprint(&m.syntax.tree, sp.syntax);
+                    let body = raw_slice(&old_s.sources, span)
+                        .map(|t| normalize_ws(&t))
+                        .unwrap_or_else(|| format!("example #{}", sp.number));
+                    old_examples
+                        .entry(fn_key(old_p, fid))
+                        .or_default()
+                        .push((fp, body));
+                }
+            }
+            CheckedSpecKind::Promise => {
+                if let Some(fid) = sp.subject {
+                    old_promises
+                        .entry(fn_key(old_p, fid))
+                        .or_default()
+                        .push(idx);
+                }
+            }
+            CheckedSpecKind::Anchor => {}
+        }
+    }
+
+    for (idx, sp) in new_p.specs.iter().enumerate() {
+        let m = new_p.modules.module(sp.module);
+        if is_ignored_module(m) {
+            continue;
+        }
+        let mname = m.name.clone();
+        match sp.kind {
+            CheckedSpecKind::Test => {
+                let label = sp
+                    .wording
+                    .as_deref()
+                    .map(|w| String::from_utf8_lossy(w).into_owned())
+                    .unwrap_or_else(|| format!("test #{}", sp.number));
+                let summary = summarize_test_body(&m.syntax.tree, sp.syntax);
+                new_tests.entry(mname).or_default().push((label, summary));
+            }
+            CheckedSpecKind::Example => {
+                if let Some(fid) = sp.subject {
+                    let fp = ast_fingerprint(&m.syntax.tree, sp.syntax);
+                    new_examples.entry(fn_key(new_p, fid)).or_default().push(fp);
+                }
+            }
+            CheckedSpecKind::Promise => {
+                if let Some(fid) = sp.subject {
+                    new_promises
+                        .entry(fn_key(new_p, fid))
+                        .or_default()
+                        .push(idx);
+                }
+            }
+            CheckedSpecKind::Anchor => {}
+        }
+    }
 
     for (mname, olist) in &old_tests {
         let mut remaining = new_tests.get(mname).cloned().unwrap_or_default();
-        for t in olist {
-            if let Some(pos) = remaining.iter().position(|x| x == t) {
-                remaining.remove(pos);
+        for (label, osum) in olist {
+            if let Some(pos) = remaining.iter().position(|(x, _)| x == label) {
+                let (_, nsum) = remaining.remove(pos);
+                if osum.non_trivial_asserts > 0
+                    && nsum.non_trivial_asserts < osum.non_trivial_asserts
+                {
+                    alarms.push(DiffAlarm {
+                        kind: "spec_relaxed",
+                        subject: format!("{mname}.test"),
+                        detail: format!(
+                            "test `{label}` weakened: non-trivial assertions dropped from {} to {}",
+                            osum.non_trivial_asserts, nsum.non_trivial_asserts
+                        ),
+                    });
+                } else if osum.non_trivial_asserts == 0
+                    && nsum.non_trivial_asserts == 0
+                    && osum.calls > 0
+                    && nsum.calls == 0
+                {
+                    alarms.push(DiffAlarm {
+                        kind: "spec_relaxed",
+                        subject: format!("{mname}.test"),
+                        detail: format!("test `{label}` body was gutted"),
+                    });
+                }
             } else {
                 alarms.push(DiffAlarm {
                     kind: "spec_deleted",
                     subject: format!("{mname}.test"),
-                    detail: format!("test `{t}` was removed"),
+                    detail: format!("test `{label}` was removed"),
                 });
             }
         }
@@ -566,8 +839,8 @@ pub(super) fn check_spec_alarms(
 
     for (fkey, olist) in &old_examples {
         let mut remaining = new_examples.get(fkey).cloned().unwrap_or_default();
-        for ex in olist {
-            if let Some(pos) = remaining.iter().position(|x| x == ex) {
+        for (ofp, ex) in olist {
+            if let Some(pos) = remaining.iter().position(|x| x == ofp) {
                 remaining.remove(pos);
             } else {
                 alarms.push(DiffAlarm {
@@ -579,7 +852,7 @@ pub(super) fn check_spec_alarms(
         }
     }
 
-    let changed_mods = modules_with_changed_defs(old_s, old_p, new_s, new_p);
+    let changed_mods = modules_with_changed_defs(old_p, new_p);
 
     for (fkey, old_idxs) in &old_promises {
         let new_idxs = new_promises.get(fkey).map(Vec::as_slice).unwrap_or(&[]);
@@ -587,7 +860,7 @@ pub(super) fn check_spec_alarms(
             let osp = &old_p.specs[oi];
             let nsp = &new_p.specs[ni];
             (osp.wording.is_some() && osp.wording == nsp.wording)
-                || promise_conditions(osp) == promise_conditions(nsp)
+                || promise_condition_fps(old_p, osp) == promise_condition_fps(new_p, nsp)
         });
         for (idx, &oi) in old_idxs.iter().enumerate() {
             let osp = &old_p.specs[oi];
@@ -634,9 +907,9 @@ pub(super) fn check_spec_alarms(
                 alarms,
             );
 
-            let oconds = promise_conditions(osp);
-            let nconds = promise_conditions(nsp);
-            let all_preserved = oconds.iter().all(|oc| nconds.contains(oc));
+            let ocond_fps = promise_condition_fps(old_p, osp);
+            let ncond_fps = promise_condition_fps(new_p, nsp);
+            let all_preserved = ocond_fps.iter().all(|oc| ncond_fps.contains(oc));
             let mod_changed = changed_mods.contains(&new_p.modules.module(nsp.module).name);
             if !all_preserved || forbids_changed || mod_changed {
                 let old_params = osp
@@ -669,7 +942,7 @@ pub(super) fn check_spec_alarms(
                     .tree
                     .node(nsp.syntax)
                     .span;
-                let accepted = test_old_forbids_against_new_promise(
+                let report = test_old_forbids_against_new_promise(
                     new_s,
                     new_p,
                     nsp.module,
@@ -677,17 +950,30 @@ pub(super) fn check_spec_alarms(
                     &old_forbids,
                     library,
                 );
-                if !accepted.is_empty() {
-                    for line in accepted {
-                        alarms.push(DiffAlarm {
-                            kind: "spec_relaxed",
-                            subject: format!("{fkey}.promise.{}", osp.number),
-                            detail: format!(
-                                "edited promise predicate now accepts previously forbidden anchor: {line}"
-                            ),
-                        });
-                    }
-                } else if !all_preserved {
+                let mut emitted_forbids = false;
+                for line in report.accepted {
+                    emitted_forbids = true;
+                    alarms.push(DiffAlarm {
+                        kind: "spec_relaxed",
+                        subject: format!("{fkey}.promise.{}", osp.number),
+                        detail: format!(
+                            "edited promise predicate now accepts previously forbidden anchor: {line}"
+                        ),
+                    });
+                }
+                for (line, reason) in report.unverified {
+                    emitted_forbids = true;
+                    alarms.push(DiffAlarm {
+                        kind: "spec_relaxed",
+                        subject: format!("{fkey}.promise.{}", osp.number),
+                        detail: format!(
+                            "could not verify old forbids anchor against edited promise ({reason}): {line}"
+                        ),
+                    });
+                }
+                if !emitted_forbids && !all_preserved {
+                    let oconds = promise_conditions(osp);
+                    let nconds = promise_conditions(nsp);
                     alarms.push(DiffAlarm {
                         kind: "spec_relaxed",
                         subject: format!("{fkey}.promise.{}", osp.number),

@@ -731,6 +731,53 @@ fn workspace_cache_types_broken_overlays() {
 }
 
 #[test]
+fn workspace_cache_analyze_with_specs_reuses_syntax_cache_in_single_pass() {
+    use std::sync::Arc;
+
+    use crate::WorkspaceCache;
+
+    let dir = temp_dir("workspace-specs");
+    let main = dir.join("main.mo");
+    let helper = dir.join("helper.mo");
+    let main_src = "module Main\nuse Helper\n\nfn inc(x: Int) : Int\n  examples\n    inc(1) == 2\n  end\n  Helper.identity(x) + 1\nend\n";
+    fs::write(&main, "module Main\n").unwrap();
+    fs::write(
+        &helper,
+        "module Helper\nexpose identity\nfn identity(x: Int) : Int\n  x\nend\n",
+    )
+    .unwrap();
+    let entry = main.as_os_str().as_encoded_bytes();
+    let mut cache = WorkspaceCache::default();
+    let mut overlay = [(entry.to_vec(), main_src.as_bytes().to_vec())];
+
+    let first = cache.analyze_with_specs(entry, None, &overlay);
+    assert!(!first.diags.has_any(), "{:?}", first.diags.items());
+    assert!(!first.program.as_ref().unwrap().specs.is_empty());
+
+    overlay[0].1.push(b'\n');
+    let second = cache.analyze_with_specs(entry, None, &overlay);
+    assert!(!second.diags.has_any(), "{:?}", second.diags.items());
+    assert!(!second.program.as_ref().unwrap().specs.is_empty());
+
+    let helper_syntax = |analysis: &crate::Analysis| {
+        Arc::clone(
+            &analysis
+                .program
+                .as_ref()
+                .unwrap()
+                .modules
+                .modules
+                .iter()
+                .find(|m| m.name == "Helper")
+                .unwrap()
+                .syntax,
+        )
+    };
+    assert!(Arc::ptr_eq(&helper_syntax(&first), &helper_syntax(&second)));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn reuse_reports_if_case_and_deep_field_updates() {
     let dir = temp_dir("reuse");
     let source = dir.join("main.mo");

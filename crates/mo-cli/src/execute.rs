@@ -193,11 +193,11 @@ fn execute_pipeline(
                 &mut out.totals,
             );
             if cli.upgrade.receipt {
-                let (files, sha) = mo_test::compute_program_sha256(&program, sources);
+                let integrity = mo_test::compute_program_sha256(&program, sources);
                 let text = if cli.json {
-                    mo_test::render_test_receipt_json(&files, &sha, &out.totals, diags.has_any())
+                    mo_test::render_test_receipt_json(&integrity, &out.totals, diags.has_any())
                 } else {
-                    mo_test::render_test_receipt_text(&files, &sha, &out.totals, diags.has_any())
+                    mo_test::render_test_receipt_text(&integrity, &out.totals, diags.has_any())
                 };
                 if output.write_all(text.as_bytes()).is_err() || output.flush().is_err() {
                     let _ = diags.push(Diagnostic::new(
@@ -219,11 +219,11 @@ fn execute_pipeline(
             &mut out.totals,
         );
         if cli.upgrade.receipt {
-            let (files, sha) = mo_test::compute_program_sha256(&program, sources);
+            let integrity = mo_test::compute_program_sha256(&program, sources);
             let text = if cli.json {
-                mo_test::render_test_receipt_json(&files, &sha, &out.totals, diags.has_any())
+                mo_test::render_test_receipt_json(&integrity, &out.totals, diags.has_any())
             } else {
-                mo_test::render_test_receipt_text(&files, &sha, &out.totals, diags.has_any())
+                mo_test::render_test_receipt_text(&integrity, &out.totals, diags.has_any())
             };
             if output.write_all(text.as_bytes()).is_err() || output.flush().is_err() {
                 let _ = diags.push(Diagnostic::new(

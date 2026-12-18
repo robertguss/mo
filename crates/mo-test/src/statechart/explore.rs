@@ -40,6 +40,7 @@ struct CompiledJudge {
 
 struct ConcreteNode {
     bytes: Rc<[u8]>,
+    canon: Rc<[u8]>,
     now_us: i64,
     depth: u32,
     label: String,
@@ -108,7 +109,7 @@ struct ExploreCtx<'a> {
 
 struct BfsState {
     concrete_nodes: Vec<ConcreteNode>,
-    seen_states: HashMap<Vec<u8>, usize>,
+    seen_states: HashMap<(Vec<u8>, i64), usize>,
     label_to_id: BTreeMap<String, String>,
     proj_nodes: Vec<StatechartNode>,
     edge_set: BTreeSet<(String, String, String)>,
@@ -543,6 +544,7 @@ fn record_state_violation(bfs: &mut BfsState, rec: StateViolationRecord) {
     let trace = reconstruct_trace(&bfs.concrete_nodes, rec.cur_idx, Some(rec.step.clone()));
     bfs.concrete_nodes.push(ConcreteNode {
         bytes: rec.after_bytes,
+        canon: Rc::from([]),
         now_us: rec.next_now,
         depth: next_depth,
         label: rec.target_label,
@@ -869,7 +871,8 @@ fn explore_calls_from(
                         return Ok(true);
                     }
 
-                    if let Some(&existing_idx) = bfs.seen_states.get(&canon.bytes) {
+                    let seen_key = (canon.bytes.clone(), cur_now);
+                    if let Some(&existing_idx) = bfs.seen_states.get(&seen_key) {
                         let target_label = &bfs.concrete_nodes[existing_idx].label;
                         if let Some(target_proj_id) = bfs.label_to_id.get(target_label) {
                             bfs.edge_set.insert((
@@ -901,9 +904,11 @@ fn explore_calls_from(
                             tool_name.to_string(),
                         ));
                         let new_idx = bfs.concrete_nodes.len();
-                        bfs.seen_states.insert(canon.bytes, new_idx);
+                        let canon_rc: Rc<[u8]> = canon.bytes.clone().into();
+                        bfs.seen_states.insert(seen_key, new_idx);
                         bfs.concrete_nodes.push(ConcreteNode {
                             bytes: after_rc,
+                            canon: canon_rc,
                             now_us: cur_now,
                             depth: cur_depth + 1,
                             label: target_label,
@@ -968,12 +973,62 @@ fn explore_timers_from(
     let opts = ctx.opts;
     let file = compiled.image.file();
     let svc = &file.services[selected.service_idx];
-    if svc.timers.is_empty() {
-        return Ok(false);
-    }
     let cur_bytes = Rc::clone(&bfs.concrete_nodes[cur_idx].bytes);
+    let cur_canon = Rc::clone(&bfs.concrete_nodes[cur_idx].canon);
     let cur_now = bfs.concrete_nodes[cur_idx].now_us;
     let cur_depth = bfs.concrete_nodes[cur_idx].depth;
+    if svc.timers.is_empty() {
+        for &ft in &scalars.future_times {
+            let next_target = ft.saturating_add(1).min(MO_TIME_MAX_US);
+            if next_target <= cur_now {
+                continue;
+            }
+            let dur = next_target - cur_now;
+            let seen_key = (cur_canon.as_ref().to_vec(), next_target);
+            let edge_label = "advance".to_string();
+            if let Some(&existing_idx) = bfs.seen_states.get(&seen_key) {
+                let target_label = &bfs.concrete_nodes[existing_idx].label;
+                if let Some(target_proj_id) = bfs.label_to_id.get(target_label) {
+                    bfs.edge_set.insert((
+                        cur_proj_id.to_string(),
+                        target_proj_id.clone(),
+                        edge_label,
+                    ));
+                }
+            } else if bfs.concrete_nodes.len() >= opts.max_states as usize {
+                bfs.truncated = true;
+            } else {
+                let step = StatechartStep {
+                    is_timer: true,
+                    name: "clock".to_string(),
+                    args_display: Vec::new(),
+                    args_mo: Vec::new(),
+                    param_names: Vec::new(),
+                    duration_us: dur,
+                    now_us: next_target,
+                    reply_display: None,
+                    handler_failed: false,
+                };
+                let target_label = bfs.concrete_nodes[cur_idx].label.clone();
+                let target_proj_id =
+                    register_proj_label(&target_label, &mut bfs.label_to_id, &mut bfs.proj_nodes);
+                bfs.edge_set
+                    .insert((cur_proj_id.to_string(), target_proj_id, edge_label));
+                let new_idx = bfs.concrete_nodes.len();
+                bfs.seen_states.insert(seen_key, new_idx);
+                bfs.concrete_nodes.push(ConcreteNode {
+                    bytes: Rc::clone(&cur_bytes),
+                    canon: Rc::clone(&cur_canon),
+                    now_us: next_target,
+                    depth: cur_depth + 1,
+                    label: target_label,
+                    parent: Some((cur_idx, step)),
+                });
+                bfs.queue.push_back(new_idx);
+            }
+        }
+        return Ok(false);
+    }
     let durations = collect_advance_durations(cur_now, &compiled.timer_intervals, scalars);
 
     for (dur, _) in durations {
@@ -1182,7 +1237,18 @@ fn explore_timers_from(
             handler_failed: false,
         };
         let edge_label = format!("every {last_timer_name}");
-        if let Some(&existing_idx) = bfs.seen_states.get(&canon.bytes) {
+        let state_unchanged = canon.bytes.as_slice() == cur_canon.as_ref();
+        let crossed_deadline = scalars
+            .future_times
+            .iter()
+            .any(|&ft| ft > cur_now && ft <= next_target);
+        if state_unchanged && !crossed_deadline && cur_now != RECOVERY_EPOCH {
+            bfs.edge_set
+                .insert((cur_proj_id.to_string(), cur_proj_id.to_string(), edge_label));
+            continue;
+        }
+        let seen_key = (canon.bytes.clone(), next_target);
+        if let Some(&existing_idx) = bfs.seen_states.get(&seen_key) {
             let target_label = &bfs.concrete_nodes[existing_idx].label;
             if let Some(target_proj_id) = bfs.label_to_id.get(target_label) {
                 bfs.edge_set
@@ -1205,9 +1271,11 @@ fn explore_timers_from(
             bfs.edge_set
                 .insert((cur_proj_id.to_string(), target_proj_id, edge_label));
             let new_idx = bfs.concrete_nodes.len();
-            bfs.seen_states.insert(canon.bytes, new_idx);
+            let canon_rc: Rc<[u8]> = canon.bytes.into();
+            bfs.seen_states.insert(seen_key, new_idx);
             bfs.concrete_nodes.push(ConcreteNode {
                 bytes: after_rc,
+                canon: canon_rc,
                 now_us: next_target,
                 depth: cur_depth + 1,
                 label: target_label,
@@ -1283,9 +1351,11 @@ pub fn explore_statechart(
         compiled.view_fn,
     )?;
 
+    let init_canon_rc: Rc<[u8]> = init_canon.bytes.clone().into();
     let mut bfs = BfsState {
         concrete_nodes: vec![ConcreteNode {
             bytes: init_rc,
+            canon: init_canon_rc,
             now_us: RECOVERY_EPOCH,
             depth: 0,
             label: init_label.clone(),
@@ -1301,7 +1371,8 @@ pub fn explore_statechart(
         truncated: false,
         violation: None,
     };
-    bfs.seen_states.insert(init_canon.bytes, 0);
+    bfs.seen_states
+        .insert((init_canon.bytes, RECOVERY_EPOCH), 0);
     let init_proj_id = register_proj_label(&init_label, &mut bfs.label_to_id, &mut bfs.proj_nodes);
 
     if let Some(failure) = startup_violation {

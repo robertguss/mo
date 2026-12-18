@@ -8,7 +8,7 @@ use std::path::Path;
 
 use mo_check::{CheckedProgram, LibraryMode};
 
-use crate::diff::{CapabilityWidening, ContractItem, PubItem, Side};
+use crate::diff::{AttenuationCall, CapabilityWidening, ContractItem, PubItem, Side};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffAlarm {
@@ -33,10 +33,10 @@ pub(crate) struct AlarmInputs<'a> {
     pub new_p: &'a CheckedProgram,
     pub old_caps: &'a [String],
     pub added_caps: &'a [String],
-    pub old_att: &'a [String],
-    pub new_att: &'a [String],
-    pub added_att: &'a [String],
-    pub removed_att: &'a [String],
+    pub old_att: &'a [AttenuationCall],
+    pub new_att: &'a [AttenuationCall],
+    pub added_att: &'a [AttenuationCall],
+    pub removed_att: &'a [AttenuationCall],
     pub dep_widened: &'a [CapabilityWidening],
     pub old_pub: &'a [PubItem],
     pub new_pub: &'a [PubItem],

@@ -509,30 +509,36 @@ fn format_function_sig(prog: &CheckedProgram, sig: &FunctionSignature, out: &mut
         return;
     };
     let ft = prog.signatures.types.get(ty_id);
+    let mut param_map = BTreeMap::new();
     out.push('(');
     let params = ft.arguments.len().saturating_sub(1);
     for (i, &arg) in ft.arguments.iter().take(params).enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
-        format_type(prog, arg, out);
+        format_type_norm(prog, arg, &mut param_map, out);
     }
     out.push_str(") : ");
     if let Some(&ret) = ft.arguments.last() {
-        format_type(prog, ret, out);
+        format_type_norm(prog, ret, &mut param_map, out);
     } else {
         out.push_str("Unit");
     }
     let ab_names = ["Equal", "Hash", "Order", "Text", "Number", "Json"];
-    let mut any_req = false;
+    let mut norm_reqs = Vec::new();
     for (i, req) in sig.requirements.iter().enumerate() {
         if req.is_empty() {
             continue;
         }
-        out.push_str(if any_req { ", " } else { " where " });
-        out.push_str(&prog.signatures.types.get(sig.type_parameters[i]).name);
-        out.push_str(": ");
-        any_req = true;
+        let tp_name = &prog.signatures.types.get(sig.type_parameters[i]).name;
+        let next = param_map.len();
+        let idx = *param_map.entry(tp_name.clone()).or_insert(next);
+        norm_reqs.push((idx, req));
+    }
+    norm_reqs.sort_by_key(|(idx, _)| *idx);
+    for (pos, (tp_idx, req)) in norm_reqs.into_iter().enumerate() {
+        out.push_str(if pos > 0 { ", " } else { " where " });
+        let _ = write!(out, "T{tp_idx}: ");
         let mut first = true;
         for (b, ab) in ab_names.iter().enumerate() {
             if (req.builtins & (1u8 << b)) != 0 {
@@ -543,11 +549,17 @@ fn format_function_sig(prog: &CheckedProgram, sig: &FunctionSignature, out: &mut
                 first = false;
             }
         }
-        for &user_sym in &req.users {
+        let mut user_names: Vec<&str> = req
+            .users
+            .iter()
+            .map(|&user_sym| prog.interfaces.symbol(user_sym).name.as_str())
+            .collect();
+        user_names.sort_unstable();
+        for uname in user_names {
             if !first {
                 out.push_str(" + ");
             }
-            out.push_str(&prog.interfaces.symbol(user_sym).name);
+            out.push_str(uname);
             first = false;
         }
     }
@@ -603,47 +615,148 @@ fn slice_source_span(sources: &SourceMap, span: Span) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
-fn format_attenuation_arg(
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum AttenuationArg {
+    Text(String),
+    Int(i64),
+    TextList(Vec<String>),
+    Dynamic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct AttenuationCall {
+    pub(crate) native: String,
+    pub(crate) args: Vec<AttenuationArg>,
+    pub(crate) display: String,
+}
+
+fn decode_text_literal(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            'u' => {
+                if chars.next()? != '{' {
+                    return None;
+                }
+                let mut hex = String::new();
+                for h in chars.by_ref() {
+                    if h == '}' {
+                        break;
+                    }
+                    hex.push(h);
+                }
+                let code = u32::from_str_radix(&hex, 16).ok()?;
+                out.push(char::from_u32(code)?);
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+fn parse_int_literal(raw: &str) -> Option<i64> {
+    let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
+    if let Some(neg) = cleaned.strip_prefix('-') {
+        parse_unsigned_int_literal(neg).and_then(|v| v.checked_neg())
+    } else {
+        parse_unsigned_int_literal(&cleaned)
+    }
+}
+
+fn parse_unsigned_int_literal(cleaned: &str) -> Option<i64> {
+    if let Some(hex) = cleaned
+        .strip_prefix("0x")
+        .or_else(|| cleaned.strip_prefix("0X"))
+    {
+        i64::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = cleaned
+        .strip_prefix("0b")
+        .or_else(|| cleaned.strip_prefix("0B"))
+    {
+        i64::from_str_radix(bin, 2).ok()
+    } else {
+        cleaned.parse::<i64>().ok()
+    }
+}
+
+fn extract_attenuation_arg(
     sources: &SourceMap,
     tree: &SyntaxTree,
     body: &CheckedBody,
     expr_idx: mo_check::CheckedExprId,
-) -> Option<String> {
+) -> (AttenuationArg, String) {
     let e = body.expr(expr_idx);
     let node = tree.node(e.syntax);
-    if matches!(node.kind, SyntaxKind::Text | SyntaxKind::Int) {
-        return slice_source_span(sources, node.span).map(str::to_string);
+    if node.kind == SyntaxKind::Text
+        && let Some(raw) = slice_source_span(sources, node.span)
+        && let Some(decoded) = decode_text_literal(raw)
+    {
+        return (AttenuationArg::Text(decoded), raw.to_string());
+    }
+    if node.kind == SyntaxKind::Int
+        && let Some(raw) = slice_source_span(sources, node.span)
+        && let Some(val) = parse_int_literal(raw)
+    {
+        return (AttenuationArg::Int(val), raw.to_string());
     }
     if node.kind == SyntaxKind::Negate
         && e.operands.len() == 1
         && tree.node(body.expr(e.operands[0]).syntax).kind == SyntaxKind::Int
+        && let Some(raw) = slice_source_span(sources, node.span)
+        && let Some(val) = parse_int_literal(raw)
     {
-        return slice_source_span(sources, node.span).map(str::to_string);
+        return (AttenuationArg::Int(val), raw.to_string());
     }
     if node.kind == SyntaxKind::List {
+        let mut items = Vec::with_capacity(e.operands.len());
         let mut out = String::from("[");
+        let mut all_text = true;
         for (i, &op) in e.operands.iter().enumerate() {
             let item = body.expr(op);
             let inode = tree.node(item.syntax);
             if inode.kind != SyntaxKind::Text {
-                return None;
+                all_text = false;
+                break;
             }
+            let Some(raw) = slice_source_span(sources, inode.span) else {
+                all_text = false;
+                break;
+            };
+            let Some(decoded) = decode_text_literal(raw) else {
+                all_text = false;
+                break;
+            };
             if i > 0 {
                 out.push_str(", ");
             }
-            out.push_str(slice_source_span(sources, inode.span)?);
+            out.push_str(raw);
+            items.push(decoded);
         }
-        out.push(']');
-        return Some(out);
+        if all_text {
+            out.push(']');
+            return (AttenuationArg::TextList(items), out);
+        }
     }
-    None
+    (AttenuationArg::Dynamic, "<dynamic>".to_string())
 }
 
 fn scan_attenuations_body(
     sources: &SourceMap,
     tree: &SyntaxTree,
     body: &CheckedBody,
-    out: &mut BTreeSet<String>,
+    out: &mut BTreeSet<AttenuationCall>,
 ) {
     for e in &body.items {
         let Some(ref native) = e.native else {
@@ -663,29 +776,31 @@ fn scan_attenuations_body(
         if !is_within && !is_ro && !is_hosts && !is_max_children && !is_allow_bind {
             continue;
         }
+        let mut args = Vec::new();
         let mut entry = format!("{native}(");
         if is_allow_bind && e.operands.len() >= 3 {
-            match format_attenuation_arg(sources, tree, body, e.operands[1]) {
-                Some(arg) => entry.push_str(&arg),
-                None => entry.push_str("<dynamic>"),
-            }
+            let (a1, d1) = extract_attenuation_arg(sources, tree, body, e.operands[1]);
+            let (a2, d2) = extract_attenuation_arg(sources, tree, body, e.operands[2]);
+            entry.push_str(&d1);
             entry.push_str(", ");
-            match format_attenuation_arg(sources, tree, body, e.operands[2]) {
-                Some(arg) => entry.push_str(&arg),
-                None => entry.push_str("<dynamic>"),
-            }
+            entry.push_str(&d2);
+            args.push(a1);
+            args.push(a2);
         } else if (is_within || is_hosts || is_max_children) && e.operands.len() >= 2 {
-            match format_attenuation_arg(sources, tree, body, e.operands[1]) {
-                Some(arg) => entry.push_str(&arg),
-                None => entry.push_str("<dynamic>"),
-            }
+            let (a1, d1) = extract_attenuation_arg(sources, tree, body, e.operands[1]);
+            entry.push_str(&d1);
+            args.push(a1);
         }
         entry.push(')');
-        out.insert(entry);
+        out.insert(AttenuationCall {
+            native: native.clone(),
+            args,
+            display: entry,
+        });
     }
 }
 
-fn collect_attenuations(side: &Side, prog: &CheckedProgram) -> Vec<String> {
+fn collect_attenuations(side: &Side, prog: &CheckedProgram) -> Vec<AttenuationCall> {
     let mut set = BTreeSet::new();
     for f in &prog.functions {
         let sym = prog.interfaces.symbol(f.symbol);
@@ -2103,16 +2218,18 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
     let old_att = collect_attenuations(&old_s, old_p);
     let capability_widened = collect_capability_widenings(old_p, new_p);
     let new_att = collect_attenuations(&new_s, new_p);
-    let added_att: Vec<String> = new_att
+    let added_att: Vec<AttenuationCall> = new_att
         .iter()
         .filter(|a| !old_att.contains(a))
         .cloned()
         .collect();
-    let removed_att: Vec<String> = old_att
+    let removed_att: Vec<AttenuationCall> = old_att
         .iter()
         .filter(|a| !new_att.contains(a))
         .cloned()
         .collect();
+    let added_att_display: Vec<String> = added_att.iter().map(|a| a.display.clone()).collect();
+    let removed_att_display: Vec<String> = removed_att.iter().map(|a| a.display.clone()).collect();
 
     let old_pub = collect_public_surface(&old_s, old_p);
     let new_pub = collect_public_surface(&new_s, new_p);
@@ -2232,9 +2349,9 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
         out.push_str(",\"removed\":");
         push_str_array_json(&mut out, &removed_caps);
         out.push_str("},\"attenuations\":{\"added\":");
-        push_str_array_json(&mut out, &added_att);
+        push_str_array_json(&mut out, &added_att_display);
         out.push_str(",\"removed\":");
-        push_str_array_json(&mut out, &removed_att);
+        push_str_array_json(&mut out, &removed_att_display);
         out.push_str("},\"capability_widened\":[");
         for (i, alarm) in capability_widened.iter().enumerate() {
             if i > 0 {
@@ -2395,10 +2512,10 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
             for c in &removed_caps {
                 let _ = writeln!(out, "  - capability {c}");
             }
-            for a in &added_att {
+            for a in &added_att_display {
                 let _ = writeln!(out, "  + attenuation {}", sanitize_terminal_text(a));
             }
-            for a in &removed_att {
+            for a in &removed_att_display {
                 let _ = writeln!(out, "  - attenuation {}", sanitize_terminal_text(a));
             }
             for alarm in &capability_widened {
