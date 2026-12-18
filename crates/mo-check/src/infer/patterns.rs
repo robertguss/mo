@@ -991,7 +991,7 @@ impl<'a> InferState<'a> {
             self.native("Unit", 0)
         };
         let condition = self.native("Bool", 0);
-        let (Some(mut result_ty), Some(cond_ty)) = (result, condition) else {
+        let (Some(result_ty), Some(cond_ty)) = (result, condition) else {
             return InferValue::none();
         };
 
@@ -1079,17 +1079,6 @@ impl<'a> InferState<'a> {
                 operand += 1;
             }
             never = never && br.never;
-        }
-        if never {
-            result_ty = match expected {
-                Some(e) => e,
-                None => {
-                    let Some(u) = self.native("Unit", 0) else {
-                        return InferValue::none();
-                    };
-                    u
-                }
-            };
         }
         emitted.ty = Some(result_ty);
         emitted.never = never;

@@ -801,10 +801,7 @@ fn validate_services(raw: &DecodedRaw) -> Result<(), LoadError> {
             }
             let update = is_update_pair(raw, tool.result_type, s.state_type)
                 || (success != NO_INDEX && is_update_pair(raw, success, s.state_type));
-            if tool.result_type == s.state_type
-                || success == s.state_type
-                || tool.read_only == update
-            {
+            if tool.read_only == update {
                 return Err(refuse("invalid service tool result classification"));
             }
         }

@@ -1,3 +1,1 @@
-error E1409: mo serve can't use the data folder tests/errors/e1409-data/missing: No such file or directory  <unavailable>
-
-
+error E1409: mo serve can't use the data folder tests/errors/e1409-data/missing: directory does not exist (create it first with 'mkdir -p tests/errors/e1409-data/missing'; mo serve never creates --data automatically)

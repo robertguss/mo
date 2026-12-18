@@ -1320,7 +1320,6 @@ fn check_program_inner(
         &(0..constants.items.len()).collect::<Vec<_>>(),
     );
     if !check_services(
-        sources,
         &modules,
         &interfaces,
         &mut signatures,
@@ -1329,8 +1328,6 @@ fn check_program_inner(
         &mut services,
         &order,
         &functions,
-        &raw_constants,
-        &specs,
         diags,
         &mut arena_remaining,
     ) {

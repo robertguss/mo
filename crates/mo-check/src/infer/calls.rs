@@ -2025,10 +2025,21 @@ impl<'a> InferState<'a> {
                 self.emitted[gid.index()].operands[i] = last.note;
             }
             never = never || last.never;
-            if i + 1 != children.len()
-                && let Some(tail) = self.notes_tail
-            {
-                self.notes[tail.index()].discarded = !last.never;
+            if i + 1 != children.len() {
+                if last.never
+                    && let Some(ty) = last.ty
+                {
+                    let root = self.root(ty);
+                    if self.terms[root.index()].variable
+                        && let Some(u) = self.native("Unit", 0)
+                        && !self.unify(ty, u, 0)
+                    {
+                        return InferValue::none();
+                    }
+                }
+                if let Some(tail) = self.notes_tail {
+                    self.notes[tail.index()].discarded = !last.never;
+                }
             }
         }
         if incomplete {

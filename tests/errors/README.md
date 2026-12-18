@@ -82,3 +82,9 @@ standalone `service ... end` blocks and their `token from env` clauses were
 retired; durable actors expose authentication through `api` `auth` / `wrap`
 instead, and actor `token` clauses are rejected as `E0111`. Revisit this
 exemption if token environment clauses return.
+
+E0101 (`ErrorCode::ServiceStateResult`, bare `State` or `Result(State, E)` actor
+call returns) became unreachable when read-only actor calls were permitted to
+return `State` or `Result(State, E)` directly; only `(State, Reply)` and
+`Result((State, Reply), E)` update stored state (reference 11.5). Revisit this
+exemption if bare-state read-only actor calls are ever disallowed again.

@@ -12,6 +12,32 @@ use crate::store::history::{FolderStatus, read_store_identity, read_store_identi
 
 pub(crate) const RETIRED_STORE_MESSAGE: &str = "saved state uses the retired `service` format; keep this data folder and export its state with the previous Mo version before migrating";
 
+pub fn validate_data_dir(data_dir: &Path) -> Result<(), String> {
+    match std::fs::metadata(data_dir) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(format!(
+            "mo serve can't use the data folder {}: Not a directory",
+            data_dir.display()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "mo serve can't use the data folder {}: directory does not exist (create it first with 'mkdir -p {}'; mo serve never creates --data automatically)",
+            data_dir.display(),
+            data_dir.display()
+        )),
+        Err(e) => {
+            let reason = match e.kind() {
+                std::io::ErrorKind::PermissionDenied => "Permission denied",
+                std::io::ErrorKind::NotADirectory => "Not a directory",
+                _ => "I/O error",
+            };
+            Err(format!(
+                "mo serve can't use the data folder {}: {reason}",
+                data_dir.display()
+            ))
+        }
+    }
+}
+
 pub fn validate_actor_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name == "."

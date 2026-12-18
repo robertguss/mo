@@ -78,9 +78,17 @@ fn bundle_keeps_nested_package_ceilings_and_module_identities() -> Result<(), Bo
     let path = entry.to_str().ok_or("non-UTF-8 test directory")?.as_bytes();
     let make_bundle = || {
         let mut diags = DiagBag::new();
-        bundle_from_path_opts(path, None, false, false, &mut diags, &mut SourceMap::new())
-            .map(|(bytes, _)| bytes)
-            .ok_or_else(|| format!("bundle serialization failed: {:?}", diags.items()))
+        bundle_from_path_opts(
+            path,
+            None,
+            false,
+            false,
+            None,
+            &mut diags,
+            &mut SourceMap::new(),
+        )
+        .map(|(bytes, _)| bytes)
+        .ok_or_else(|| format!("bundle serialization failed: {:?}", diags.items()))
     };
     let mut disk_diags = DiagBag::new();
     let disk = mo_check::load_program_bytes(

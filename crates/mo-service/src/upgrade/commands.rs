@@ -15,7 +15,7 @@ use crate::mcp::{
 };
 use crate::store::history::{FolderStatus, read_program_from_file};
 
-use super::bundle::{bundle_from_path, bundle_from_path_opts};
+use super::bundle::bundle_from_path_opts;
 use super::{UpgradeReport, compare_programs, program_metadata};
 
 pub struct UpgradeCheckOptions<'a> {
@@ -70,7 +70,8 @@ pub fn run_upgrade_check(
         let mut s = SourceMap::new();
         let mut d = DiagBag::new();
         let raw = opts.old_path.as_os_str().as_encoded_bytes();
-        let Some((b, _)) = bundle_from_path_opts(raw, opts.library, false, false, &mut d, &mut s)
+        let Some((b, _)) =
+            bundle_from_path_opts(raw, opts.library, false, false, None, &mut d, &mut s)
         else {
             refuse_from_bundle_diags(&d, "source bundling failed", &mut report);
             return emit_report(opts.json, opts.migration, &report, output, errors);
@@ -85,6 +86,7 @@ pub fn run_upgrade_check(
         opts.library,
         true,
         false,
+        opts.migration,
         &mut cand_diags,
         &mut cand_sources,
     ) else {
@@ -250,10 +252,12 @@ pub fn run_push(opts: &PushOptions<'_>, output: &mut dyn Write, errors: &mut dyn
 
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
-    let Some((bundle, cand_digest)) = bundle_from_path(
+    let Some((bundle, cand_digest)) = bundle_from_path_opts(
         opts.candidate_path,
         opts.library,
         true,
+        true,
+        opts.migration,
         &mut diags,
         &mut sources,
     ) else {

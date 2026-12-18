@@ -327,16 +327,16 @@ fn documents(files: ReadFiles) : Result(List(Document), FileError)
     for entry in entries
       path = if folder == ".": entry.name else: "#{folder}/#{entry.name}"
       case entry.kind
-        Folder:
+        EntryKind.Folder:
           if not entry.name.starts_with?(".")
             folders = folders.append(path)
           end
-        File | Link:
+        EntryKind.File | EntryKind.Link:
           if entry.name.ends_with?(".md")
             text = try files.read_text(path)
             output = output.append(Document(path: path, text: text))
           end
-        Other: Unit
+        EntryKind.Other: Unit
       end
     end
     index += 1

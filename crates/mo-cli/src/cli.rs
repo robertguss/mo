@@ -1281,9 +1281,9 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Text,
         maximum: 0,
-        commands: cmd_mask(&[Command::Check]),
+        commands: cmd_mask(&[Command::Check, Command::Test]),
         placeholder: "FILE",
-        help: "check upgrade compatibility from an existing source file",
+        help: "check or test upgrade compatibility from an existing source file or data folder",
     },
     FlagSpec {
         id: FlagId::OldBundle,
@@ -1305,6 +1305,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         maximum: 0,
         commands: cmd_mask(&[
             Command::Check,
+            Command::Test,
             Command::Serve,
             Command::Emit,
             Command::Rehearse,
@@ -2594,6 +2595,13 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         return Err(refuse(
             "rehearse needs --artifact, --old-bundle and --candidate, and no files",
             Some(command),
+            None,
+        ));
+    }
+    if out.upgrade.upgrade_from.is_some() && out.upgrade.source_bundle {
+        return Err(refuse(
+            "--upgrade-from cannot be combined with --bundle",
+            Some(b"--upgrade-from"),
             None,
         ));
     }

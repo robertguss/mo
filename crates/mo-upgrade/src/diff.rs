@@ -285,6 +285,7 @@ fn load_side_with_upgrade_old(
         library,
         true,
         false,
+        migration,
         &mut bdiags,
         &mut new_raw_sources,
     )?;
@@ -2180,13 +2181,19 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
             errors,
         );
     }
-    let mut new_s = load_side(opts.new_file, opts.library);
-    if new_s.program.is_none()
-        && let Some(upgraded) =
-            load_side_with_upgrade_old(opts.new_file, &old_s, opts.migration, opts.library)
-    {
-        new_s = upgraded;
-    }
+    let mut new_s = if opts.migration.is_some() {
+        load_side_with_upgrade_old(opts.new_file, &old_s, opts.migration, opts.library)
+            .unwrap_or_else(|| load_side(opts.new_file, opts.library))
+    } else {
+        let mut s = load_side(opts.new_file, opts.library);
+        if s.program.is_none()
+            && let Some(upgraded) =
+                load_side_with_upgrade_old(opts.new_file, &old_s, None, opts.library)
+        {
+            s = upgraded;
+        }
+        s
+    };
     if new_s.program.is_none() {
         return write_diags_diff(
             &new_s.sources,

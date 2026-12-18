@@ -334,10 +334,15 @@ pub fn run_bundle_test(
             .actor
             .as_deref()
             .and_then(|b| std::str::from_utf8(b).ok());
+        let migration = cli
+            .upgrade
+            .migration
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok());
         let Some(checked) = mo_service::upgrade::bundle::check_bundle_program_for(
             &bundle_bytes,
             old_bytes.as_deref(),
-            None,
+            migration,
             ctx_bytes.as_deref(),
             lib_dir.as_deref(),
             actor,

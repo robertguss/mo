@@ -1599,7 +1599,16 @@ impl<'a> InferState<'a> {
 
     pub(crate) fn infer_discard(&mut self, node: NodeId) -> InferValue {
         let mut v = self.infer_expression(node, None);
-        if v.ty.is_some() {
+        if let Some(ty) = v.ty {
+            if v.never {
+                let root = self.root(ty);
+                if self.terms[root.index()].variable
+                    && let Some(u) = self.native("Unit", 0)
+                    && !self.unify(ty, u, 0)
+                {
+                    return InferValue::none();
+                }
+            }
             if let Some(tail) = self.notes_tail {
                 self.notes[tail.index()].discarded = !v.never;
             }

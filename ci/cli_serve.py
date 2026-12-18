@@ -101,60 +101,40 @@ def service_commands(binary):
         result = run(test_helper(binary, "test-cli"), ['--run-bytecode', str(emitted)], 0)
         assert result.stdout == b'[9]\n' and not result.stderr
 
-        bare = (root / 'tests/errors/e0101/main.mo').read_text()
         path = main
-        path.write_text(bare.replace('expose increment\n', ''))
-        before = path.read_bytes()
-        items = records(run(binary, ['check', '--json', str(path)], 1), 'check')
-        assert len(items) == 3 and items[1]['code'] == 'E0101', items
-        diagnostic = items[1]
-        assert diagnostic['headline'] == 'a service tool returns only its state'
-        assert diagnostic['primary']['label'] == \
-            'a timer returns this; a tool returns (Int, reply)'
-        assert diagnostic['reason'] == (
-            'A tool changes the state only by returning (state, reply). Returning the state '
-            "alone is how a timer changes it, so a tool's result would never be saved "
-            '(reference 11.5).')
-        assert [fix['title'] for fix in diagnostic['fixes']] == [
-            'return (state, Unit) to save the new state',
-            'return the state inside a record, as read-only data']
-        assert all(fix['edits'] for fix in diagnostic['fixes'])
-        result = run(binary, ['fix', str(path)], 1)
-        assert not result.stdout and result.stderr.count(b'error E0101:') == 1
-        assert path.read_bytes() == before
-        path.write_text(bare)
-        items = records(run(binary, ['check', '--json', str(path)], 1), 'check')
-        assert items[1]['code'] == 'E0101' and items[1]['fixes'] == []
-        run(binary, ['fix', str(path)], 1)
-        assert path.read_text() == bare
+        path.write_text(
+            'module Main\n'
+            'durable actor Main\n'
+            '  state Int = 0\n'
+            '  calls peek, checked_peek, inc\n'
+            'end\n'
+            'fn peek(state: Int, _now: Time) : Int\n  state + 1\nend\n'
+            'fn checked_peek(state: Int, _now: Time) : Result(Int, Text)\n  Ok(state + 2)\nend\n'
+            'fn inc(state: Int, _now: Time) : (Int, Int)\n  (state + 1, state + 1)\nend\n'
+            'test "bare state and Result(State, E) calls are read-only"\n'
+            '  c = Actor.start(Main)\n'
+            '  assert c.peek == 1\n'
+            '  assert c.checked_peek == Ok(2)\n'
+            '  assert Actor.state(c) == Ok(0)\n'
+            '  assert c.inc == 1\n'
+            '  assert c.peek == 2\n'
+            '  assert Actor.state(c) == Ok(1)\n'
+            'end\n'
+        )
+        run(binary, ['check', str(path)], 0)
+        result = run(binary, ['test', str(path)], 0)
+        assert not result.stderr and b'2 passed, 0 failed, 0 stopped' in result.stdout, result.stdout
 
-        for case, label in (
-            ('e0101-predicate', 'a timer returns this; a tool returns (Bool, reply)'),
-            ('e0101-result', 'a tool returns Result((Int, reply), E)'),
-        ):
-            source = (root / 'tests/errors' / case / 'main.mo').read_text()
-            path.write_text(source)
-            items = records(run(binary, ['check', '--json', str(path)], 1), 'check')
-            assert len(items) == 3 and items[1]['code'] == 'E0101', items
-            assert items[1]['primary']['label'] == label and items[1]['fixes'] == []
-            run(binary, ['fix', str(path)], 1)
-            assert path.read_text() == source
-
-        (folder / 'job-queue.mo').write_text((root / 'examples/job-queue.mo').read_text())
-        for handler in ('heartbeat', 'acknowledge', 'fail'):
-            path.write_text('module Main\nuse JobQueue\n'
-                            'durable actor Main\n  state JobQueue.Queue = JobQueue.empty\n'
-                            '  calls change\nend\n'
-                            'fn change(state: JobQueue.Queue, now: Time, id: Int, attempt: Int)'
-                            ' : Result(JobQueue.Queue, JobQueue.QueueError)\n'
-                            f'  JobQueue.{handler}(state, now, id, attempt)\nend\n')
-            items = records(run(binary, ['check', '--json', str(path)], 1), 'check')
-            assert len(items) == 3 and items[1]['code'] == 'E0101', items
-            assert items[1]['primary']['label'] == 'a tool returns Result((JobQueue.Queue, reply), E)'
-            assert items[1]['fixes'] == []
-            source = path.read_text()
-            run(binary, ['fix', str(path)], 1)
-            assert path.read_text() == source
+        path.write_text(
+            'module Main\n'
+            'durable actor Main\n'
+            '  state Bool = false\n'
+            '  calls active?\n'
+            'end\n'
+            'fn active?(state: Bool, _now: Time) : Bool\n  not state\nend\n'
+        )
+        items = records(run(binary, ['check', '--json', str(path)], 1), 'check')
+        assert len(items) == 3 and items[1]['code'] == 'E0106', items
 
 
 def service_refusals(binary):
@@ -497,8 +477,13 @@ def serve_command(binary):
         assert serve_events(errors) == [b"mo serve: stop: " + STORE_FAILED], errors
 
         errors = refused(counter, data)
-        assert b"can't use the data folder" in errors and b"state: No such file" in errors, errors
+        assert b"can't use the data folder" in errors and b"directory does not exist" in errors, errors
+        assert b"mkdir -p" in errors and b"<unavailable>" not in errors, errors
         assert not data.exists(), "mo serve must not create its data folder"
+        folder_only = run(binary, ["serve", "--data", str(data)], 1)
+        assert b"error E1409: mo serve can't use the data folder" in folder_only.stderr, folder_only.stderr
+        assert b"directory does not exist" in folder_only.stderr, folder_only.stderr
+        assert not data.exists(), "folder-only mo serve must not create its data folder"
         data.mkdir()
         errors = refused(counter, counter)
         assert b"Not a directory" in errors, errors

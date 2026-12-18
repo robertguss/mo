@@ -195,13 +195,23 @@ end
     let svc_check = Command::new(mo_bin())
         .args(["check", "--json", &svc_fix_file.display().to_string()])
         .output()
-        .expect("check service fix diagnostic");
-    assert_eq!(svc_check.status.code(), Some(1));
+        .expect("check bare-state read-only actor call");
+    assert_eq!(svc_check.status.code(), Some(0));
     assert!(
-        String::from_utf8_lossy(&svc_check.stdout)
-            .contains("return (state, Unit) to save the new state"),
+        String::from_utf8_lossy(&svc_check.stdout).contains("\"errors\":0"),
         "{}",
         String::from_utf8_lossy(&svc_check.stdout)
+    );
+    let svc_test = Command::new(mo_bin())
+        .args(["test", &svc_fix_file.display().to_string()])
+        .output()
+        .expect("test bare-state read-only actor call");
+    assert_eq!(
+        svc_test.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&svc_test.stdout),
+        String::from_utf8_lossy(&svc_test.stderr)
     );
 
     let _ = std::fs::remove_dir_all(&dir);

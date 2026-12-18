@@ -5,11 +5,11 @@ fn render(value: T) : Text where T: Text
 end
 
 fn main(console: Console) : Int
-  missing = NotFound(path: "notes/a.md")
-  blocked = NotAllowed(path: "../secret")
-  binary = NotText(path: "bin/app")
-  failed = Failed(path: "out.txt", reason: "is a folder")
-  reordered = Failed(reason: "is a folder", path: "out.txt")
+  missing = FileError.NotFound(path: "notes/a.md")
+  blocked = FileError.NotAllowed(path: "../secret")
+  binary = FileError.NotText(path: "bin/app")
+  failed = FileError.Failed(path: "out.txt", reason: "is a folder")
+  reordered = FileError.Failed(reason: "is a folder", path: "out.txt")
   nested = Some(missing)
   console.print("#{missing}")
   console.print("#{blocked}")

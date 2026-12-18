@@ -15,7 +15,6 @@ pub mod packages;
 pub mod patterns;
 pub mod program;
 pub mod recursion;
-pub mod service_fixes;
 pub mod service_promises;
 pub mod services;
 pub mod signatures;
@@ -57,9 +56,11 @@ pub use infer::{
 pub use load::{
     LibraryMode, LoadOptions, LoadedModule, LoadedPackage, LoadedPackageDep, ModuleSet,
     MvsSnapshot, ON_USE_LIBRARY_MODULES, collect_mvs_snapshot, is_black_box_test_path,
-    is_loaded_on_use, is_reserved_on_use, load_bundle_with_library, load_bundle_with_template,
-    load_program, load_program_bytes, load_program_bytes_with_black_box, load_program_overlay,
-    load_program_path, load_program_sources, load_program_sources_preserving_packages,
+    is_loaded_on_use, is_reserved_on_use, load_bundle_with_library,
+    load_bundle_with_library_and_extra_modules, load_bundle_with_template, load_program,
+    load_program_bytes, load_program_bytes_with_black_box, load_program_bytes_with_extra_modules,
+    load_program_overlay, load_program_path, load_program_sources,
+    load_program_sources_preserving_packages, migration_module_name,
 };
 pub use map_keys::{MapKeyBudget, MapKeyCategory, MapLiteralKey, canonicalize_map_literal_key};
 pub use modules::{
