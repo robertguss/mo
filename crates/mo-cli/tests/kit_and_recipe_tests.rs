@@ -158,6 +158,59 @@ fn mo_kit_list_show_add_dry_run_overwrite_and_local_from() -> Result<(), Box<dyn
         "arvo-starter assembled via mo kit add must pass mo test:\n{stdout}\n{stderr}"
     );
 
+    let single_step_dir = work.join("single-step-web");
+    let single_step_str = single_step_dir.to_str().ok_or("utf8")?;
+    let (status, stdout, stderr) = run_mo(
+        &work,
+        &["kit", "add", "arvo-web", "--dir", single_step_str, "--json"],
+    )?;
+    assert_eq!(status, Some(0), "transitive kit add failed: {stderr}");
+    assert!(
+        stdout.contains("\"kit\":\"arvo-auth\"") && stdout.contains("\"kit\":\"arvo-web\""),
+        "{stdout}"
+    );
+    assert!(single_step_dir.join("auth.mo").exists());
+    assert!(single_step_dir.join("inertia.mo").exists());
+
+    let multi_dir = work.join("multi-kit-add");
+    let multi_str = multi_dir.to_str().ok_or("utf8")?;
+    let (status, stdout, stderr) = run_mo(
+        &work,
+        &[
+            "kit",
+            "add",
+            "arvo-auth",
+            "arvo-web",
+            "worker-pool",
+            "--dir",
+            multi_str,
+        ],
+    )?;
+    assert_eq!(status, Some(0), "multi kit add failed: {stderr}");
+    assert!(
+        stdout.contains("added kit arvo-auth")
+            && stdout.contains("added kit arvo-web")
+            && stdout.contains("added kit worker-pool"),
+        "{stdout}"
+    );
+    assert!(multi_dir.join("jobs.mo").exists());
+    assert!(multi_dir.join("inertia.mo").exists());
+
+    let conflict_dir = work.join("atomic-conflict");
+    fs::create_dir_all(&conflict_dir)?;
+    fs::write(conflict_dir.join("inertia.mo"), "module Inertia\n")?;
+    let conflict_str = conflict_dir.to_str().ok_or("utf8")?;
+    let (status, _, stderr) = run_mo(
+        &work,
+        &["kit", "add", "arvo-auth", "arvo-web", "--dir", conflict_str],
+    )?;
+    assert_eq!(status, Some(1), "conflicting multi-kit add must fail");
+    assert!(stderr.contains("without --force"), "{stderr}");
+    assert!(
+        !conflict_dir.join("auth.mo").exists(),
+        "atomic preflight must prevent writing first kit when second kit conflicts"
+    );
+
     let _ = fs::remove_dir_all(&work);
     Ok(())
 }

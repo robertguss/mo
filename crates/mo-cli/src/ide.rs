@@ -248,7 +248,24 @@ pub(crate) fn signature_help(analysis: &Analysis, file: u32, offset: u32) -> Opt
             .native
             .iter()
             .find(|sig| sig.name == spelling && module_name == Some(sig.module.as_str()))?;
-        (signature.ty, Vec::new())
+        let native_params: Vec<&str> = mo_def::PRIMS
+            .iter()
+            .find(|p| p.module == signature.module && p.name == signature.name)
+            .map(|p| p.param_names.to_vec())
+            .or_else(|| {
+                let host_name =
+                    if signature.module == "Processes" && signature.name == "stop_process" {
+                        "stop"
+                    } else {
+                        signature.name.as_str()
+                    };
+                mo_def::HOSTOPS
+                    .iter()
+                    .find(|h| h.module == signature.module && h.name == host_name)
+                    .map(|h| h.param_names.to_vec())
+            })
+            .unwrap_or_default();
+        (signature.ty, native_params)
     };
     let function = program.signatures.types.get(ty);
     let (result, arguments) = function.arguments.split_last()?;

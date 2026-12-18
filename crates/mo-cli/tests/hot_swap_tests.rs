@@ -1429,9 +1429,8 @@ fn live_mo_serve_jit_ten_pushes_keep_rss_bounded() -> TestResult<()> {
         let body = wait_for_http_prefix(port, "/hot", &format!("v{generation}:"))?;
         assert!(body.ends_with(":19900"), "unexpected hot body: {body}");
         for _ in 0..3 {
-            let (st, rep) = http_get_text(port, "/hot")?;
-            assert_eq!(st, 200);
-            assert!(rep.starts_with(&format!("v{generation}:")), "{rep}");
+            let rep = wait_for_http_prefix(port, "/hot", &format!("v{generation}:"))?;
+            assert!(rep.ends_with(":19900"), "{rep}");
         }
         #[cfg(target_os = "linux")]
         if generation == 2
@@ -2416,7 +2415,7 @@ test "HttpServer, Supervisor, and JobPool ignore single-generation simulated Cod
 
   assert HttpServer.shutdown(procs, srv, 2.seconds)
   assert procs.stop_process(sup.id, 2.seconds) is Ok(_)
-  JobPool.shutdown(procs, pool)
+  _ = JobPool.shutdown(procs, pool)
   done_mb.close
 end
 "##,

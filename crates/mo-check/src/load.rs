@@ -31,7 +31,7 @@ use crate::ids::ModuleId;
 use crate::packages::{
     GitDependency, GitSelector, LOCK_FILE, LockEntry, SemVer, VENDOR_FOLDER, git_rev_allowed,
     git_subdir_allowed, git_url_allowed, kebab_to_cap_case, normalize_dep_key, read_lock,
-    select_lock, tree_sha256, vendor_folder,
+    select_lock, semver_satisfies, tree_sha256, valid_manifest_entry_path, vendor_folder,
 };
 use crate::types::{capability_allowed, is_capability_name};
 
@@ -1354,6 +1354,44 @@ impl<'s, 'd> Loader<'s, 'd> {
                                 return None;
                             }
                             pkg_version = Some(val.to_string());
+                        } else if key == "mo" {
+                            let current = SemVer::parse(mo_def::MO_VERSION).unwrap_or(SemVer {
+                                major: 0,
+                                minor: 0,
+                                patch: 0,
+                            });
+                            match semver_satisfies(current, val) {
+                                None => {
+                                    self.manifest_error(
+                                        manifest_path,
+                                        "invalid mo version constraint in mo.toml",
+                                        Some(
+                                            "Write a SemVer comparator such as \">=0.9.5\" or \">=0.9.5, <0.10.0\".",
+                                        ),
+                                    );
+                                    return None;
+                                }
+                                Some(false) => {
+                                    let msg = format!(
+                                        "this project requires mo {val}, but this toolchain is mo {}",
+                                        mo_def::MO_VERSION
+                                    );
+                                    self.manifest_error(manifest_path, &msg, None);
+                                    return None;
+                                }
+                                Some(true) => {}
+                            }
+                        } else if key == "entry" {
+                            if !valid_manifest_entry_path(val) {
+                                self.manifest_error(
+                                    manifest_path,
+                                    "invalid package entry path in mo.toml",
+                                    Some(
+                                        "Entry must be a relative .mo file path inside the project folder (e.g. \"src/main.mo\").",
+                                    ),
+                                );
+                                return None;
+                            }
                         } else if self.virtual_bundle && key == "bundle-prefix" {
                             if !val.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
                                 || !val.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -1386,7 +1424,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                             self.manifest_error(
                                 manifest_path,
                                 "unknown key under [package] in mo.toml",
-                                Some("Supported [package] keys are name and version."),
+                                Some("Supported [package] keys are name, version, mo, and entry."),
                             );
                             return None;
                         }

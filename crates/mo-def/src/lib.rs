@@ -73,6 +73,7 @@ pub struct PrimInfo {
     pub signature: &'static str,
     pub sig: SigDesc,
     pub params: &'static str,
+    pub param_names: &'static [&'static str],
     pub bugs: &'static str,
 }
 
@@ -85,6 +86,7 @@ pub struct HostOpInfo {
     pub signature: &'static str,
     pub sig: SigDesc,
     pub params: &'static str,
+    pub param_names: &'static [&'static str],
     pub bugs: &'static str,
     pub spec_only: bool,
 }

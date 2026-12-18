@@ -671,25 +671,57 @@ struct PrimEntry {
     name: String,
     signature: String,
     params: String,
+    param_names: Vec<String>,
     bugs: String,
+}
+
+fn parse_param_names(raw: &str, expected: usize, id: &str) -> BuildResult<Vec<String>> {
+    let trimmed = raw.trim();
+    let names: Vec<String> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed
+            .split(',')
+            .map(|part| part.trim().to_string())
+            .collect()
+    };
+    if names.len() != expected {
+        return Err(format!(
+            "{id}: expected {expected} parameter name(s) matching params arity, got {} ({raw:?})",
+            names.len()
+        ));
+    }
+    for name in &names {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(format!("{id}: invalid parameter name {name:?}"));
+        }
+    }
+    Ok(names)
 }
 
 fn parse_prims(src: &str) -> BuildResult<Vec<PrimEntry>> {
     extract_macro_calls(src, "PRIM")?
         .into_iter()
         .map(|args| {
-            if args.len() != 6 {
-                return Err(format!("PRIM expects 6 args: {args:?}"));
+            if args.len() != 7 {
+                return Err(format!("PRIM expects 7 args: {args:?}"));
             }
             let id = args[0].clone();
             let variant = to_pascal_case(&id);
+            let params = unquote_c_string(&args[4])?;
+            let param_names = parse_param_names(&unquote_c_string(&args[6])?, params.len(), &id)?;
             Ok(PrimEntry {
                 id,
                 variant,
                 module: unquote_c_string(&args[1])?,
                 name: unquote_c_string(&args[2])?,
                 signature: unquote_c_string(&args[3])?,
-                params: unquote_c_string(&args[4])?,
+                params,
+                param_names,
                 bugs: unquote_c_string(&args[5])?,
             })
         })
@@ -704,6 +736,7 @@ struct HostOpEntry {
     name: String,
     signature: String,
     params: String,
+    param_names: Vec<String>,
     bugs: String,
     spec_only: bool,
 }
@@ -720,8 +753,8 @@ fn parse_hostops(src: &str) -> BuildResult<(Vec<HostOpEntry>, Vec<SimOpEntry>)> 
     let hostops = extract_macro_calls(src, "HOSTOP")?
         .into_iter()
         .map(|args| {
-            if args.len() != 8 {
-                return Err(format!("HOSTOP expects 8 args: {args:?}"));
+            if args.len() != 9 {
+                return Err(format!("HOSTOP expects 9 args: {args:?}"));
             }
             let id = args[0].clone();
             let variant = to_pascal_case(&id);
@@ -730,6 +763,8 @@ fn parse_hostops(src: &str) -> BuildResult<(Vec<HostOpEntry>, Vec<SimOpEntry>)> 
                 "false" => false,
                 other => return Err(format!("invalid spec_only bool: {other}")),
             };
+            let params = unquote_c_string(&args[4])?;
+            let param_names = parse_param_names(&unquote_c_string(&args[8])?, params.len(), &id)?;
             Ok(HostOpEntry {
                 wire_id: args[7]
                     .parse()
@@ -739,7 +774,8 @@ fn parse_hostops(src: &str) -> BuildResult<(Vec<HostOpEntry>, Vec<SimOpEntry>)> 
                 module: unquote_c_string(&args[1])?,
                 name: unquote_c_string(&args[2])?,
                 signature: unquote_c_string(&args[3])?,
-                params: unquote_c_string(&args[4])?,
+                params,
+                param_names,
                 bugs: unquote_c_string(&args[5])?,
                 spec_only,
             })
@@ -1048,6 +1084,7 @@ fn emit_prims(out: &mut String, prims: &[PrimEntry]) -> BuildResult<()> {
         writeln!(out, "        signature: {:?},", p.signature).map_err(fmt_err)?;
         writeln!(out, "        sig: {sig_expr},").map_err(fmt_err)?;
         writeln!(out, "        params: {:?},", p.params).map_err(fmt_err)?;
+        writeln!(out, "        param_names: &{:?},", p.param_names).map_err(fmt_err)?;
         writeln!(out, "        bugs: {:?},", p.bugs).map_err(fmt_err)?;
         writeln!(out, "    }},").map_err(fmt_err)?;
     }
@@ -1103,6 +1140,7 @@ fn emit_hostops(out: &mut String, hostops: &[HostOpEntry]) -> BuildResult<()> {
         writeln!(out, "        signature: {:?},", h.signature).map_err(fmt_err)?;
         writeln!(out, "        sig: {sig_expr},").map_err(fmt_err)?;
         writeln!(out, "        params: {:?},", h.params).map_err(fmt_err)?;
+        writeln!(out, "        param_names: &{:?},", h.param_names).map_err(fmt_err)?;
         writeln!(out, "        bugs: {:?},", h.bugs).map_err(fmt_err)?;
         writeln!(out, "        spec_only: {},", h.spec_only).map_err(fmt_err)?;
         writeln!(out, "    }},").map_err(fmt_err)?;

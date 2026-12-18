@@ -416,7 +416,10 @@ fn lsp_completes_and_renames_in_a_broken_workspace() -> Result<(), Box<dyn Error
     fs::write(&file, text)?;
     let mut editor = Editor::start()?;
     editor.open(&file, text)?;
-    let broken = text.replace("  result\nend\n", "  user.\n  Helper.add(result,\n");
+    let broken = text.replace(
+        "  result\nend\n",
+        "  user.\n  Helper.add(result,\n  Text.split(\"a,b\",\n",
+    );
     assert!(
         editor
             .change(&file, &broken)?
@@ -428,6 +431,12 @@ fn lsp_completes_and_renames_in_a_broken_workspace() -> Result<(), Box<dyn Error
     assert!(
         signature.contains(r#""activeParameter":1"#) && signature.contains("add(x: Int, y: Int)"),
         "{signature}"
+    );
+    let native_sig = editor.at("textDocument/signatureHelp", &file, 9, 19)?;
+    assert!(
+        native_sig.contains(r#""activeParameter":1"#)
+            && native_sig.contains("split(text: Text, separator: Text)"),
+        "{native_sig}"
     );
     let uri = format!("file://{}", file.display());
     let symbols = editor.request(

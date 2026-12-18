@@ -13,6 +13,62 @@ pub(crate) const OPERATIONS: &str = include_str!("../../../docs/agent-operations
 
 type Catalog = BTreeMap<String, BTreeSet<String>>;
 
+fn format_named_signature(signature: &str, param_names: &[&str]) -> String {
+    if param_names.is_empty() {
+        return signature.to_string();
+    }
+    let Some(rest) = signature.strip_prefix("fn(") else {
+        return signature.to_string();
+    };
+    let mut depth = 1usize;
+    let mut close = None;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close_idx) = close else {
+        return signature.to_string();
+    };
+    let params_str = &rest[..close_idx];
+    let tail = &rest[close_idx..];
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut pdepth = 0usize;
+    for (idx, ch) in params_str.char_indices() {
+        match ch {
+            '(' | '[' => pdepth += 1,
+            ')' | ']' => pdepth = pdepth.saturating_sub(1),
+            ',' if pdepth == 0 => {
+                parts.push(params_str[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = params_str[start..].trim();
+    if !last.is_empty() {
+        parts.push(last);
+    }
+    if parts.len() != param_names.len() {
+        return signature.to_string();
+    }
+    let named: Vec<String> = param_names
+        .iter()
+        .zip(parts)
+        .map(|(name, ty)| format!("{name}: {ty}"))
+        .collect();
+    format!("fn({}{tail}", named.join(", "))
+}
+
 fn library_catalog() -> Catalog {
     let mut entries = Catalog::new();
     for module in mo_check::default_embedded_library().files {
@@ -111,7 +167,12 @@ fn library_catalog() -> Catalog {
     for primitive in PRIMS {
         entries
             .entry(format!("{}.{}", primitive.module, primitive.name))
-            .or_insert_with(|| BTreeSet::from([primitive.signature.to_string()]));
+            .or_insert_with(|| {
+                BTreeSet::from([format_named_signature(
+                    primitive.signature,
+                    primitive.param_names,
+                )])
+            });
     }
     for operation in HOSTOPS {
         let name = if operation.module == "Processes" && operation.name == "stop" {
@@ -121,7 +182,12 @@ fn library_catalog() -> Catalog {
         };
         entries
             .entry(format!("{}.{name}", operation.module))
-            .or_insert_with(|| BTreeSet::from([operation.signature.to_string()]));
+            .or_insert_with(|| {
+                BTreeSet::from([format_named_signature(
+                    operation.signature,
+                    operation.param_names,
+                )])
+            });
     }
     entries
 }
@@ -225,16 +291,7 @@ pub(crate) fn lookup(query: Option<&str>, list: bool, json: bool) -> Option<Stri
         if names.is_empty() {
             return None;
         }
-        lines.extend(
-            names
-                .into_iter()
-                .take(if list || query.is_empty() {
-                    usize::MAX
-                } else {
-                    12
-                })
-                .map(str::to_string),
-        );
+        lines.extend(names.into_iter().map(str::to_string));
     }
     if json {
         let mut out = String::from(r#"{"query":"#);

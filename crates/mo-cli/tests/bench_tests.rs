@@ -686,6 +686,45 @@ fn format_cli_covers_file_stdin_and_error_paths() {
     let bad_stdin_out = bad_child.wait_with_output().expect("wait bad stdin");
     assert_eq!(bad_stdin_out.status.code(), Some(1));
 
+    let fmt_check_dirty = Command::new(mo_bin())
+        .args(["format", "--check", &dirty.display().to_string()])
+        .output()
+        .expect("format --check dirty");
+    assert_eq!(fmt_check_dirty.status.code(), Some(1));
+    assert!(fmt_check_dirty.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&fmt_check_dirty.stderr).contains(&dirty.display().to_string()),
+        "{}",
+        String::from_utf8_lossy(&fmt_check_dirty.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&dirty).expect("dirty file must remain untouched"),
+        raw
+    );
+
+    let mut check_stdin = Command::new(mo_bin())
+        .args(["format", "--stdin", "--check"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn format --stdin --check");
+    check_stdin
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(raw.as_bytes())
+        .expect("write stdin");
+    let check_stdin_out = check_stdin
+        .wait_with_output()
+        .expect("wait format --stdin --check");
+    assert_eq!(check_stdin_out.status.code(), Some(1));
+    assert!(check_stdin_out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&check_stdin_out.stderr),
+        "<stdin>\n"
+    );
+
     let fmt_write = Command::new(mo_bin())
         .args(["format", &dirty.display().to_string()])
         .output()
@@ -695,6 +734,14 @@ fn format_cli_covers_file_stdin_and_error_paths() {
         std::fs::read_to_string(&dirty).expect("read formatted"),
         expected
     );
+
+    let fmt_check_clean = Command::new(mo_bin())
+        .args(["format", "--check", &dirty.display().to_string()])
+        .output()
+        .expect("format --check clean");
+    assert_eq!(fmt_check_clean.status.code(), Some(0));
+    assert!(fmt_check_clean.stdout.is_empty());
+    assert!(fmt_check_clean.stderr.is_empty());
 
     let fmt_err = Command::new(mo_bin())
         .args(["format", &invalid.display().to_string()])

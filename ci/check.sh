@@ -339,6 +339,9 @@ fi
 step "Editor grammars, queries and installer (Zed & Cursor/VS Code)"
 if have python3; then python3 ci/check_editors.py; else missing "python3 is not installed"; fi
 
+step "Reference §10.3 reserved modules match ON_USE_LIBRARY_MODULES and lib/*.mo"
+if have python3; then python3 ci/check_reserved_modules.py --check; else missing "python3 is not installed"; fi
+
 step "Reference conformance: every rule has programs or an explicit gap"
 if have python3; then
 	python3 ci/check_conformance.py

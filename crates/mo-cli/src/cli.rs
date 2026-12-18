@@ -12,7 +12,7 @@ use mo_def::limits::{
 use mo_vm::{Engine, Limits};
 use thiserror::Error;
 
-use crate::fs_util::{bytes_to_path, os_str_to_bytes};
+use crate::fs_util::{bytes_to_path, os_str_to_bytes, path_to_bytes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -308,6 +308,7 @@ pub struct Cli {
     pub install_name: Option<Vec<u8>>,
     pub bin_dir: Option<Vec<u8>>,
     pub stdin_mode: bool,
+    pub check_mode: bool,
     pub update: bool,
     pub emit_tests: bool,
     pub files: Vec<Vec<u8>>,
@@ -344,6 +345,7 @@ impl Default for Cli {
             install_name: None,
             bin_dir: None,
             stdin_mode: false,
+            check_mode: false,
             update: false,
             emit_tests: false,
             files: Vec::new(),
@@ -654,6 +656,7 @@ enum FlagId {
     Name,
     BinDir,
     Stdin,
+    Check,
     Update,
     Bind,
     Watch,
@@ -1531,6 +1534,17 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         help: "read Mo source from stdin and write formatted source to stdout",
     },
     FlagSpec {
+        id: FlagId::Check,
+        name: b"--check",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Format]),
+        placeholder: "",
+        help: "check formatting without writing files (exit 1 if any file would change)",
+    },
+    FlagSpec {
         id: FlagId::Update,
         name: b"--update",
         prefix: false,
@@ -1871,6 +1885,7 @@ fn set_flag(
         }
         FlagId::BinDir => out.bin_dir = op_bytes(),
         FlagId::Stdin => out.stdin_mode = true,
+        FlagId::Check => out.check_mode = true,
         FlagId::Update => out.update = true,
         FlagId::Bind => {
             if !is_valid_ipv4(op_slice) {
@@ -2324,7 +2339,10 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         if out.files.len() == 2 && out.command == Command::Bench {
             return Err(refuse("bench takes one or two files", Some(arg), None));
         }
-        if out.files.len() == 2 && out.command == Command::Kit {
+        if out.files.len() == 2
+            && out.command == Command::Kit
+            && out.files.first().map(Vec::as_slice) != Some(b"add")
+        {
             return Err(refuse(
                 "kit takes a subcommand and at most one kit name",
                 Some(arg),
@@ -2362,6 +2380,28 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     }
     if out.command == Command::History && out.files.is_empty() {
         return Err(refuse("history needs a data folder", Some(command), None));
+    }
+    if out.files.is_empty()
+        && !out.upgrade.source_bundle
+        && matches!(
+            out.command,
+            Command::Check
+                | Command::Run
+                | Command::Test
+                | Command::Emit
+                | Command::Build
+                | Command::Install
+                | Command::Statechart
+                | Command::Bench
+                | Command::Push
+        )
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        match mo_check::packages::find_manifest_entry_from(&cwd) {
+            Ok(Some(entry_path)) => out.files.push(path_to_bytes(&entry_path)),
+            Ok(None) => {}
+            Err(msg) => return Err(refuse(&msg, Some(command), None)),
+        }
     }
     if !matches!(
         out.command,
@@ -3001,7 +3041,11 @@ pub fn format_help(command: Option<Command>) -> String {
                     continue;
                 }
                 let name = std::str::from_utf8(spec.name).unwrap_or("");
-                let (placeholder, flag_desc) = (spec.placeholder, spec.help);
+                let (placeholder, flag_desc) = match (cmd, spec.id) {
+                    (Command::Doc, FlagId::List) => ("", "list all available modules and symbols"),
+                    (Command::Doc, FlagId::Json) => ("", "emit JSON documentation object"),
+                    _ => (spec.placeholder, spec.help),
+                };
                 let label = if spec.prefix {
                     format!("{name}{placeholder}")
                 } else if placeholder.is_empty() {
