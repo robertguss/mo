@@ -864,6 +864,7 @@ fn load_replay_sources(
             opts.library,
             false,
             false,
+            None,
             diags,
             &mut tmp_sources,
         )?;

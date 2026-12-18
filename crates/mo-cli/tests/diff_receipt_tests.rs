@@ -1228,3 +1228,196 @@ end
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn separate_migration_module_stays_clean_for_check_test_and_diff() {
+    let dir = temp_dir("separate-migration-module");
+    let v1_dir = dir.join("v1");
+    let v2_dir = dir.join("v2");
+    let v2_mig_dir = v2_dir.join("migrations");
+    std::fs::create_dir_all(&v1_dir).expect("create v1 dir");
+    std::fs::create_dir_all(&v2_mig_dir).expect("create v2 migrations dir");
+
+    let v1_file = v1_dir.join("app.mo");
+    std::fs::write(
+        &v1_file,
+        r#"module App
+
+struct State
+  count: Int
+end
+
+durable actor Counter
+  state State = State(count: 0)
+  calls inc, read
+end
+
+fn inc(s: State, _now: Time) : (State, Int)
+  next = State(count: s.count + 1)
+  (next, next.count)
+end
+
+fn read(s: State, _now: Time) : Int
+  s.count
+end
+"#,
+    )
+    .expect("write v1 app.mo");
+
+    let v2_file = v2_dir.join("app.mo");
+    std::fs::write(
+        &v2_file,
+        r#"module App
+expose State(..)
+
+struct State
+  count: Int
+  label: Text
+end
+
+durable actor Counter
+  state State = State(count: 0, label: "init")
+  calls inc, read
+end
+
+fn inc(s: State, _now: Time) : (State, Int)
+  next = State(count: s.count + 1, label: s.label)
+  (next, next.count)
+end
+
+fn read(s: State, _now: Time) : Int
+  s.count
+end
+
+test "v2 app standalone"
+  c = Actor.start(Counter)
+  assert c.inc == 1
+  assert c.read == 1
+end
+"#,
+    )
+    .expect("write v2 app.mo");
+
+    std::fs::write(
+        v2_mig_dir.join("v2.mo"),
+        r#"module Migrations.V2
+use App
+use UpgradeOld
+
+fn migrate(old: UpgradeOld.State) : App.State
+  App.State(count: old.count, label: "migrated")
+end
+
+test "migrates v1 state to v2"
+  old = UpgradeOld.State(count: 41)
+  migrated = migrate(old)
+  assert migrated.count == 41
+  assert migrated.label == "migrated"
+end
+"#,
+    )
+    .expect("write v2/migrations/v2.mo");
+
+    let standalone_check = Command::new(mo_bin())
+        .args(["check", &v2_file.display().to_string()])
+        .output()
+        .expect("standalone mo check");
+    assert!(
+        standalone_check.status.success(),
+        "standalone mo check must pass: {}",
+        String::from_utf8_lossy(&standalone_check.stderr)
+    );
+
+    let standalone_test = Command::new(mo_bin())
+        .args(["test", &v2_file.display().to_string()])
+        .output()
+        .expect("standalone mo test");
+    assert!(
+        standalone_test.status.success(),
+        "standalone mo test must pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&standalone_test.stdout),
+        String::from_utf8_lossy(&standalone_test.stderr)
+    );
+
+    let upgrade_check = Command::new(mo_bin())
+        .args([
+            "check",
+            &v2_file.display().to_string(),
+            "--upgrade-from",
+            &v1_file.display().to_string(),
+            "--migrate",
+            "Migrations.V2.migrate",
+        ])
+        .output()
+        .expect("mo check --upgrade-from --migrate");
+    assert!(
+        upgrade_check.status.success(),
+        "mo check --upgrade-from --migrate failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&upgrade_check.stdout),
+        String::from_utf8_lossy(&upgrade_check.stderr)
+    );
+
+    let upgrade_test = Command::new(mo_bin())
+        .args([
+            "test",
+            &v2_file.display().to_string(),
+            "--upgrade-from",
+            &v1_file.display().to_string(),
+            "--migrate",
+            "Migrations.V2.migrate",
+        ])
+        .output()
+        .expect("mo test --upgrade-from --migrate");
+    let upgrade_test_out = String::from_utf8_lossy(&upgrade_test.stdout);
+    assert!(
+        upgrade_test.status.success(),
+        "mo test --upgrade-from --migrate failed: stdout={upgrade_test_out} stderr={}",
+        String::from_utf8_lossy(&upgrade_test.stderr)
+    );
+    assert!(
+        upgrade_test_out.contains("passed Migrations.V2.test.1"),
+        "expected migration module test to run: {upgrade_test_out}"
+    );
+
+    let bad_upgrade_test = Command::new(mo_bin())
+        .args([
+            "test",
+            &v2_file.display().to_string(),
+            "--upgrade-from",
+            &v1_file.display().to_string(),
+            "--migrate",
+            "Migrations.V2.missing",
+        ])
+        .output()
+        .expect("mo test --upgrade-from --migrate missing");
+    assert_eq!(
+        bad_upgrade_test.status.code(),
+        Some(1),
+        "missing migration fn must fail mo test: stdout={} stderr={}",
+        String::from_utf8_lossy(&bad_upgrade_test.stdout),
+        String::from_utf8_lossy(&bad_upgrade_test.stderr)
+    );
+
+    let diff_out = Command::new(mo_bin())
+        .args([
+            "diff",
+            &v1_file.display().to_string(),
+            &v2_file.display().to_string(),
+            "--migrate",
+            "Migrations.V2.migrate",
+            "--json",
+        ])
+        .output()
+        .expect("mo diff --migrate separate module");
+    let diff_stdout = String::from_utf8_lossy(&diff_out.stdout);
+    assert_eq!(
+        diff_out.status.code(),
+        Some(0),
+        "mo diff with separate migration module must exit 0: stdout={diff_stdout} stderr={}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    assert!(diff_stdout.contains("\"verified\":true"), "{diff_stdout}");
+    assert!(diff_stdout.contains("\"alarms\":[]"), "{diff_stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -184,3 +184,121 @@ end
         )],
     )
 }
+
+#[test]
+fn entry_kind_and_file_error_cases_require_qualification_and_free_user_names()
+-> Result<(), SourceError> {
+    check_mutations(
+        r#"
+module Main
+
+struct Link
+  url: Text
+end
+
+enum Status
+  Failed(Text)
+  NotFound
+end
+
+fn describe(kind: EntryKind, err: FileError) : (Text, Text, Link, Status)
+  kind_text = case kind
+    EntryKind.File: "file"
+    EntryKind.Folder: EntryKind.Folder.to_text
+    EntryKind.Link: "link"
+    EntryKind.Other: "other"
+  end
+  err_text = case err
+    FileError.NotFound(path: p): p
+    FileError.NotAllowed(path: p): p
+    FileError.NotText(path: p): p
+    FileError.Failed(path: _, reason: r): r
+  end
+  (kind_text, err_text, Link(url: "https://example.com"), Failed("boom"))
+end
+"#,
+        &[
+            (
+                "EntryKind.File",
+                "File",
+                ErrorCode::PatternConstructor,
+                "a pattern doesn't name a record or case",
+            ),
+            (
+                "FileError.NotAllowed",
+                "NotAllowed",
+                ErrorCode::PatternConstructor,
+                "a pattern doesn't name a record or case",
+            ),
+            (
+                "EntryKind.Folder.to_text",
+                "Folder.to_text",
+                ErrorCode::ImportMissing,
+                "a module prefix isn't in scope",
+            ),
+        ],
+    )
+}
+
+#[test]
+fn diverging_conditional_and_case_statements_default_to_unit() -> Result<(), SourceError> {
+    check_mutations(
+        r#"
+module Main
+
+fn use_pair(a: Text, _b: Text) : Text
+  a
+end
+
+fn bound_diverging(item: Option(Int), flag: Bool) : Text
+  z = case item
+    Some(_): return "a"
+    None: return "b"
+  end
+  w = if flag
+    return "c"
+  else
+    return "d"
+  end
+  use_pair(z, w)
+end
+
+fn walk(items: List(Option(Int)), flag: Bool) : Int
+  for item in items
+    if flag
+      return 1
+    else
+      break
+    end
+    case item
+      Some(n): return n
+      None: continue
+    end
+    if not flag
+      case item
+        Some(_): break
+        None: stop "empty"
+      end
+    else
+      return 2
+    end
+  end
+  0
+end
+"#,
+        &[
+            (
+                "return 1",
+                "1",
+                ErrorCode::UnusedValue,
+                "a result isn't used",
+            ),
+            (
+                "return n",
+                "n",
+                ErrorCode::UnusedValue,
+                "a result isn't used",
+            ),
+        ],
+    )
+}

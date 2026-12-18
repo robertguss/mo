@@ -9,10 +9,10 @@ end
 
 fn kind(k: EntryKind) : Text
   case k
-    File: "file"
-    Folder: "folder"
-    Link: "link"
-    Other: "other"
+    EntryKind.File: "file"
+    EntryKind.Folder: "folder"
+    EntryKind.Link: "link"
+    EntryKind.Other: "other"
   end
 end
 

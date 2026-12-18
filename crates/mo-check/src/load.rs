@@ -89,6 +89,14 @@ fn file_loaded_on_use(relative: &str) -> bool {
     false
 }
 
+pub fn migration_module_name(migration: &str) -> Option<&str> {
+    let (module, func) = migration.rsplit_once('.')?;
+    if module.is_empty() || func.is_empty() {
+        return None;
+    }
+    Some(module)
+}
+
 #[derive(Debug, Clone)]
 pub enum LibraryMode {
     None,
@@ -2333,6 +2341,40 @@ impl<'s, 'd> Loader<'s, 'd> {
         Some(None)
     }
 
+    fn load_extra_modules(&mut self, extra_modules: &[&str]) -> bool {
+        for &name in extra_modules {
+            if name.is_empty()
+                || name == "UpgradeOld"
+                || name.starts_with("UpgradeOld.")
+                || self.find_in_pkg(Some(0), name).is_some()
+                || self.find_stdlib(name).is_some()
+            {
+                continue;
+            }
+            let Ok(relative) = module_path(name.as_bytes()) else {
+                continue;
+            };
+            let Some(found) = self.probe_pkg_file(0, relative.as_str(), name, Span::NONE) else {
+                return false;
+            };
+            if let Some((cand, real_root, pkg, exp)) = found
+                && self
+                    .read_module_in_root(
+                        &cand,
+                        real_root.as_deref(),
+                        Some(&exp),
+                        Span::NONE,
+                        false,
+                        Some(pkg),
+                    )
+                    .is_none()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn resolve_use_target(
         &mut self,
         mod_id: usize,
@@ -3393,7 +3435,28 @@ pub fn load_program_bytes_with_black_box(
     options: &LoadOptions,
     diags: &mut DiagBag,
 ) -> Option<ModuleSet> {
-    load_program_inner(sources, entry, options, &[], diags, None, None, true)
+    load_program_inner(sources, entry, options, &[], &[], diags, None, None, true)
+}
+
+#[must_use]
+pub fn load_program_bytes_with_extra_modules(
+    sources: &mut SourceMap,
+    entry: &[u8],
+    options: &LoadOptions,
+    extra_modules: &[&str],
+    diags: &mut DiagBag,
+) -> Option<ModuleSet> {
+    load_program_inner(
+        sources,
+        entry,
+        options,
+        &[],
+        extra_modules,
+        diags,
+        None,
+        None,
+        false,
+    )
 }
 
 #[must_use]
@@ -3417,7 +3480,15 @@ pub fn load_program_with_manifest_observer<'a>(
     observer: Option<&'a mut ManifestObserver<'a>>,
 ) -> Option<ModuleSet> {
     load_program_inner(
-        sources, entry, options, overlay, diags, observer, None, false,
+        sources,
+        entry,
+        options,
+        overlay,
+        &[],
+        diags,
+        observer,
+        None,
+        false,
     )
 }
 
@@ -3435,6 +3506,7 @@ pub fn load_program_for_ide(
         entry,
         options,
         overlay,
+        &[],
         diags,
         None,
         Some(cache),
@@ -3444,13 +3516,14 @@ pub fn load_program_for_ide(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal program loader accepts sources, entry, options, overlay, diagnostics, manifest observer, cache, and black-box discovery flag"
+    reason = "internal program loader accepts sources, entry, options, overlay, extra modules, diagnostics, manifest observer, cache, and black-box discovery flag"
 )]
 fn load_program_inner<'a>(
     sources: &'a mut SourceMap,
     entry: &[u8],
     options: &LoadOptions,
     overlay: &'a [(Vec<u8>, Vec<u8>)],
+    extra_modules: &[&str],
     diags: &mut DiagBag,
     observer: Option<&'a mut ManifestObserver<'a>>,
     cache: Option<&'a mut SyntaxCache>,
@@ -3476,7 +3549,13 @@ fn load_program_inner<'a>(
         .collect();
     loader.observe_manifest = observer;
     loader.syntax_cache = cache;
-    let result = load_entry(&mut loader, entry, options, discover_black_box);
+    let result = load_entry(
+        &mut loader,
+        entry,
+        options,
+        extra_modules,
+        discover_black_box,
+    );
     let set = match result {
         true => loader.parse_modules(),
         false => None,
@@ -3516,6 +3595,7 @@ fn load_entry(
     loader: &mut Loader<'_, '_>,
     raw_entry: &[u8],
     options: &LoadOptions,
+    extra_modules: &[&str],
     discover_black_box: bool,
 ) -> bool {
     let Some(entry) = loader.normal_path(raw_entry) else {
@@ -3653,6 +3733,10 @@ fn load_entry(
         return false;
     }
 
+    if !extra_modules.is_empty() && !loader.load_extra_modules(extra_modules) {
+        return false;
+    }
+
     if discover_black_box && !entry_is_lib && !is_black_box_test_path(&entry) {
         let mut scan_dirs: Vec<PathBuf> = Vec::new();
         let entry_path = bytes_to_path(&entry);
@@ -3778,7 +3862,17 @@ pub fn load_bundle_with_library(
     options: &LoadOptions,
     diags: &mut DiagBag,
 ) -> Option<ModuleSet> {
-    load_bundle_with_template(sources, None, options, diags)
+    load_bundle_with_template_inner(sources, None, options, &[], diags)
+}
+
+#[must_use]
+pub fn load_bundle_with_library_and_extra_modules(
+    sources: &mut SourceMap,
+    options: &LoadOptions,
+    extra_modules: &[&str],
+    diags: &mut DiagBag,
+) -> Option<ModuleSet> {
+    load_bundle_with_template_inner(sources, None, options, extra_modules, diags)
 }
 
 #[must_use]
@@ -3786,6 +3880,16 @@ pub fn load_bundle_with_template(
     sources: &mut SourceMap,
     template: Option<&ModuleSet>,
     options: &LoadOptions,
+    diags: &mut DiagBag,
+) -> Option<ModuleSet> {
+    load_bundle_with_template_inner(sources, template, options, &[], diags)
+}
+
+fn load_bundle_with_template_inner(
+    sources: &mut SourceMap,
+    template: Option<&ModuleSet>,
+    options: &LoadOptions,
+    extra_modules: &[&str],
     diags: &mut DiagBag,
 ) -> Option<ModuleSet> {
     let count = sources.len();
@@ -3931,6 +4035,9 @@ pub fn load_bundle_with_template(
                         ok = false;
                     }
                 }
+            }
+            if ok && !extra_modules.is_empty() && !loader.load_extra_modules(extra_modules) {
+                ok = false;
             }
         }
     } else if let Some(tmpl) = template.filter(|t| !t.packages.is_empty()) {

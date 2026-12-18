@@ -85,25 +85,54 @@ fn execute_pipeline(
         return out;
     }
 
-    let load_opts = load_options_for(cli);
-    let Some(modules) = (if cli.command == Command::Test {
-        load_program_bytes_with_black_box(sources, entry, &load_opts, diags)
+    let program = if cli.command == Command::Test
+        && let Some(old_raw) = cli.upgrade.upgrade_from.as_deref()
+    {
+        let old_path = bytes_to_path(old_raw);
+        let migration = cli
+            .upgrade
+            .migration
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok());
+        let actor = cli
+            .serve
+            .actor
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok());
+        let lib_dir = cli.library.as_deref().map(bytes_to_path);
+        let Some(program) = mo_service::upgrade::bundle::load_upgrade_test_program(
+            entry,
+            old_path.as_ref(),
+            actor,
+            migration,
+            lib_dir.as_deref(),
+            sources,
+            diags,
+        ) else {
+            return out;
+        };
+        program
     } else {
-        load_program_bytes(sources, entry, &load_opts, diags)
-    }) else {
-        return out;
+        let load_opts = load_options_for(cli);
+        let Some(modules) = (if cli.command == Command::Test {
+            load_program_bytes_with_black_box(sources, entry, &load_opts, diags)
+        } else {
+            load_program_bytes(sources, entry, &load_opts, diags)
+        }) else {
+            return out;
+        };
+        if diags.has_any() {
+            return out;
+        }
+        let Some(program) = check_program(Some(sources), modules, diags) else {
+            return out;
+        };
+        program
     };
     if diags.has_any() {
         return out;
     }
-
-    let entry_module_span = modules.modules[0].syntax.span;
-    let Some(program) = check_program(Some(sources), modules, diags) else {
-        return out;
-    };
-    if diags.has_any() {
-        return out;
-    }
+    let entry_module_span = program.modules.modules[0].syntax.span;
 
     let mut entry_service = None;
     for (idx, service) in program.services.iter().enumerate() {
@@ -740,7 +769,9 @@ pub fn execute_cli(
                 1
             });
     }
-    if let Some(old_raw) = cli.upgrade.upgrade_from.as_deref() {
+    if cli.command == Command::Check
+        && let Some(old_raw) = cli.upgrade.upgrade_from.as_deref()
+    {
         let old_path = bytes_to_path(old_raw);
         let migration = cli
             .upgrade
@@ -798,6 +829,11 @@ pub fn execute_cli(
                 let is_hybrid = if cli.files.len() == 1 && actor.is_none() {
                     mo_service::hybrid_serve::probe_entry_hybrid(cli.file(0), lib_dir.as_deref())
                 } else if cli.files.is_empty() {
+                    if let Err(msg) = mo_service::store_path::validate_data_dir(data_dir.as_ref()) {
+                        let _ = writeln!(errors, "error E1409: {msg}");
+                        let _ = errors.flush();
+                        return 1;
+                    }
                     match mo_service::hybrid_serve::probe_data_dir_hybrid(data_dir.as_ref(), actor)
                     {
                         Ok(v) => v,

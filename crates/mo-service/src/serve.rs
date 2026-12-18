@@ -62,7 +62,7 @@ use crate::service_loop::{ServiceEvent, ServiceLoop, service_status_text};
 use crate::store::programs::{ActivationStatus, StoreActivation, StoredProgram};
 use crate::store::{ServiceStore, StoreRecord, StoreRecordKind, StoreStatus};
 use crate::store_path::{RETIRED_STORE_MESSAGE, resolve_actor_identity, uses_retired_service};
-use crate::upgrade::bundle::bundle_from_path;
+use crate::upgrade::bundle::bundle_from_path_opts;
 use crate::upgrade::compile::{CompileJob, CompilePoll, compile_image_sync_for};
 use crate::upgrade::{
     UpgradeChildren, UpgradeImage, UpgradeReport, compare_programs, program_metadata,
@@ -915,38 +915,25 @@ pub fn run_serve_service(
         return 1;
     }
 
-    match std::fs::metadata(opts.data_dir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => {
-            emit_diag(
-                errors,
-                ErrorCode::ToolServiceStart,
-                &format!(
-                    "mo serve can't use the data folder {}: Not a directory",
-                    opts.data_dir.display()
-                ),
-            );
-            return 1;
-        }
-        Err(e) => {
-            emit_diag(
-                errors,
-                ErrorCode::ToolServiceStart,
-                &format!(
-                    "mo serve can't use the data folder {}: {}",
-                    opts.data_dir.display(),
-                    io_err_short(&e)
-                ),
-            );
-            return 1;
-        }
+    if let Err(msg) = crate::store_path::validate_data_dir(opts.data_dir) {
+        let _ = writeln!(errors, "error E1409: {msg}");
+        let _ = errors.flush();
+        return 1;
     }
 
     let mut candidate_bundle: Option<(Vec<u8>, [u8; 32])> = None;
     if let Some(entry_raw) = opts.entry_file {
         let mut sources = SourceMap::new();
         let mut diags = DiagBag::new();
-        match bundle_from_path(entry_raw, opts.library, true, &mut diags, &mut sources) {
+        match bundle_from_path_opts(
+            entry_raw,
+            opts.library,
+            true,
+            true,
+            opts.migration,
+            &mut diags,
+            &mut sources,
+        ) {
             Some(pair) => candidate_bundle = Some(pair),
             None => {
                 if diags.has_any() {
@@ -1255,14 +1242,5 @@ fn run_startup_check_child(
                 Err(e) => return Err(e),
             },
         }
-    }
-}
-
-fn io_err_short(e: &std::io::Error) -> &'static str {
-    match e.kind() {
-        std::io::ErrorKind::NotFound => "No such file or directory",
-        std::io::ErrorKind::PermissionDenied => "Permission denied",
-        std::io::ErrorKind::NotADirectory => "Not a directory",
-        _ => "I/O error",
     }
 }

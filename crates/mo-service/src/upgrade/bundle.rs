@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
 use mo_bytecode::load as load_bytecode;
 use mo_check::{
-    CheckedProgram, LibraryMode, LoadOptions, check_migration_entry_for_actor, check_program,
-    default_embedded_library, default_library_root, find_durable_actor, load_bundle_with_library,
-    load_program_bytes,
+    CheckedFuncId, CheckedProgram, LibraryMode, LoadOptions, check_migration_entry_for_actor,
+    check_program, default_embedded_library, default_library_root, find_durable_actor,
+    load_bundle_with_library, load_bundle_with_library_and_extra_modules,
+    load_program_bytes_with_extra_modules, migration_module_name,
 };
 use mo_codegen::compile_services;
 use mo_def::ErrorCode;
@@ -31,7 +32,15 @@ pub fn bundle_from_path(
     diags: &mut DiagBag,
     sources: &mut SourceMap,
 ) -> Option<(Vec<u8>, [u8; 32])> {
-    bundle_from_path_opts(entry_path, library, allow_upgrade_old, true, diags, sources)
+    bundle_from_path_opts(
+        entry_path,
+        library,
+        allow_upgrade_old,
+        true,
+        None,
+        diags,
+        sources,
+    )
 }
 
 pub fn bundle_from_path_opts(
@@ -39,6 +48,7 @@ pub fn bundle_from_path_opts(
     library: Option<&Path>,
     allow_upgrade_old: bool,
     require_service: bool,
+    migration: Option<&str>,
     diags: &mut DiagBag,
     sources: &mut SourceMap,
 ) -> Option<(Vec<u8>, [u8; 32])> {
@@ -54,7 +64,13 @@ pub fn bundle_from_path_opts(
         upgrade: allow_upgrade_old,
         syntax_arena_limit: MO_CLI_CHECK_SIZE as usize,
     };
-    let set = load_program_bytes(sources, entry_path, &opts, diags)?;
+    let extra_mods: Vec<&str> = migration
+        .filter(|m| !m.is_empty())
+        .and_then(migration_module_name)
+        .into_iter()
+        .collect();
+    let set =
+        load_program_bytes_with_extra_modules(sources, entry_path, &opts, &extra_mods, diags)?;
     if diags.has_any() {
         return None;
     }
@@ -504,7 +520,14 @@ pub fn check_bundle_program_for(
         upgrade: false,
         syntax_arena_limit: MO_CLI_CHECK_SIZE as usize,
     };
-    let set = load_bundle_with_library(sources, &opts, diags)?;
+    let effective_migration = migration
+        .filter(|m| !m.is_empty())
+        .or(retained_migration.as_deref());
+    let extra_mods: Vec<&str> = effective_migration
+        .and_then(migration_module_name)
+        .into_iter()
+        .collect();
+    let set = load_bundle_with_library_and_extra_modules(sources, &opts, &extra_mods, diags)?;
     if diags.has_any() {
         return None;
     }
@@ -616,56 +639,12 @@ pub fn compile_bundle_for(
 
     let mut migration_fn_id = None;
     if let Some(ref mig_name) = selected_migration {
-        let old_state = program
-            .modules
-            .modules
-            .iter()
-            .position(|m| m.name == "UpgradeOld")
-            .and_then(|midx| {
-                let mid = mo_check::ModuleId(midx as u32);
-                program.signatures.functions.iter().find_map(|sig| {
-                    if sig.function.module == mid
-                        && program.interfaces.symbol(sig.function).name == "upgrade_input"
-                    {
-                        let fn_ty = program.signatures.types.get(sig.ty?);
-                        fn_ty.arguments.first().copied()
-                    } else {
-                        None
-                    }
-                })
-            });
-        let Some(old_state_ty) = old_state else {
-            let _ = diags.push(Diagnostic::new(
-                ErrorCode::UpgradeMigrationSignature,
-                Span::NONE,
-                "migration requires the previous program's UpgradeOld state type",
-            ));
-            return None;
-        };
-        let status = check_migration_entry_for_actor(
+        migration_fn_id = Some(validate_migration_entry(
             &mut program,
-            mig_name.as_bytes(),
-            old_state_ty,
-            actor.map(str::as_bytes),
+            mig_name,
+            actor,
             diags,
-        );
-        match status {
-            mo_check::QueryEntryStatus::Accepted(fn_id) if !diags.has_any() => {
-                migration_fn_id = Some(fn_id);
-            }
-            _ => {
-                if !diags.has_any() {
-                    let _ = diags.push(Diagnostic::new(
-                        ErrorCode::UpgradeMigrationSignature,
-                        Span::NONE,
-                        format!(
-                            "migration function `{mig_name}` was not found or has invalid signature"
-                        ),
-                    ));
-                }
-                return None;
-            }
-        }
+        )?);
     }
 
     let lowered = match migration_fn_id {
@@ -772,4 +751,141 @@ pub fn compile_bundle_for(
         program: stored,
         schema_synthesized,
     })
+}
+
+pub fn validate_migration_entry(
+    program: &mut CheckedProgram,
+    mig_name: &str,
+    actor: Option<&str>,
+    diags: &mut DiagBag,
+) -> Option<CheckedFuncId> {
+    let old_state = program
+        .modules
+        .modules
+        .iter()
+        .position(|m| m.name == "UpgradeOld")
+        .and_then(|midx| {
+            let mid = mo_check::ModuleId(midx as u32);
+            program.signatures.functions.iter().find_map(|sig| {
+                if sig.function.module == mid
+                    && program.interfaces.symbol(sig.function).name == "upgrade_input"
+                {
+                    let fn_ty = program.signatures.types.get(sig.ty?);
+                    fn_ty.arguments.first().copied()
+                } else {
+                    None
+                }
+            })
+        });
+    let Some(old_state_ty) = old_state else {
+        let _ = diags.push(Diagnostic::new(
+            ErrorCode::UpgradeMigrationSignature,
+            Span::NONE,
+            "migration requires the previous program's UpgradeOld state type",
+        ));
+        return None;
+    };
+    let status = check_migration_entry_for_actor(
+        program,
+        mig_name.as_bytes(),
+        old_state_ty,
+        actor.map(str::as_bytes),
+        diags,
+    );
+    match status {
+        mo_check::QueryEntryStatus::Accepted(fn_id) if !diags.has_any() => Some(fn_id),
+        _ => {
+            if !diags.has_any() {
+                let _ = diags.push(Diagnostic::new(
+                    ErrorCode::UpgradeMigrationSignature,
+                    Span::NONE,
+                    format!(
+                        "migration function `{mig_name}` was not found or has invalid signature"
+                    ),
+                ));
+            }
+            None
+        }
+    }
+}
+
+pub fn load_upgrade_test_program(
+    candidate_path: &[u8],
+    old_path: &Path,
+    actor: Option<&str>,
+    migration: Option<&str>,
+    library: Option<&Path>,
+    sources: &mut SourceMap,
+    diags: &mut DiagBag,
+) -> Option<CheckedProgram> {
+    let is_folder = std::fs::metadata(old_path).is_ok_and(|m| m.is_dir());
+    let (old_bundle, old_ctx) = if is_folder {
+        let old_sqlite = match crate::store_path::resolve_offline_actor_store(old_path, actor) {
+            Ok(p) => p,
+            Err(msg) => {
+                let _ = diags.push(Diagnostic::new(
+                    ErrorCode::UpgradeSourceMismatch,
+                    Span::NONE,
+                    msg,
+                ));
+                return None;
+            }
+        };
+        let folder_str = old_path.to_string_lossy();
+        match crate::store::history::read_program_from_file(&old_sqlite) {
+            Ok(Some(p)) => (p.bundle, Some(p.context)),
+            Ok(None) => {
+                let _ = diags.push(Diagnostic::new(
+                    ErrorCode::UpgradeSourceMismatch,
+                    Span::NONE,
+                    "this folder has no recorded program",
+                ));
+                return None;
+            }
+            Err(status) => {
+                let code = if status == crate::store::history::FolderStatus::Owned {
+                    ErrorCode::UpgradeBusy
+                } else {
+                    ErrorCode::UpgradeInvalidValue
+                };
+                let _ = diags.push(Diagnostic::new(
+                    code,
+                    Span::NONE,
+                    crate::history::folder_error_message(&folder_str, status, 0),
+                ));
+                return None;
+            }
+        }
+    } else {
+        let mut old_sources = SourceMap::new();
+        let raw = old_path.as_os_str().as_encoded_bytes();
+        let (b, _) =
+            bundle_from_path_opts(raw, library, false, false, None, diags, &mut old_sources)?;
+        (b, None)
+    };
+
+    let mut cand_sources = SourceMap::new();
+    let (cand_bundle, _) = bundle_from_path_opts(
+        candidate_path,
+        library,
+        true,
+        false,
+        migration,
+        diags,
+        &mut cand_sources,
+    )?;
+    let mut checked = check_bundle_program_for(
+        &cand_bundle,
+        Some(&old_bundle),
+        migration,
+        old_ctx.as_deref(),
+        library,
+        actor,
+        diags,
+        sources,
+    )?;
+    if let Some(mig_name) = checked.selected_migration.as_deref() {
+        validate_migration_entry(&mut checked.program, mig_name, actor, diags)?;
+    }
+    Some(checked.program)
 }

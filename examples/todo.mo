@@ -119,7 +119,7 @@ fn main(args: Args, console: Console, files: Files) : Result(Unit, TodoError)
   command = try parse_command(args.list).or_fail(Usage)
   saved = case files.read_text(file)
     Ok(text): text
-    Error(NotFound(path: _)): ""
+    Error(FileError.NotFound(path: _)): ""
     Error(failure): return Error(Storage(failure))
   end
   items = try apply(try parse_items(saved), command)

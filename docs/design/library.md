@@ -637,7 +637,7 @@ the same code as `Files`'s, on a handle marked read-only.
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
-| `NotFound(path: p)`, and the other cases | instruction | `make_case`; `switch` and `case_field` | |
+| `FileError.NotFound(path: p)`, and the other cases | instruction | `make_case`; `switch` and `case_field` | |
 | `a == b`, `a != b` | generic | `equal`, and `not` for `!=` | |
 | `to_text` | Mo | `lib/file-error.mo` | a type's own `to_text` is an ordinary function in its module (reference 9.2), and Mo expresses this one as one `case` |
 

@@ -2278,29 +2278,22 @@ fn services_fixes_promises_queries_migrations_and_apis() {
     assert!(matches!(mres, QueryEntryStatus::Accepted(_)) && !mdiags.has_any());
 
     let bare_state = "module Main\n\
-                      durable actor Counter\n  state Int = 0\n  calls bump\nend\n\
-                      fn bump(state: Int, _now: Time) : Int\n  state + 1\nend\n";
+                      durable actor Counter\n  state Int = 0\n  calls peek, checked_peek\nend\n\
+                      fn peek(state: Int, _now: Time) : Int\n  state\nend\n\
+                      fn checked_peek(state: Int, _now: Time) : Result(Int, Text)\n  Ok(state)\nend\n";
     let (prog, diags) = check_inline_program(bare_state, false);
-    assert!(prog.is_none());
-    assert_eq!(diags.items()[0].code, ErrorCode::ServiceStateResult);
-    assert_eq!(diags.items()[0].fixes.len(), 2);
-    for fix in &diags.items()[0].fixes {
-        let mut edits = fix.edits.clone();
-        edits.sort_by_key(|b| std::cmp::Reverse(b.span.start));
-        let mut patched = bare_state.to_string();
-        for edit in edits {
-            patched.replace_range(
-                (edit.span.start as usize)..(edit.span.end as usize),
-                &edit.replacement.as_str_lossy(),
-            );
-        }
-        let (prog2, diags2) = check_inline_program(&patched, false);
-        assert!(
-            prog2.is_some() && !diags2.has_any(),
-            "patched bare-state failed:\n{patched}\n{:?}",
-            diags2.items()
-        );
-    }
+    assert!(prog.is_some() && !diags.has_any(), "{:?}", diags.items());
+    let prog = prog.unwrap();
+    assert_eq!(prog.services.len(), 1);
+    assert_eq!(prog.services[0].tools.len(), 2);
+    assert!(matches!(
+        prog.services[0].tools[0].reply,
+        ServiceReply::ReadOnly
+    ));
+    assert!(matches!(
+        prog.services[0].tools[1].reply,
+        ServiceReply::ReadOnly
+    ));
 
     let actor_src = "module Main\n\
                      struct CounterState\n  total: Int\nend\n\

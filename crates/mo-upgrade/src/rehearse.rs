@@ -71,6 +71,7 @@ fn load_rehearse_bundle(
     path: &Path,
     library: Option<&Path>,
     allow_upgrade_old: bool,
+    migration: Option<&str>,
 ) -> Option<Vec<u8>> {
     let bytes = read_bounded_regular_file(path, MO_LIMIT_BUNDLE_BYTES)?;
     if bytes.starts_with(BUNDLE_MAGIC) {
@@ -85,6 +86,7 @@ fn load_rehearse_bundle(
             library,
             allow_upgrade_old,
             false,
+            migration,
             &mut diags,
             &mut sources,
         )?;
@@ -136,7 +138,7 @@ pub fn run_rehearse(
         return emit_rehearsal(opts.json, opts.migration, &report, output, errors);
     }
 
-    let Some(old_bundle) = load_rehearse_bundle(opts.old_bundle, opts.library, false) else {
+    let Some(old_bundle) = load_rehearse_bundle(opts.old_bundle, opts.library, false, None) else {
         report.refuse(
             ErrorCode::UpgradeBundleFormat as u16,
             "bundle",
@@ -144,7 +146,8 @@ pub fn run_rehearse(
         );
         return emit_rehearsal(opts.json, opts.migration, &report, output, errors);
     };
-    let Some(candidate) = load_rehearse_bundle(opts.candidate, opts.library, true) else {
+    let Some(candidate) = load_rehearse_bundle(opts.candidate, opts.library, true, opts.migration)
+    else {
         report.refuse(
             ErrorCode::UpgradeBundleFormat as u16,
             "bundle",

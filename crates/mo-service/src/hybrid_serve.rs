@@ -34,7 +34,7 @@ use crate::store_path::{
     inspect_bundle_actors, list_probe_store_paths, refuse_legacy_actor_store,
     resolve_durable_actor_stores_wait, validate_actor_name,
 };
-use crate::upgrade::bundle::{bundle_from_path, compile_bundle_for};
+use crate::upgrade::bundle::{bundle_from_path, bundle_from_path_opts, compile_bundle_for};
 
 const UNICODE_METRICS: DisplayMetrics = DisplayMetrics {
     next_grapheme: mo_prim::unicode16::next_grapheme_bytes,
@@ -732,9 +732,15 @@ fn load_initial_bundle(
     if let Some(entry_raw) = opts.entry_file {
         let mut sources = SourceMap::new();
         let mut diags = DiagBag::new();
-        let Some((bundle, digest)) =
-            bundle_from_path(entry_raw, opts.library, true, &mut diags, &mut sources)
-        else {
+        let Some((bundle, digest)) = bundle_from_path_opts(
+            entry_raw,
+            opts.library,
+            true,
+            true,
+            opts.migration,
+            &mut diags,
+            &mut sources,
+        ) else {
             let text = format_diags_to_string(&sources, &mut diags);
             let _ = write!(errors, "{text}");
             let _ = errors.flush();
@@ -1111,24 +1117,10 @@ pub fn run_serve_hybrid(
         let _ = writeln!(errors, "error E1409: {reason}");
         return 1;
     }
-    match std::fs::metadata(opts.data_dir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => {
-            let _ = writeln!(
-                errors,
-                "error E1409: mo serve can't use the data folder {}: Not a directory",
-                opts.data_dir.display()
-            );
-            return 1;
-        }
-        Err(e) => {
-            let _ = writeln!(
-                errors,
-                "error E1409: mo serve can't use the data folder {}: {e}",
-                opts.data_dir.display()
-            );
-            return 1;
-        }
+    if let Err(msg) = crate::store_path::validate_data_dir(opts.data_dir) {
+        let _ = writeln!(errors, "error E1409: {msg}");
+        let _ = errors.flush();
+        return 1;
     }
 
     let InitialBundle {

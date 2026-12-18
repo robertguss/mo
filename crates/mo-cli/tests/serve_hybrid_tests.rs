@@ -1265,3 +1265,200 @@ end
     assert!(serve_reopen.terminate_and_wait()?.success());
     Ok(())
 }
+
+#[test]
+fn single_step_live_push_with_separate_migration_module_and_restart() -> Result<(), Box<dyn Error>>
+{
+    let dir = TempDir::new("separate-mig-live")?;
+    let v1_dir = dir.path().join("v1");
+    let v2_dir = dir.path().join("v2");
+    let v2_mig_dir = v2_dir.join("migrations");
+    let data_dir = dir.path().join("data");
+    fs::create_dir_all(&v1_dir)?;
+    fs::create_dir_all(&v2_mig_dir)?;
+    fs::create_dir_all(&data_dir)?;
+
+    let v1_main = v1_dir.join("app.mo");
+    fs::write(
+        &v1_main,
+        r##"module App
+expose State(..)
+use HttpServer
+use Web
+
+struct State
+  count: Int
+end
+
+durable actor Counter
+  state State = State(count: 0)
+  calls inc, read
+end
+
+fn inc(s: State, _now: Time) : (State, Int)
+  next = State(count: s.count + 1)
+  (next, next.count)
+end
+
+fn read(s: State, _now: Time) : Int
+  s.count
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, ctr: Counter)
+  port = case env.get("MO_PORT")
+    Some(p): p.to_int or 0
+    None: 0
+  end
+  router = Web.new[Counter]().get("/inc", fn(c, _w)
+    HttpServer.text(200, "#{c.inc}")
+  end).get("/state", fn(c, _w)
+    HttpServer.text(200, "v1:#{c.read}")
+  end)
+  (_bound_port, _srv) = Web.start(router, ctr, http, procs, HttpServer.config("127.0.0.1", port)) or stop "start"
+  (_pid, hold) = Processes.open_mailbox[Unit](procs, 1) or stop "mb"
+  while true
+    case hold.receive(60.seconds)
+      Ok(_): return Unit
+      Error(_): Unit
+    end
+  end
+end
+"##,
+    )?;
+
+    let v2_main = v2_dir.join("app.mo");
+    fs::write(
+        &v2_main,
+        r##"module App
+expose State(..)
+use HttpServer
+use Web
+
+struct State
+  count: Int
+  tag: Text
+end
+
+durable actor Counter
+  state State = State(count: 0, tag: "fresh")
+  calls inc, read, describe
+end
+
+fn inc(s: State, _now: Time) : (State, Int)
+  next = State(count: s.count + 1, tag: s.tag)
+  (next, next.count)
+end
+
+fn read(s: State, _now: Time) : Int
+  s.count
+end
+
+fn describe(s: State, _now: Time) : Text
+  "#{s.tag}:#{s.count}"
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, ctr: Counter)
+  port = case env.get("MO_PORT")
+    Some(p): p.to_int or 0
+    None: 0
+  end
+  router = Web.new[Counter]().get("/inc", fn(c, _w)
+    HttpServer.text(200, "#{c.inc}")
+  end).get("/state", fn(c, _w)
+    HttpServer.text(200, "v2:#{c.describe}")
+  end)
+  (_bound_port, _srv) = Web.start(router, ctr, http, procs, HttpServer.config("127.0.0.1", port)) or stop "start"
+  (_pid, hold) = Processes.open_mailbox[Unit](procs, 1) or stop "mb"
+  while true
+    case hold.receive(60.seconds)
+      Ok(_): return Unit
+      Error(_): Unit
+    end
+  end
+end
+"##,
+    )?;
+
+    fs::write(
+        v2_mig_dir.join("v2.mo"),
+        r#"module Migrations.V2
+use App
+use UpgradeOld
+
+fn migrate(old: UpgradeOld.State) : App.State
+  App.State(count: old.count * 10, tag: "upgraded")
+end
+"#,
+    )?;
+
+    let admin_socket = dir.path().join("admin.sock");
+    let ready_file = dir.path().join("ready1.json");
+    let mut serve = ChildGuard::new(
+        Command::new(mo_bin())
+            .args([
+                "serve",
+                v1_main.to_str().ok_or("v1 path")?,
+                "--data",
+                data_dir.to_str().ok_or("data path")?,
+                "--port",
+                "0",
+                "--bind",
+                "127.0.0.1",
+                "--admin-socket",
+                admin_socket.to_str().ok_or("admin path")?,
+                "--ready-file",
+                ready_file.to_str().ok_or("ready path")?,
+                "--unconfined",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+
+    let port = wait_for_ready_port(&ready_file, &mut serve)?;
+    wait_for_http_body(port, "/state", "v1:0")?;
+    assert_eq!(http_get_text(port, "/inc")?, (200, "1".to_string()));
+    assert_eq!(http_get_text(port, "/inc")?, (200, "2".to_string()));
+    assert_eq!(http_get_text(port, "/state")?, (200, "v1:2".to_string()));
+
+    let push_out = Command::new(mo_bin())
+        .args([
+            "push",
+            v2_main.to_str().ok_or("v2 path")?,
+            "--admin-socket",
+            admin_socket.to_str().ok_or("admin path")?,
+            "--migrate",
+            "Migrations.V2.migrate",
+        ])
+        .output()?;
+    assert!(
+        push_out.status.success(),
+        "single-step separate migration push failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&push_out.stdout),
+        String::from_utf8_lossy(&push_out.stderr)
+    );
+
+    wait_for_http_body(port, "/state", "v2:upgraded:20")?;
+    assert_eq!(http_get_text(port, "/inc")?, (200, "21".to_string()));
+    assert!(serve.terminate_and_wait()?.success());
+
+    let ready_file_2 = dir.path().join("ready2.json");
+    let mut serve_restart = ChildGuard::new(
+        Command::new(mo_bin())
+            .args([
+                "serve",
+                "--data",
+                data_dir.to_str().ok_or("data path")?,
+                "--ready-file",
+                ready_file_2.to_str().ok_or("ready2 path")?,
+                "--unconfined",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let port2 = wait_for_ready_port(&ready_file_2, &mut serve_restart)?;
+    wait_for_http_body(port2, "/state", "v2:upgraded:21")?;
+    assert!(serve_restart.terminate_and_wait()?.success());
+    Ok(())
+}
