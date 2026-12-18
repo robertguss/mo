@@ -1,15 +1,17 @@
 ------------------------ MODULE ProcessScheduler ------------------------
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Bug, Cap, MaxSeq, MaxRestarts
+CONSTANTS Bug, Cap, MaxSeq, MaxRestarts, MaxSwaps
 
 VARIABLES alive, w1Q, supQ, sent, recv, waitSend,
           askOpen, askGen, askMon, askQ, askReplySent, askSeenDown, askMonExpected,
-          gen, linked, retired, restarts, fifoOk
+          gen, linked, retired, restarts, fifoOk,
+          curGen, hasOld, procGen
 
 vars == <<alive, w1Q, supQ, sent, recv, waitSend,
           askOpen, askGen, askMon, askQ, askReplySent, askSeenDown, askMonExpected,
-          gen, linked, retired, restarts, fifoOk>>
+          gen, linked, retired, restarts, fifoOk,
+          curGen, hasOld, procGen>>
 
 Senders == {"c", "w2"}
 Workers == {"w1", "w2"}
@@ -43,6 +45,9 @@ Init ==
   /\ retired = {}
   /\ restarts = 0
   /\ fifoOk = TRUE
+  /\ curGen = 0
+  /\ hasOld = FALSE
+  /\ procGen = [w \in Workers |-> 0]
 
 SendW1(p) ==
   /\ alive[p]
@@ -54,7 +59,7 @@ SendW1(p) ==
   /\ w1Q' = Append(w1Q, <<"data", p, sent[p] + 1>>)
   /\ UNCHANGED <<alive, supQ, recv, waitSend,
                  askOpen, askGen, askMon, askQ, askReplySent, askSeenDown, askMonExpected,
-                 gen, linked, retired, restarts, fifoOk>>
+                 gen, linked, retired, restarts, fifoOk, curGen, hasOld, procGen>>
 
 SendWaitBlock(p) ==
   /\ alive[p]
@@ -65,14 +70,14 @@ SendWaitBlock(p) ==
   /\ waitSend' = [waitSend EXCEPT ![p] = "w1"]
   /\ UNCHANGED <<alive, w1Q, supQ, sent, recv,
                  askOpen, askGen, askMon, askQ, askReplySent, askSeenDown, askMonExpected,
-                 gen, linked, retired, restarts, fifoOk>>
+                 gen, linked, retired, restarts, fifoOk, curGen, hasOld, procGen>>
 
 SendWaitTimeout(p) ==
   /\ waitSend[p] = "w1"
   /\ waitSend' = [waitSend EXCEPT ![p] = "none"]
   /\ UNCHANGED <<alive, w1Q, supQ, sent, recv,
                  askOpen, askGen, askMon, askQ, askReplySent, askSeenDown, askMonExpected,
-                 gen, linked, retired, restarts, fifoOk>>
+                 gen, linked, retired, restarts, fifoOk, curGen, hasOld, procGen>>
 
 RecvW1 ==
   /\ alive["w1"]
@@ -94,10 +99,11 @@ RecvW1 ==
                   /\ UNCHANGED <<sent, waitSend>>
   /\ UNCHANGED <<alive, supQ,
                  askOpen, askGen, askMon, askQ, askReplySent, askSeenDown, askMonExpected,
-                 gen, linked, retired, restarts>>
+                 gen, linked, retired, restarts, curGen, hasOld, procGen>>
 
 OpenAsk ==
   /\ alive["c"]
+  /\ (alive["s"] \/ alive["w1"])
   /\ ~askOpen
   /\ askOpen' = TRUE
   /\ askGen' = gen["w1"]
@@ -106,7 +112,8 @@ OpenAsk ==
   /\ askReplySent' = FALSE
   /\ askSeenDown' = FALSE
   /\ askMonExpected' = FALSE
-  /\ UNCHANGED <<alive, w1Q, supQ, sent, recv, waitSend, gen, linked, retired, restarts, fifoOk>>
+  /\ UNCHANGED <<alive, w1Q, supQ, sent, recv, waitSend, gen, linked, retired, restarts, fifoOk,
+                 curGen, hasOld, procGen>>
 
 MonitorAsk ==
   /\ alive["c"]
@@ -120,7 +127,8 @@ MonitorAsk ==
           /\ askQ' = Append(askQ, <<"down", "w1">>)
           /\ askMonExpected' = TRUE
   /\ UNCHANGED <<alive, w1Q, supQ, sent, recv, waitSend,
-                 askOpen, askGen, askReplySent, askSeenDown, gen, linked, retired, restarts, fifoOk>>
+                 askOpen, askGen, askReplySent, askSeenDown, gen, linked, retired, restarts, fifoOk,
+                 curGen, hasOld, procGen>>
 
 WorkerReplyAsk ==
   /\ alive["w1"]
@@ -131,7 +139,8 @@ WorkerReplyAsk ==
   /\ askReplySent' = TRUE
   /\ askQ' = Append(askQ, <<"data", "w1">>)
   /\ UNCHANGED <<alive, w1Q, supQ, sent, recv, waitSend,
-                 askOpen, askGen, askMon, askSeenDown, askMonExpected, gen, linked, retired, restarts, fifoOk>>
+                 askOpen, askGen, askMon, askSeenDown, askMonExpected, gen, linked, retired, restarts, fifoOk,
+                 curGen, hasOld, procGen>>
 
 RecvAsk ==
   /\ alive["c"]
@@ -146,7 +155,8 @@ RecvAsk ==
              ELSE /\ askSeenDown' = TRUE
                   /\ UNCHANGED fifoOk
   /\ UNCHANGED <<alive, w1Q, supQ, sent, recv, waitSend,
-                 askOpen, askGen, askMon, askReplySent, askMonExpected, gen, linked, retired, restarts>>
+                 askOpen, askGen, askMon, askReplySent, askMonExpected, gen, linked, retired, restarts,
+                 curGen, hasOld, procGen>>
 
 CloseAsk ==
   /\ alive["c"]
@@ -158,7 +168,8 @@ CloseAsk ==
   /\ askReplySent' = FALSE
   /\ askSeenDown' = FALSE
   /\ askMonExpected' = FALSE
-  /\ UNCHANGED <<alive, w1Q, supQ, sent, recv, waitSend, gen, linked, retired, restarts, fifoOk>>
+  /\ UNCHANGED <<alive, w1Q, supQ, sent, recv, waitSend, gen, linked, retired, restarts, fifoOk,
+                 curGen, hasOld, procGen>>
 
 ExitW1 ==
   /\ alive["w1"]
@@ -178,7 +189,8 @@ ExitW1 ==
   /\ supQ' = IF linked["w1"] /\ alive["s"]
              THEN Append(Append(supQ, <<"down", "w1", gen["w1"]>>), <<"exit", "w1", gen["w1"]>>)
              ELSE supQ
-  /\ UNCHANGED <<sent, recv, askOpen, askGen, askReplySent, askSeenDown, gen, retired, restarts, fifoOk>>
+  /\ UNCHANGED <<sent, recv, askOpen, askGen, askReplySent, askSeenDown, gen, retired, restarts, fifoOk,
+                 curGen, hasOld, procGen>>
 
 ExitW2 ==
   /\ alive["w2"]
@@ -190,7 +202,7 @@ ExitW2 ==
              ELSE supQ
   /\ UNCHANGED <<w1Q, sent, recv,
                  askOpen, askGen, askMon, askQ, askReplySent, askSeenDown, askMonExpected,
-                 gen, retired, restarts, fifoOk>>
+                 gen, retired, restarts, fifoOk, curGen, hasOld, procGen>>
 
 SupHandleSignal ==
   /\ alive["s"]
@@ -201,12 +213,13 @@ SupHandleSignal ==
            w == sig[2]
            g == sig[3]
            rest == RemoveAt(supQ, idx)
-       IN /\ supQ' = rest
-          /\ IF kind = "exit"
+       IN /\ IF kind = "exit"
              THEN IF (alive[w] /\ gen[w] = g) \/ (<<w, g>> \in retired)
-                  THEN UNCHANGED <<alive, w1Q, sent, recv, waitSend,
-                                   askMon, askMonExpected, askQ, gen, linked, retired, restarts>>
-                  ELSE /\ alive' = [alive EXCEPT !["s"] = FALSE, !["w1"] = FALSE, !["w2"] = FALSE]
+                  THEN /\ supQ' = rest
+                       /\ UNCHANGED <<alive, w1Q, sent, recv, waitSend,
+                                      askMon, askMonExpected, askQ, gen, linked, retired, restarts, procGen>>
+                  ELSE /\ supQ' = <<>>
+                       /\ alive' = [alive EXCEPT !["s"] = FALSE, !["w1"] = FALSE, !["w2"] = FALSE]
                        /\ w1Q' = <<>>
                        /\ waitSend' = [p \in Senders |-> "none"]
                        /\ askMon' = FALSE
@@ -215,14 +228,17 @@ SupHandleSignal ==
                                /\ askQ' = Append(askQ, <<"down", "w1">>)
                           ELSE UNCHANGED <<askMonExpected, askQ>>
                        /\ linked' = [x \in Workers |-> FALSE]
-                       /\ UNCHANGED <<sent, recv, gen, retired, restarts>>
+                       /\ UNCHANGED <<sent, recv, gen, retired, restarts, procGen>>
              ELSE IF <<w, g>> \in retired
-                  THEN UNCHANGED <<alive, w1Q, sent, recv, waitSend,
-                                   askMon, askMonExpected, askQ, gen, linked, retired, restarts>>
+                  THEN /\ supQ' = rest
+                       /\ UNCHANGED <<alive, w1Q, sent, recv, waitSend,
+                                      askMon, askMonExpected, askQ, gen, linked, retired, restarts, procGen>>
                   ELSE IF restarts < MaxRestarts \/ Bug = "restart"
-                       THEN /\ restarts' = restarts + 1
+                       THEN /\ supQ' = rest
+                            /\ restarts' = restarts + 1
                             /\ retired' = retired \cup {<<"w1", gen["w1"]>>, <<"w2", gen["w2"]>>}
                             /\ gen' = [x \in Workers |-> gen[x] + 1]
+                            /\ procGen' = [x \in Workers |-> curGen]
                             /\ alive' = [alive EXCEPT !["w1"] = TRUE, !["w2"] = TRUE]
                             /\ linked' = [x \in Workers |-> TRUE]
                             /\ w1Q' = <<>>
@@ -234,7 +250,8 @@ SupHandleSignal ==
                                     /\ askQ' = Append(askQ, <<"down", "w1">>)
                                ELSE UNCHANGED <<askMonExpected, askQ>>
                             /\ UNCHANGED sent
-                       ELSE /\ retired' = retired \cup {<<w, g>>}
+                       ELSE /\ supQ' = <<>>
+                            /\ retired' = retired \cup {<<w, g>>}
                             /\ alive' = [alive EXCEPT !["s"] = FALSE, !["w1"] = FALSE, !["w2"] = FALSE]
                             /\ w1Q' = <<>>
                             /\ waitSend' = [p \in Senders |-> "none"]
@@ -244,8 +261,8 @@ SupHandleSignal ==
                                     /\ askQ' = Append(askQ, <<"down", "w1">>)
                                ELSE UNCHANGED <<askMonExpected, askQ>>
                             /\ linked' = [x \in Workers |-> FALSE]
-                            /\ UNCHANGED <<sent, recv, gen, restarts>>
-  /\ UNCHANGED <<askOpen, askGen, askReplySent, askSeenDown, fifoOk>>
+                            /\ UNCHANGED <<sent, recv, gen, restarts, procGen>>
+  /\ UNCHANGED <<askOpen, askGen, askReplySent, askSeenDown, fifoOk, curGen, hasOld>>
 
 SupShutdown ==
   /\ alive["s"]
@@ -259,7 +276,54 @@ SupShutdown ==
           /\ askQ' = Append(askQ, <<"down", "w1">>)
      ELSE UNCHANGED <<askMonExpected, askQ>>
   /\ linked' = [x \in Workers |-> FALSE]
-  /\ UNCHANGED <<sent, recv, askOpen, askGen, askReplySent, askSeenDown, gen, retired, restarts, fifoOk>>
+  /\ UNCHANGED <<sent, recv, askOpen, askGen, askReplySent, askSeenDown, gen, retired, restarts, fifoOk,
+                 curGen, hasOld, procGen>>
+
+ActivateCodeSwap ==
+  /\ alive["s"]
+  /\ curGen < MaxSwaps
+  /\ (~hasOld \/ Bug = "codegen")
+  /\ curGen' = curGen + 1
+  /\ hasOld' = TRUE
+  /\ UNCHANGED <<alive, w1Q, supQ, sent, recv, waitSend,
+                 askOpen, askGen, askMon, askQ, askReplySent, askSeenDown, askMonExpected,
+                 gen, linked, retired, restarts, fifoOk, procGen>>
+
+WorkerSwapCode(w) ==
+  /\ alive[w]
+  /\ procGen[w] < curGen
+  /\ procGen' = [procGen EXCEPT ![w] = curGen]
+  /\ UNCHANGED <<alive, w1Q, supQ, sent, recv, waitSend,
+                 askOpen, askGen, askMon, askQ, askReplySent, askSeenDown, askMonExpected,
+                 gen, linked, retired, restarts, fifoOk, curGen, hasOld>>
+
+ReclaimOldCode ==
+  /\ hasOld
+  /\ ((\A w \in Workers : ~alive[w] \/ procGen[w] = curGen) \/ Bug = "reclaim")
+  /\ hasOld' = FALSE
+  /\ UNCHANGED <<alive, w1Q, supQ, sent, recv, waitSend,
+                 askOpen, askGen, askMon, askQ, askReplySent, askSeenDown, askMonExpected,
+                 gen, linked, retired, restarts, fifoOk, curGen, procGen>>
+
+ForcePurgeOld(w) ==
+  /\ hasOld
+  /\ alive[w]
+  /\ procGen[w] < curGen
+  /\ IF w = "w1"
+     THEN ExitW1
+     ELSE ExitW2
+
+Quiescent ==
+  /\ ~alive["s"]
+  /\ ~alive["w1"]
+  /\ ~alive["w2"]
+  /\ ~askOpen
+  /\ Len(w1Q) = 0
+  /\ Len(supQ) = 0
+  /\ Len(askQ) = 0
+  /\ \A p \in Senders : waitSend[p] = "none"
+  /\ ~hasOld
+  /\ UNCHANGED vars
 
 Next ==
   \/ (\E p \in Senders : SendW1(p) \/ SendWaitBlock(p) \/ SendWaitTimeout(p))
@@ -273,6 +337,10 @@ Next ==
   \/ ExitW2
   \/ SupHandleSignal
   \/ SupShutdown
+  \/ ActivateCodeSwap
+  \/ (\E w \in Workers : WorkerSwapCode(w) \/ ForcePurgeOld(w))
+  \/ ReclaimOldCode
+  \/ Quiescent
 
 Spec == Init /\ [][Next]_vars
 
@@ -298,5 +366,10 @@ NoLostWakeups ==
 RestartIntensityBounded ==
   /\ (alive["s"] => restarts <= MaxRestarts)
   /\ (~alive["s"] => (~alive["w1"] /\ ~alive["w2"] /\ ~linked["w1"] /\ ~linked["w2"]))
+
+CodeTwoVersionBound ==
+  /\ (hasOld => curGen > 0)
+  /\ \A w \in Workers :
+       alive[w] => (procGen[w] = curGen \/ (hasOld /\ procGen[w] + 1 = curGen))
 
 =========================================================================

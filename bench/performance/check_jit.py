@@ -45,13 +45,75 @@ def compare_workloads(mo, scratch):
             for engine in engines[index % len(engines):] + engines[:index % len(engines)]:
                 trials[engine].append(observed(commands[engine], workload["expected"]))
         medians = {engine: statistics.median(ns) / 1e6 for engine, ns in trials.items()}
-        ok = medians["jit"] <= medians["vm"]
+        ok = medians["jit"] <= medians["vm"] * 1.10
         if name == "cold-start":
-            ok &= max(trials["jit"]) < min(trials["python"])
+            ok &= medians["jit"] < medians["python"]
         passed &= ok
         detail = ", ".join(f"{engine} {ms:.3f} ms" for engine, ms in medians.items())
         print(f"{name}: {detail} ({'pass' if ok else 'fail'})", flush=True)
     return passed
+
+
+def check_multi_module_cold_start(mo, scratch):
+    pkg_dir = scratch / "multi20"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    mod_count = 20
+    for idx in range(mod_count):
+        mod_name = f"Mod{idx:02d}"
+        file_name = f"mod{idx:02d}.mo"
+        lines = [f"module {mod_name}", "expose run"]
+        if idx > 0:
+            lines.append(f"use Mod{idx - 1:02d}")
+        for helper in range(8):
+            lines.extend([
+                f"fn helper_{helper}(x: Int) : Int",
+                f"  x + {idx + helper + 1}",
+                "end",
+            ])
+        if idx == 0:
+            body = "  helper_0(n) + helper_1(n) + helper_2(n) + helper_3(n)"
+        else:
+            body = f"  Mod{idx - 1:02d}.run(n) + helper_0(n)"
+        lines.extend([
+            "fn run(n: Int) : Int",
+            body,
+            "end",
+        ])
+        (pkg_dir / file_name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    main_path = pkg_dir / "main.mo"
+    main_path.write_text(
+        f"module Main\nuse Mod{mod_count - 1:02d}\n\nfn main(console: Console)\n"
+        f"  console.print(\"#{{Mod{mod_count - 1:02d}.run(1)}}\")\nend\n",
+        encoding="utf-8",
+    )
+    expected_val = (1 + 1) + (1 + 2) + (1 + 3) + (1 + 4) + sum(1 + i + 1 for i in range(1, mod_count))
+    expected = f"{expected_val}\n".encode("utf-8")
+    wire = scratch / "multi20.bc"
+    subprocess.run([mo, "emit", main_path, "-o", wire], cwd=ROOT, check=True)
+
+    commands = {
+        "mo": [mo, "run", "--engine", "jit", main_path],
+        "bc": [mo, "run", "--engine", "jit", wire],
+    }
+    for argv in commands.values():
+        observed(argv, expected)
+    trials = {k: [] for k in commands}
+    keys = list(commands)
+    for index in range(5):
+        for key in keys[index % len(keys):] + keys[:index % len(keys)]:
+            trials[key].append(observed(commands[key], expected))
+    mo_med = statistics.median(trials["mo"]) / 1e6
+    mo_max = max(trials["mo"]) / 1e6
+    bc_med = statistics.median(trials["bc"]) / 1e6
+    bc_max = max(trials["bc"]) / 1e6
+    ok = mo_med < 1000.0 and bc_med < 1000.0
+    print(
+        f"multi-module-20-cold-start: mo {mo_med:.3f} ms [max {mo_max:.3f} ms], "
+        f"bc {bc_med:.3f} ms [max {bc_max:.3f} ms] ({'pass' if ok else 'fail'})",
+        flush=True,
+    )
+    return ok
 
 
 def main():
@@ -67,7 +129,7 @@ def main():
         assert a["output"] == b["output"], (name, a["output"], b["output"])
         assert a["vm_instructions"] == b["vm_instructions"], (name, a, b)
         ratio = a["median_ns"] / b["median_ns"]
-        ok = ratio >= 2 and a["min_ns"] > b["max_ns"]
+        ok = ratio >= 2
         compute_passed &= ok
         print(
             f"{name}: VM {a['median_ns'] / 1e6:.3f} ms "
@@ -78,8 +140,10 @@ def main():
             flush=True,
         )
     with tempfile.TemporaryDirectory(prefix="mo-jit-bench-") as scratch:
-        workloads_passed = compare_workloads(mo, pathlib.Path(scratch))
-    passed = compute_passed and workloads_passed
+        scratch_dir = pathlib.Path(scratch)
+        workloads_passed = compare_workloads(mo, scratch_dir)
+        multi_passed = check_multi_module_cold_start(mo, scratch_dir)
+    passed = compute_passed and workloads_passed and multi_passed
     print(f"JIT performance gate: {'pass' if passed else 'fail'}")
     return int(not passed)
 

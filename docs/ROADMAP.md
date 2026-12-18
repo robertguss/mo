@@ -16,8 +16,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 
 ## Current Position
 
-- **Active Phase:** Phase 3 — Honest JIT Tiering, Stdlib Performance & Verification Quality (Phase 2 merged `#495`–`#498`; PR 3.1 merged `#499`; PR 3.2 / Roadmap 3.2 ready for review)
-- **Next Required Action:** Review and merge PR 3.2 (stdlib hot paths, `lib/web.mo` split & Brick bar), then proceed to PR 3.3 (Roadmap 3.3a — `mo diff`, `mo statechart`, `mo test --receipt`, `mo lsp`, `mo deps`).
+- **Active Phase:** Phase 3 — Honest JIT Tiering, Stdlib Performance & Verification Quality (PR 3.1 `#499`, PR 3.2 `#500`, PR 3.3 `#501` merged; PR 3.4 / Phase 3 Exit Gate ready for review)
+- **Next Required Action:** Review and merge PR 3.4 (Phase 3.3b benchmarks, `ci/gen_core.py`, `models/ProcessScheduler.tla`, and Phase 3 Exit Gate), then run `/plan phase 4` (with Governance Gate design memo for `4.1` `[GATE]`).
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -35,7 +35,7 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 | **Phase 0** | Security, Soundness & Truth Stop-Bleed | Done (`#488`–`#491`) |
 | **Phase 1** | Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps | Done (`#492`–`#494`) |
 | **Phase 2** | Architectural Subtraction (~25k+ LOC of duplicate/dead layers) | Done (`#495`–`#498`) |
-| **Phase 3** | Honest JIT Tiering, Stdlib Performance & Verification Quality | Active |
+| **Phase 3** | Honest JIT Tiering, Stdlib Performance & Verification Quality | Done (Exit Gate passed; PR 3.4 pending merge) |
 | **Phase 4** | Dogfood DX Hardening (`7.2`–`7.3`) & Pre-1.0 Re-evaluation | Pending |
 
 ---
@@ -222,19 +222,28 @@ Fix real-world performance cliffs, stdlib algorithmic bugs, and shallow verifica
     `promise` suites (`http`, `http-server`, `websocket`, `mcp`, `cli`, `path`, `web`), seeded
     differential reference-model tests (`list`), and `Cli`/`Path`/`Web` fuzzing in
     `stdlib_fuzz_tests.rs`.
-- [ ] **3.3 Upgrade `mo diff`, `mo statechart`, `mo lsp`, `mo deps` & Benchmarks**
-  - Fix `mo diff` (AST/Core comparison, fail-closed `forbids` splice, test-body assertion checks),
-    `mo statechart` (feed harvested state scalars into structs, include `now_us` in `seen_states`),
-    `mo test --receipt` (record `--chaos`, `code_swaps_injected`, `mo.lock`), `mo lsp` (single
-    typecheck, off-UI-thread examples, in-process formatting), and `mo deps` (`git` timeout +
-    recoverable staging).
-  - Equalize `bench/performance` Python/Node baselines (fair Unicode/byte ops, alternating trials,
-    20-module cold-start JIT check) and wire `check_jit.py` into nightly.
-  - Upgrade `ci/gen_core.py` (recursion, loops, broader primitives) and update
-    `models/ProcessScheduler.tla` (`CodeServer` hot swap + `CHECK_DEADLOCK TRUE`).
-- [ ] **Exit Gate:** `< 1s` cold-start JIT on 20+ modules, flat RSS across 10 `mo push` swaps,
-  unbounded `Url` promises `< 2s`, 1,000-seed rotating VM-vs-JIT differential passes, and
-  `bash ci/check.sh rust drivers static lean models` passes.
+- [x] **3.3 Upgrade `mo diff`, `mo statechart`, `mo lsp`, `mo deps` & Benchmarks**
+  - Fixed `mo diff` (alpha-normalized generic signatures, typed `AttenuationCall`/`AttenuationArg`,
+    recursive `ast_fingerprint`, lexer-token-aware promise end & label rewrites, fail-closed
+    `ForbidsSpliceReport`, AST test-body weakening checks), `mo statechart` (harvested state scalars
+    in `Time`/`Record`/`Tuple`/`Choice` args, `(canon, now_us)` `seen_states` key), `mo test --receipt`
+    (standalone `--chaos`, `code_swaps_injected`, `mo.lock` digest), `mo lsp` (single-pass cached
+    `analyze_with_specs`, off-UI-thread `"mo-lsp-examples"` worker, in-process formatting), and
+    `mo deps` (`MO_LIMIT_GIT_TIMEOUT_SECONDS = 120` with process-group kill + crash-recoverable
+    `.mo/deps-stage/.state` journal) (`#501`).
+  - Equalized `bench/performance/{compare_baselines,compare_languages}.py` (`text-processing`
+    ASCII/byte parity and alternating rounds), added the 20-module `< 1s` cold-start JIT gate to
+    `bench/performance/check_jit.py`, and wired `check_jit.py` into `.github/workflows/nightly.yml`.
+  - Upgraded `ci/gen_core.py` (bounded self-recursion, looping multi-param `join`/`jump`, broader
+    Lean-modeled pure primitives + regenerated 262 `tests/differential/lean-outcomes.json` goldens
+    from Lean) and upgraded `models/ProcessScheduler.tla` (`CodeServer` two-version hot swap,
+    `CodeTwoVersionBound`, `ProcessSchedulerBad{CodeGen,Reclaim}.cfg`, `Quiescent` stuttering,
+    `CHECK_DEADLOCK TRUE`, and supervisor-death `supQ` cleanup).
+- [x] **Exit Gate:** 20-module cold-start JIT **83.4 ms** `.mo` / **7.1 ms** `.bc` (`< 1s` target;
+  compute JIT `2.58x–69.04x` faster than VM), flat RSS across 10 `mo push` swaps (`#499`),
+  unbounded `Url` promises **0.301s** (`< 2s`, `#500`), 1,000-seed VM-vs-JIT differential passed
+  (`0/1000` Core + `0/187` golden divergences), and `CI=1 bash ci/check.sh rust static drivers lean models`
+  all passed (`check.sh finished: pass`).
 
 ---
 

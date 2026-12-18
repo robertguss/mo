@@ -45,7 +45,9 @@ def main():
                               ("ProcessSchedulerBadMonitor", "MonitorLinkDelivery"),
                               ("ProcessSchedulerBadClose", "CallerMailboxCleanup"),
                               ("ProcessSchedulerBadWakeup", "NoLostWakeups"),
-                              ("ProcessSchedulerBadRestart", "RestartIntensityBounded")]:
+                              ("ProcessSchedulerBadRestart", "RestartIntensityBounded"),
+                              ("ProcessSchedulerBadCodeGen", "CodeTwoVersionBound"),
+                              ("ProcessSchedulerBadReclaim", "CodeTwoVersionBound")]:
         module = next(
             m for m in ("Capture", "Export", "Swap", "ProcessScheduler")
             if config.startswith(m)
