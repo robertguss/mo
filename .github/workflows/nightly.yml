@@ -86,6 +86,10 @@ jobs:
           MO_FUZZ_SCALE: ${{ matrix.fuzz_scale || '1' }}
         run: bash ci/check.sh ${{ matrix.groups }}
 
+      - name: Check Cranelift JIT compute speedup and 20-module cold-start gate
+        if: matrix.groups == 'bench'
+        run: python3 bench/performance/check_jit.py --mo target/release/mo
+
       - name: Compare VM and Cranelift JIT on Core and runnable goldens
         if: matrix.groups == 'drivers'
         run: |

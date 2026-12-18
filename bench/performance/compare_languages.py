@@ -30,11 +30,23 @@ for (const count of counts.values()) sum += count;
 console.log(counts.size, sum, counts.get(999));
 """,
     "text-processing": r"""
+const text = "  Alpha,beta,λ  \n".repeat(10000);
 let words = 0, bytes = 0;
-for (const line of "  Alpha,beta,λ  \n".repeat(10000).trimEnd().split("\n")) {
-    const clean = line.trim().toLowerCase().replaceAll(",", " ");
-    words += clean.split(/\s+/u).length;
-    bytes += Buffer.byteLength(clean, "utf8");
+for (const line of text.slice(0, -1).split("\n")) {
+    const buf = Buffer.from(line.trim(), "utf8");
+    for (let i = 0; i < buf.length; i++) {
+        const b = buf[i];
+        if (b >= 65 && b <= 90) buf[i] = b + 32;
+        else if (b === 44) buf[i] = 32;
+    }
+    bytes += buf.length;
+    let inWord = false;
+    for (let i = 0; i < buf.length; i++) {
+        const b = buf[i];
+        const ws = b === 32 || b === 9 || b === 13 || b === 10;
+        if (!ws && !inWord) { words++; inWord = true; }
+        else if (ws) { inWord = false; }
+    }
 }
 console.log(words, bytes);
 """,

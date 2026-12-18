@@ -7,11 +7,11 @@ formal/MoCore/Check.lean and the signatures in formal/TEXT.md, not from src/core
 
 Programs are built by choosing a type and then an expression of that type, so every one is
 well typed by construction. They cover scalars, tuples, lists, maps, sets, options, results,
-declared data, functions, let, if, case, join and jump, calls and the pure primitives. They use
-no capability. Not covered: constants and `global`, `fail`, metadata, recursion, joins with more
-than one parameter, spec and test functions, and the range, ordering, fileError and cap types; they
-are for later tasks. The text is canonical: printing it again through C or Lean changes nothing.
-Same seed, same programs, on every platform.
+declared data, functions, bounded self-recursion, let, if, case, looping multi-parameter join and
+jump, calls and the Lean-modeled pure primitives. They use no capability. Not covered: constants
+and `global`, `fail`, metadata, spec and test functions, and the range, ordering, fileError and
+cap types; they are for later tasks. The text is canonical: printing it again through Rust or Lean
+changes nothing. Same seed, same programs, on every platform.
 """
 
 import random
@@ -29,8 +29,11 @@ SCALARS = ["int", "bigInt", "byte", "decimal", "float", "bool", "char", "text", 
 KEYS = ["int", "byte", "char", "text", "bool"]
 INT_MAX = 2**63 - 1
 DECIMAL_MAX = 2**127 - 1
-# The largest count a run program repeats a text by (Gen.primitive).
+# The largest count a run program repeats, pads, or loops by (Gen.primitive / loop).
 REPEAT_MAX = 8
+PAD_MAX = 16
+REC_MAX = 5
+LOOP_MAX = 5
 
 
 def quote(text):
@@ -54,7 +57,7 @@ class Gen:
         self.lowerable = lowerable
         self.fresh = 0
         self.data = []  # (name, [(ctor, [(field, type)])])
-        self.funs = []  # (name, [(param, type)], return type), earlier ones only
+        self.funs = []  # (name, [(param, type)], return type, is_bounded_rec)
 
     # --- names -----------------------------------------------------------------------------
 
@@ -224,7 +227,7 @@ class Gen:
             return self.leaf(ty, env)
         options = ["build", "build", "let", "if", "case", "proj", "app", "prim", "prim"]
         if stoppable:
-            options += ["stop", "join"]
+            options += ["stop", "join", "loop"]
         callable_ = [f for f in self.funs if f[2] == ty]
         if callable_:
             options += ["call", "call"]
@@ -260,9 +263,25 @@ class Gen:
             jump = f"(jump {quote(name)} ({self.expr(param_ty, env, d, False)}))"
             rest = f"(if_ {self.expr(sc('bool'), env, d, False)} {jump} {self.expr(ty, env, d, stoppable)})"
             return f"(join {quote(name)} (({quote(param)} {param_ty})) {body} {rest})"
+        if choice == "loop":
+            jname, cname, aname = self.name("jl"), self.name("lc"), self.name("la")
+            steps = r.randrange(1, LOOP_MAX + 1)
+            init_acc = self.expr(ty, env, max(0, d - 1), False)
+            step_acc = self.expr(ty, env + [(cname, sc("int")), (aname, ty)], max(0, d - 1), False)
+            dec = f'(prim (int (sub)) ((var {quote(cname)}) (lit (int 1))))'
+            cond = f'(prim (cmp (int) (le)) ((var {quote(cname)}) (lit (int 0))))'
+            body = f'(if_ {cond} (var {quote(aname)}) (jump {quote(jname)} ({dec} {step_acc})))'
+            entry_jump = f'(jump {quote(jname)} ((lit (int {steps})) {init_acc}))'
+            return f'(join {quote(jname)} (({quote(cname)} (int)) ({quote(aname)} {ty})) {body} {entry_jump})'
         if choice == "call":
-            fname, params, _ = r.choice(callable_)
-            return f"(call {quote(fname)} ({' '.join(self.expr(t, env, d, False) for _, t in params)}))"
+            fname, params, _, is_rec = r.choice(callable_)
+            call_args = []
+            for idx, (_, t) in enumerate(params):
+                if is_rec and idx == 0:
+                    call_args.append(f"(lit (int {r.randrange(0, REC_MAX + 1)}))")
+                else:
+                    call_args.append(self.expr(t, env, d, False))
+            return f"(call {quote(fname)} ({' '.join(call_args)}))"
         if choice == "prim":
             made = self.primitive(ty, env, d)
             return made if made is not None else self.build(ty, env, depth)
@@ -300,74 +319,169 @@ class Gen:
         sub = lambda t: self.expr(t, env, d, False)
         tag = ty.split()[0][1:].rstrip(")")
         pick = []
-        I, T, B = sc("int"), sc("text"), sc("bool")
+        I, T, B, BY = sc("int"), sc("text"), sc("bool"), sc("bytes")
         if ty == I:
-            pick += [(f"(int ({o}))", [I, I]) for o in ("add", "sub", "mul", "min", "max", "wrappingAdd",
-                                                       "saturatingMul", "floorMod")]
-            pick += [("(int (neg))", [I]), ("(int (abs))", [I]), ("(text (byteCount))", [T]),
-                     ("(text (charCount))", [T]), ("(bytes (size))", [sc("bytes")]),
-                     ("(char (code))", [sc("char")]), ("(byte (toInt))", [sc("byte")])]
+            pick += [(f"(int ({o}))", [I, I]) for o in (
+                "add", "sub", "mul", "div", "rem", "min", "max", "floorDiv", "floorMod",
+                "wrappingAdd", "wrappingSub", "wrappingMul",
+                "saturatingAdd", "saturatingSub", "saturatingMul",
+                "bitAnd", "bitOr", "bitXor", "shl", "shr", "ushr",
+            )]
+            pick += [("(int (neg))", [I]), ("(int (abs))", [I]), ("(int (bitNot))", [I]),
+                     ("(text (byteCount))", [T]), ("(text (charCount))", [T]),
+                     ("(bytes (size))", [BY]), ("(char (code))", [sc("char")]),
+                     ("(byte (toInt))", [sc("byte")]),
+                     ("(time (inMilliseconds))", [sc("duration")]),
+                     ("(time (inMicroseconds))", [sc("duration")]),
+                     ("(time (unixMicros))", [sc("time")])]
             lt = self.type(1, False)
             pick.append((f"(list {lt} (size))", [f"(list {lt})"]))
+            k = self.key_type()
+            pick.append((f"(set {k} (size))", [f"(set {k})"]))
+            pick.append((f"(map {k} {lt} (size))", [f"(map {k} {lt})"]))
         elif ty == T:
-            pick += [("(text (concat))", [T, T]), ("(text (trim))", [T]), ("(text (upper))", [T]),
+            pick += [("(text (concat))", [T, T]), ("(text (trim))", [T]),
+                     ("(text (trimStart))", [T]), ("(text (trimEnd))", [T]),
+                     ("(text (lower))", [T]), ("(text (upper))", [T]),
+                     ("(text (quoted))", [T]),
+                     ("(text (fromChars))", [f"(list {sc('char')})"]),
                      ("(int (toText))", [I]), ("(big (toText))", [sc("bigInt")]),
-                     ("(char (toText))", [sc("char")]), ("(text (replace))", [T, T, T]),
-                     ("(text (repeat))", [T, I]), ("(text (join))", [f"(list {T})", T])]
+                     ("(byte (toText))", [sc("byte")]), ("(dec (toText))", [sc("decimal")]),
+                     ("(float (toText))", [sc("float")]), ("(char (toText))", [sc("char")]),
+                     ("(char (quoted))", [sc("char")]),
+                     ("(time (toText))", [sc("time")]), ("(time (durToText))", [sc("duration")]),
+                     ("(bytes (toHex))", [BY]), ("(bytes (toBase64url))", [BY]),
+                     ("(text (replace))", [T, T, T]), ("(text (repeat))", [T, I]),
+                     ("(text (padLeft))", [T, I]), ("(text (padRight))", [T, I]),
+                     ("(text (slice))", [T, I, I]), ("(text (join))", [f"(list {T})", T])]
+        elif ty == BY:
+            pick += [("(bytes (empty))", []), ("(bytes (push))", [BY, sc("byte")]),
+                     ("(bytes (concat))", [BY, BY]), ("(bytes (slice))", [BY, I, I]),
+                     ("(bytes (join))", [f"(list {BY})"]),
+                     ("(bytes (fromList))", [f"(list {sc('byte')})"]),
+                     ("(bytes (fromI64Be))", [I]), ("(bytes (fromI64Le))", [I]),
+                     ("(bytes (fromF32Be))", [sc("float")]), ("(bytes (fromF32Le))", [sc("float")]),
+                     ("(bytes (fromF64Be))", [sc("float")]), ("(bytes (fromF64Le))", [sc("float")]),
+                     ("(text (bytes))", [T])]
+        elif ty == sc("char"):
+            pick += [("(char (lower))", [ty]), ("(char (upper))", [ty])]
         elif ty == B:
             pick += [("(not)", [B]), ("(text (isEmpty))", [T]), ("(text (contains))", [T, T]),
-                     ("(float (isNan))", [sc("float")]), ("(char (isDigit))", [sc("char")])]
-            for base in ("int", "text", "byte", "float", "bigInt"):
+                     ("(text (startsWith))", [T, T]), ("(text (endsWith))", [T, T]),
+                     ("(bytes (isEmpty))", [BY]),
+                     ("(float (isNan))", [sc("float")]), ("(float (isInfinite))", [sc("float")]),
+                     ("(char (isDigit))", [sc("char")]), ("(char (isLetter))", [sc("char")]),
+                     ("(char (isWhiteSpace))", [sc("char")])]
+            for base in ("int", "text", "byte", "float", "bigInt", "decimal", "char", "time", "duration"):
                 pick.append((f"(cmp ({base}) ({r.choice(['lt', 'le', 'gt', 'ge'])}))", [sc(base)] * 2))
             lt = self.type(1, False)
             pick.append((f"(list {lt} (isEmpty))", [f"(list {lt})"]))
             k = self.key_type()
+            pick.append((f"(list {k} (contains))", [f"(list {k})", k]))
             pick.append((f"(set {k} (has))", [f"(set {k})", k]))
+            pick.append((f"(set {k} (isEmpty))", [f"(set {k})"]))
+            pick.append((f"(map {k} {lt} (has))", [f"(map {k} {lt})", k]))
+            pick.append((f"(map {k} {lt} (isEmpty))", [f"(map {k} {lt})"]))
         elif ty == sc("bigInt"):
-            pick += [("(big (add))", [ty, ty]), ("(big (mul))", [ty, ty]), ("(int (toBig))", [I])]
+            pick += [(f"(big ({o}))", [ty, ty]) for o in (
+                "add", "sub", "mul", "div", "rem", "min", "max", "floorDiv", "floorMod"
+            )]
+            pick += [("(big (neg))", [ty]), ("(big (abs))", [ty]), ("(int (toBig))", [I])]
         elif ty == sc("float"):
-            pick += [("(float (add))", [ty, ty]), ("(float (sqrt))", [ty]), ("(int (toFloat))", [I])]
+            pick += [(f"(float ({o}))", [ty, ty]) for o in ("add", "sub", "mul", "div", "rem", "min", "max")]
+            pick += [("(float (neg))", [ty]), ("(float (abs))", [ty]), ("(float (sqrt))", [ty]),
+                     ("(float (floor))", [ty]), ("(float (ceil))", [ty]), ("(float (round))", [ty]),
+                     ("(int (toFloat))", [I]), ("(dec (toFloat))", [sc("decimal")])]
         elif ty == sc("decimal"):
-            pick += [("(dec (add))", [ty, ty]), ("(dec (neg))", [ty]), ("(int (toDecimal))", [I])]
+            pick += [(f"(dec ({o}))", [ty, ty]) for o in ("add", "sub", "mul", "div", "rem", "min", "max")]
+            pick += [("(dec (neg))", [ty]), ("(dec (abs))", [ty]), ("(dec (floor))", [ty]),
+                     ("(dec (ceil))", [ty]), ("(dec (round))", [ty, I]),
+                     ("(int (toDecimal))", [I]), ("(time (inSeconds))", [sc("duration")])]
         elif ty == sc("duration"):
-            pick += [("(int (seconds))", [I]), ("(time (durAdd))", [ty, ty])]
+            pick += [(f"(int ({u}))", [I]) for u in (
+                "microseconds", "milliseconds", "seconds", "minutes", "hours", "days"
+            )]
+            pick += [("(time (sub))", [sc("time"), sc("time")]),
+                     ("(time (durAdd))", [ty, ty]), ("(time (durSub))", [ty, ty]),
+                     ("(time (durMul))", [ty, I]), ("(time (durNeg))", [ty])]
         elif ty == sc("time"):
-            pick += [("(time (add))", [ty, sc("duration")])]
+            pick += [("(time (add))", [ty, sc("duration")]), ("(time (subDur))", [ty, sc("duration")])]
         elif tag == "list":
             t = self.parts(ty)[0]
             pick += [(f"(list {t} (append))", [ty, t]), (f"(list {t} (prepend))", [ty, t]),
                      (f"(list {t} (concat))", [ty, ty]), (f"(list {t} (reverse))", [ty]),
                      (f"(list {t} (take))", [ty, I]), (f"(list {t} (drop))", [ty, I])]
             if t == T:
-                pick += [("(text (lines))", [T]), ("(text (words))", [T])]
+                pick += [("(text (lines))", [T]), ("(text (words))", [T]), ("(text (split))", [T, T])]
+            if t == sc("char"):
+                pick.append(("(text (chars))", [T]))
+            if t == sc("byte"):
+                pick.append(("(bytes (toList))", [BY]))
             k = self.key_type()
             if t == k:
                 pick.append((f"(set {k} (toList))", [f"(set {k})"]))
+                pick.append((f"(list {k} (unique))", [ty]))
+                pick.append((f"(map {k} {I} (keys))", [f"(map {k} {I})"]))
+            pick.append((f"(map {k} {t} (values))", [f"(map {k} {t})"]))
         elif tag == "option":
             t = self.parts(ty)[0]
             pick += [(f"(list {t} (first))", [f"(list {t})"]), (f"(list {t} (last))", [f"(list {t})"]),
                      (f"(list {t} (get))", [f"(list {t})", I])]
             if t == I:
-                pick += [("(text (toInt))", [T]), ("(int (checkedAdd))", [I, I])]
+                pick += [("(text (toInt))", [T]), ("(text (find))", [T, T]), ("(text (rfind))", [T, T]),
+                         ("(int (checkedAdd))", [I, I]), ("(int (checkedSub))", [I, I]),
+                         ("(int (checkedMul))", [I, I]),
+                         ("(big (toInt))", [sc("bigInt")]), ("(dec (toInt))", [sc("decimal")]),
+                         ("(float (toInt))", [sc("float")]),
+                         ("(bytes (u16BeAt))", [BY, I]), ("(bytes (u32BeAt))", [BY, I]),
+                         ("(bytes (i64BeAt))", [BY, I]), ("(bytes (u16LeAt))", [BY, I]),
+                         ("(bytes (u32LeAt))", [BY, I]), ("(bytes (i64LeAt))", [BY, I]),
+                         ("(bytes (find))", [BY, BY, I])]
+            elif t == sc("bigInt"):
+                pick.append(("(text (toBig))", [T]))
+            elif t == sc("decimal"):
+                pick += [("(text (toDecimal))", [T]), ("(float (toDecimal))", [sc("float")])]
+            elif t == sc("float"):
+                pick += [("(text (toFloat))", [T]), ("(bytes (f32BeAt))", [BY, I]),
+                         ("(bytes (f32LeAt))", [BY, I]), ("(bytes (f64BeAt))", [BY, I]),
+                         ("(bytes (f64LeAt))", [BY, I])]
+            elif t == sc("char"):
+                pick.append(("(int (toChar))", [I]))
+            elif t == sc("byte"):
+                pick += [("(int (toByte))", [I]), ("(bytes (get))", [BY, I])]
+            elif t == T:
+                pick += [("(text (dropPrefix))", [T, T]), ("(text (dropSuffix))", [T, T]),
+                         ("(bytes (decodeUtf8))", [BY])]
+            elif t == BY:
+                pick += [("(bytes (fromHex))", [T]), ("(bytes (fromBase64url))", [T])]
+            elif t == sc("time"):
+                pick += [("(time (checkedAdd))", [sc("time"), sc("duration")]),
+                         ("(time (parse))", [T]), ("(time (fromUnixMicros))", [I])]
+            elif t.startswith("(list "):
+                elem = self.parts(t)[0]
+                pick += [(f"(list {elem} (set))", [t, I, elem]),
+                         (f"(list {elem} (removeAt))", [t, I])]
             k = self.key_type()
             pick.append((f"(map {k} {t} (get))", [f"(map {k} {t})", k]))
         elif tag == "map":
             k, v = self.parts(ty)
-            pick += [(f"(map {k} {v} (set))", [ty, k, v]), (f"(map {k} {v} (remove))", [ty, k])]
+            pick += [(f"(map {k} {v} (empty))", []),
+                     (f"(map {k} {v} (set))", [ty, k, v]),
+                     (f"(map {k} {v} (remove))", [ty, k])]
         elif tag == "set":
             k = self.parts(ty)[0]
             pick += [(f"(set {k} (add))", [ty, k]), (f"(set {k} (remove))", [ty, k]),
-                     (f"(set {k} (union))", [ty, ty]), (f"(set {k} (intersection))", [ty, ty])]
+                     (f"(set {k} (union))", [ty, ty]), (f"(set {k} (intersection))", [ty, ty]),
+                     (f"(set {k} (difference))", [ty, ty]),
+                     (f"(set {k} (ofList))", [f"(list {k})"])]
         if not pick:
             return None
         prim, args = r.choice(pick)
         parts = [sub(t) for t in args]
         if self.lowerable and prim == "(text (repeat))":
-            # A run program must stay small: with a count near Int's maximum the VM stops at
-            # MO_LIMIT_VALUE_BYTES, or returns at once for an empty text, while Lean builds the text
-            # or loops and runs out of time or memory. Capping the count at 8 keeps negative and
-            # zero counts and the random draws.
             parts[1] = f"(prim (int (min)) ({parts[1]} (lit (int {REPEAT_MAX}))))"
+        elif self.lowerable and prim in ("(text (padLeft))", "(text (padRight))"):
+            parts[1] = f"(prim (int (min)) ({parts[1]} (lit (int {PAD_MAX}))))"
         return f"(prim {prim} ({' '.join(parts)}))"
 
     # --- programs --------------------------------------------------------------------------
@@ -377,7 +491,28 @@ class Gen:
         body = self.expr(ret, env, depth, True)
         ps = " ".join(f"({quote(n)} {t})" for n, t in params)
         decl = f'(FunDecl {quote(name)} ({ps}) {ret} {body} "Generated" (function) 0)'
-        self.funs.append((name, params, ret))
+        self.funs.append((name, params, ret, False))
+        return decl
+
+    def rec_function(self, name, ret, depth):
+        n_param = self.name("rn")
+        acc_param = self.name("ra")
+        params = [(n_param, sc("int")), (acc_param, ret)]
+        env = list(params)
+        base = self.expr(ret, env, max(1, depth - 1), True)
+        next_n = f'(prim (int (sub)) ((var {quote(n_param)}) (lit (int 1))))'
+        next_acc = self.expr(ret, env, max(0, depth - 2), False)
+        rec_call = f'(call {quote(name)} ({next_n} {next_acc}))'
+        if self.rng.randrange(2) == 0:
+            step = rec_call
+        else:
+            res_var = self.name("rr")
+            step = f'(let_ {quote(res_var)} {rec_call} {self.expr(ret, env + [(res_var, ret)], max(0, depth - 2), True)})'
+        cond = f'(prim (cmp (int) (le)) ((var {quote(n_param)}) (lit (int 0))))'
+        body = f'(if_ {cond} {base} {step})'
+        ps = " ".join(f"({quote(n)} {t})" for n, t in params)
+        decl = f'(FunDecl {quote(name)} ({ps}) {ret} {body} "Generated" (function) 0)'
+        self.funs.append((name, params, ret, True))
         return decl
 
     def program(self):
@@ -387,6 +522,8 @@ class Gen:
             params = [(self.name("a"), self.type(1, False)) for _ in range(self.rng.randrange(0, 3))]
             funs.append(self.function(f"helper{i}", params, self.type(2), self.rng.randrange(1, 5)))
         entry_type = self.type(2)
+        if self.rng.random() < 0.45:
+            funs.append(self.rec_function("rec0", entry_type, self.rng.randrange(2, 4)))
         funs.append(self.function("entry", [], entry_type, self.rng.randrange(2, 7)))
         entry = "entry"
         if self.lowerable:

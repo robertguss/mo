@@ -62,13 +62,13 @@ fn main() {
         "expected": b"30000 130000\n",
         "mo": HERE / "text-processing.mo",
         "python": """\
-text = "  Alpha,beta,λ  \\n" * 10_000
+text = "  Alpha,beta,λ  \\n".encode("utf-8") * 10_000
 words = 0
 byte_total = 0
 for line in text.splitlines():
-    cleaned = line.strip().lower().replace(",", " ")
+    cleaned = line.strip().lower().replace(b",", b" ")
     words += len(cleaned.split())
-    byte_total += len(cleaned.encode("utf-8"))
+    byte_total += len(cleaned)
 print(f"{words} {byte_total}")
 """,
         "rust": """\
@@ -100,25 +100,33 @@ fn main() {
 }
 
 
-def time_cmd(argv, expected, runs, cwd):
-    # Warmup
-    warm = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=60)
-    if warm.returncode != 0 or warm.stderr or warm.stdout != expected:
+def run_once(argv, expected, cwd):
+    t0 = time.perf_counter_ns()
+    res = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=60)
+    elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
+    if res.returncode != 0 or res.stderr or res.stdout != expected:
         raise RuntimeError(
-            f"{argv}: exit {warm.returncode}, stdout={warm.stdout!r}, stderr={warm.stderr!r}, expected={expected!r}"
+            f"{argv}: exit {res.returncode}, stdout={res.stdout!r}, stderr={res.stderr!r}, expected={expected!r}"
         )
-    samples = []
-    for _ in range(runs):
-        t0 = time.perf_counter_ns()
-        res = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=60)
-        elapsed_ms = (time.perf_counter_ns() - t0) / 1e6
-        if res.returncode != 0 or res.stderr or res.stdout != expected:
-            raise RuntimeError(f"{argv} failed during recorded run")
-        samples.append(elapsed_ms)
+    return elapsed_ms
+
+
+def time_alternating(commands, expected, runs, cwd):
+    names = list(commands)
+    for name in names:
+        run_once(commands[name], expected, cwd)
+    samples = {name: [] for name in names}
+    for index in range(runs):
+        offset = index % len(names)
+        for name in names[offset:] + names[:offset]:
+            samples[name].append(run_once(commands[name], expected, cwd))
     return {
-        "median_ms": round(statistics.median(samples), 3),
-        "min_ms": round(min(samples), 3),
-        "max_ms": round(max(samples), 3),
+        name: {
+            "median_ms": round(statistics.median(vals), 3),
+            "min_ms": round(min(vals), 3),
+            "max_ms": round(max(vals), 3),
+        }
+        for name, vals in samples.items()
     }
 
 
@@ -147,10 +155,21 @@ def main():
             bc_file = tmp_dir / f"{name}.bc"
             subprocess.run([str(mo_bin), "emit", str(spec["mo"]), "-o", str(bc_file)], cwd=ROOT, check=True)
 
-            mo_src = time_cmd([str(mo_bin), "run", str(spec["mo"])], spec["expected"], args.runs, ROOT)
-            mo_bc = time_cmd([str(mo_bin), "run", str(bc_file)], spec["expected"], args.runs, ROOT)
-            py_res = time_cmd([sys.executable, str(py_file)], spec["expected"], args.runs, ROOT)
-            rs_res = time_cmd([str(rs_bin)], spec["expected"], args.runs, ROOT)
+            timings = time_alternating(
+                {
+                    "mo_source": [str(mo_bin), "run", str(spec["mo"])],
+                    "mo_bytecode": [str(mo_bin), "run", str(bc_file)],
+                    "python3": [sys.executable, str(py_file)],
+                    "rust_opt": [str(rs_bin)],
+                },
+                spec["expected"],
+                args.runs,
+                ROOT,
+            )
+            mo_src = timings["mo_source"]
+            mo_bc = timings["mo_bytecode"]
+            py_res = timings["python3"]
+            rs_res = timings["rust_opt"]
 
             rows.append({
                 "workload": name,
