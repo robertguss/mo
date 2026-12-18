@@ -351,3 +351,102 @@ fn ambiguous_retained_program_returns_e1431() {
         "unexpected stderr:\n{err_text}"
     );
 }
+
+#[test]
+fn diff_generic_rename_is_not_breaking_and_test_weakening_and_forbids_fail_closed() {
+    use mo_upgrade::diff::{DiffOptions, run_diff};
+
+    let tmp = std::env::temp_dir().join(format!("mo-upgrade-diff-phase33-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+
+    let run_case = |tag: &str, old_src: &str, new_src: &str| -> (i32, String) {
+        let old_dir = tmp.join(format!("{tag}_old"));
+        let new_dir = tmp.join(format!("{tag}_new"));
+        std::fs::create_dir_all(&old_dir).expect("create old dir");
+        std::fs::create_dir_all(&new_dir).expect("create new dir");
+        let old_path = old_dir.join("main.mo");
+        let new_path = new_dir.join("main.mo");
+        std::fs::write(&old_path, old_src).expect("write old");
+        std::fs::write(&new_path, new_src).expect("write new");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let opts = DiffOptions {
+            old_file: Some(old_path.as_os_str().as_encoded_bytes()),
+            new_file: new_path.as_os_str().as_encoded_bytes(),
+            data_dir: None,
+            migration: None,
+            allow_alarms: false,
+            library: None,
+            json: true,
+            version: mo_def::MO_VERSION,
+        };
+        let status = run_diff(&opts, &mut out, &mut err);
+        assert!(
+            err.is_empty(),
+            "{tag}: unexpected stderr: {}",
+            String::from_utf8_lossy(&err)
+        );
+        (status, String::from_utf8(out).expect("utf8 stdout"))
+    };
+
+    let (st_generic, out_generic) = run_case(
+        "generic_rename",
+        "module Main\nexpose id\n\nfn id[T](x: T) : T where T: Equal\n  x\nend\n",
+        "module Main\nexpose id\n\nfn id[U](x: U) : U where U: Equal\n  x\nend\n",
+    );
+    assert_eq!(
+        st_generic, 0,
+        "generic param rename should not alarm: {out_generic}"
+    );
+    assert!(
+        !out_generic.contains("public_api_breaking"),
+        "unexpected breaking alarm on generic rename: {out_generic}"
+    );
+
+    let (st_weaken, out_weaken) = run_case(
+        "test_weaken",
+        "module Main\nexpose double\n\nfn double(x: Int) : Int\n  x * 2\nend\n\ntest \"doubles\"\n  assert double(3) == 6\nend\n",
+        "module Main\nexpose double\n\nfn double(x: Int) : Int\n  x * 2\nend\n\ntest \"doubles\"\n  assert true\n  assert 1 == 1\nend\n",
+    );
+    assert_eq!(
+        st_weaken, 3,
+        "weakened test should trigger alarm: {out_weaken}"
+    );
+    assert!(
+        out_weaken.contains("\"kind\":\"spec_relaxed\"") && out_weaken.contains("weakened"),
+        "expected spec_relaxed test weakening alarm: {out_weaken}"
+    );
+
+    let (st_end_lit, out_end_lit) = run_case(
+        "forbids_end_literal",
+        "module Main\nexpose tag\n\nfn tag(x: Text) : Text\n  promise \"non-empty\"\n    result != \"end\"\n    forbids x: \"end\", result: \"end\"\n  end\n  if x == \"end\": \"ok\" else: x\nend\n",
+        "module Main\nexpose tag\n\nfn tag(label: Text) : Text\n  promise \"non-empty\"\n    result != \"end\" or label == \"end\"\n  end\n  label\nend\n",
+    );
+    assert_eq!(
+        st_end_lit, 3,
+        "relaxed promise with end literal should alarm: {out_end_lit}"
+    );
+    assert!(
+        out_end_lit.contains("\"kind\":\"spec_relaxed\"")
+            && out_end_lit.contains("accepts previously forbidden anchor"),
+        "expected forbids splice proof alarm with lexer-found end and label rewrite: {out_end_lit}"
+    );
+
+    let (st_unverified, out_unverified) = run_case(
+        "forbids_fail_closed",
+        "module Main\nexpose parse_n\n\nfn parse_n(x: Int) : Int\n  promise \"non-negative\"\n    result >= 0\n    forbids x: -1, result: -1\n  end\n  if x < 0: 0 else: x\nend\n",
+        "module Main\nexpose parse_n\n\nfn parse_n(x: Text) : Int\n  promise \"non-negative\"\n    result >= 0\n  end\n  x.byte_count\nend\n",
+    );
+    assert_eq!(
+        st_unverified, 3,
+        "unverifiable forbids splice must fail closed: {out_unverified}"
+    );
+    assert!(
+        out_unverified.contains("\"kind\":\"spec_relaxed\"")
+            && out_unverified.contains("could not verify old forbids anchor"),
+        "expected fail-closed unverified forbids alarm: {out_unverified}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

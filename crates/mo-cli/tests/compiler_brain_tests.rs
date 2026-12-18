@@ -478,3 +478,55 @@ fn mcp_renames_without_writing_and_keeps_partial_types() -> Result<(), Box<dyn E
     assert_eq!(fs::read_to_string(file)?, text);
     Ok(())
 }
+
+#[test]
+fn lsp_answers_hover_and_formatting_without_blocking_on_spinning_example()
+-> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("lsp-nonblocking")?;
+    let file = dir.join("main.mo");
+    let initial = "module Main\n\nfn ok(n: Int) : Int\n  n\nend\n";
+    let spinning = "module Main\n\nfn spin(n: Int) : Int\n  examples\n    spin(1) == 2\n  end\n\n      var total = n\n  while true\n    total += 1\n  end\n  total\nend\n";
+    fs::write(&file, initial)?;
+    let mut editor = Editor::start()?;
+    let opened = editor.open(&file, initial)?;
+    assert!(opened.contains("\"diagnostics\":[]"), "{opened}");
+
+    editor.send(&format!(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}\"}},\"contentChanges\":[{{\"text\":{}}}]}}}}",
+        file.display(),
+        json_text(spinning)
+    ))?;
+    std::thread::sleep(Duration::from_millis(100));
+
+    let hover_id = editor.next_id;
+    editor.next_id += 1;
+    editor.send(&format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{hover_id},\"method\":\"textDocument/hover\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}\"}},\"position\":{{\"line\":11,\"character\":3}}}}}}",
+        file.display()
+    ))?;
+    let fmt_id = editor.next_id;
+    editor.next_id += 1;
+    editor.send(&format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{fmt_id},\"method\":\"textDocument/formatting\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{}\"}}}}}}",
+        file.display()
+    ))?;
+
+    let first = editor.read()?;
+    let second = editor.read()?;
+    let third = editor.read()?;
+
+    assert!(
+        first.contains(&format!("\"id\":{hover_id},")) && first.contains("```mo\\nInt\\n```"),
+        "hover must be answered before spinning example diagnostics: {first}"
+    );
+    assert!(
+        second.contains(&format!("\"id\":{fmt_id},")) && second.contains("\\n  var total = n\\n"),
+        "formatting must be answered before spinning example diagnostics: {second}"
+    );
+    assert!(
+        third.contains("textDocument/publishDiagnostics")
+            && third.contains("example interrupted before its outcome was known"),
+        "background example worker must publish diagnostics after UI replies: {third}"
+    );
+    editor.finish()
+}

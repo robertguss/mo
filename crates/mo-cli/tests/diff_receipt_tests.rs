@@ -1012,3 +1012,219 @@ end
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_receipt_reports_standalone_chaos_code_swaps_and_lockfile_integrity() {
+    let dir = temp_dir("receipt-integrity");
+    let main_file = dir.join("main.mo");
+    std::fs::write(
+        &main_file,
+        r#"module Main
+use Process
+
+enum Cmd
+  Inc(n: Int)
+  Read(reply: Pid(Int))
+  Done(reply: Pid(Unit))
+end
+
+fn counter_loop(inbox: Mailbox(Cmd), start: Int) : Unit
+  var cur = start
+  var running = true
+  while running
+    case inbox.receive_signal(5.seconds)
+      Ok(Process.Message(Inc(n: x))):
+        cur = cur + x
+      Ok(Process.Message(Read(reply: r))):
+        case r.send(cur)
+          Ok(_): Unit
+          Error(_): Unit
+        end
+      Ok(Process.Message(Done(reply: r))):
+        case r.send(Unit)
+          Ok(_): Unit
+          Error(_): Unit
+        end
+        running = false
+      Ok(Process.CodeSwap):
+        case Process.swap(inbox, counter_loop, cur)
+          Ok(_): running = false
+          Error(_): running = false
+        end
+      else:
+        running = false
+    end
+  end
+end
+
+test "actor under sim"
+  procs = Processes.simulated(1)
+  counter = Process.spawn[Cmd](procs, fn(inbox)
+    counter_loop(inbox, 0)
+  end) or stop "spawn"
+  for i in 1..6
+    case counter.send(Inc(n: i))
+      Ok(_): Unit
+      Error(_): stop "send"
+    end
+  end
+  total = Process.ask(procs, counter, 5.seconds, fn(r) Read(reply: r) end) or stop "read"
+  assert total == 15
+  assert Process.ask(procs, counter, 5.seconds, fn(r) Done(reply: r) end) == Ok(Unit)
+end
+
+test "files under chaos"
+  files = Files.in_memory({"a.txt": "init"})
+  case files.read_text("a.txt")
+    Ok(_): Unit
+    Error(_): Unit
+  end
+  assert true
+end
+"#,
+    )
+    .expect("write main.mo");
+
+    let sha_from = |out: &[u8]| -> String {
+        let s = String::from_utf8_lossy(out);
+        let line = s
+            .lines()
+            .find(|l| l.contains("\"record\":\"receipt\""))
+            .expect("receipt line");
+        line.split_once("\"sha256\":\"")
+            .expect("sha")
+            .1
+            .split('"')
+            .next()
+            .expect("end")
+            .to_string()
+    };
+
+    let chaos_json = Command::new(mo_bin())
+        .args([
+            "test",
+            "--chaos",
+            "--seed",
+            "7",
+            "--chaos-runs",
+            "6",
+            "--receipt",
+            "--json",
+            &main_file.display().to_string(),
+        ])
+        .output()
+        .expect("run mo test --chaos --receipt --json");
+    let cj = String::from_utf8_lossy(&chaos_json.stdout);
+    assert!(
+        chaos_json.status.success(),
+        "stdout={cj} stderr={}",
+        String::from_utf8_lossy(&chaos_json.stderr)
+    );
+    assert!(
+        cj.contains("\"chaos\":{\"seed\":7,\"runs\":12,\"faults\":"),
+        "expected standalone chaos telemetry in JSON receipt: {cj}"
+    );
+    assert!(
+        cj.contains("\"lockfile\":{\"status\":\"missing\",\"sha256\":null}"),
+        "expected missing lockfile in JSON receipt: {cj}"
+    );
+    let sha_no_lock = sha_from(&chaos_json.stdout);
+
+    let chaos_text = Command::new(mo_bin())
+        .args([
+            "test",
+            "--chaos",
+            "--seed",
+            "7",
+            "--chaos-runs",
+            "2",
+            "--receipt",
+            &main_file.display().to_string(),
+        ])
+        .output()
+        .expect("run mo test --chaos --receipt");
+    let ct = String::from_utf8_lossy(&chaos_text.stdout);
+    assert!(chaos_text.status.success(), "stdout={ct}");
+    assert!(ct.contains("chaos: seed=7 runs=4 faults="), "{ct}");
+    assert!(ct.contains("lockfile: missing"), "{ct}");
+
+    let sim_json = Command::new(mo_bin())
+        .args([
+            "test",
+            "--sim",
+            "--sim-code-swaps",
+            "--sim-runs",
+            "20",
+            "--seed",
+            "11",
+            "--receipt",
+            "--json",
+            &main_file.display().to_string(),
+        ])
+        .output()
+        .expect("run mo test --sim --sim-code-swaps --receipt --json");
+    let sj = String::from_utf8_lossy(&sim_json.stdout);
+    assert!(
+        sim_json.status.success(),
+        "stdout={sj} stderr={}",
+        String::from_utf8_lossy(&sim_json.stderr)
+    );
+    let receipt_line = sj
+        .lines()
+        .find(|l| l.contains("\"record\":\"receipt\""))
+        .expect("sim receipt line");
+    let swaps_str = receipt_line
+        .split_once("\"code_swaps\":")
+        .expect("code_swaps field")
+        .1
+        .split(['}', ','])
+        .next()
+        .expect("code_swaps value");
+    let swaps: u64 = swaps_str.parse().expect("parse code_swaps");
+    assert!(
+        swaps > 0,
+        "expected injected code_swaps > 0 in sim receipt: {receipt_line}"
+    );
+
+    std::fs::write(dir.join("mo.toml"), "[package]\nname = \"demo\"\n").expect("write mo.toml");
+    std::fs::write(dir.join("mo.lock"), "v1-lock-contents\n").expect("write mo.lock v1");
+    let lock_v1 = Command::new(mo_bin())
+        .args([
+            "test",
+            "--receipt",
+            "--json",
+            &main_file.display().to_string(),
+        ])
+        .output()
+        .expect("receipt with mo.lock v1");
+    assert!(lock_v1.status.success());
+    let lv1 = String::from_utf8_lossy(&lock_v1.stdout);
+    assert!(
+        lv1.contains("\"lockfile\":{\"status\":\"present\",\"sha256\":\""),
+        "{lv1}"
+    );
+    let sha_v1 = sha_from(&lock_v1.stdout);
+    assert_ne!(
+        sha_v1, sha_no_lock,
+        "presence of mo.lock must change receipt sha256"
+    );
+
+    std::fs::write(dir.join("mo.lock"), "v2-lock-contents\n").expect("write mo.lock v2");
+    let lock_v2 = Command::new(mo_bin())
+        .args([
+            "test",
+            "--receipt",
+            "--json",
+            &main_file.display().to_string(),
+        ])
+        .output()
+        .expect("receipt with mo.lock v2");
+    assert!(lock_v2.status.success());
+    let sha_v2 = sha_from(&lock_v2.stdout);
+    assert_ne!(
+        sha_v2, sha_v1,
+        "mutating mo.lock must change receipt sha256"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

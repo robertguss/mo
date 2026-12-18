@@ -752,3 +752,126 @@ end
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn statechart_feeds_harvested_scalars_into_record_args_and_explores_post_expiry_transitions() {
+    let dir = temp_dir("statechart-phase33");
+    let rec_src = dir.join("record-harvest.mo");
+    std::fs::write(
+        &rec_src,
+        r#"module RecordHarvest
+
+struct ClaimReq
+  token: Int
+  label: Text
+end
+
+struct VaultState
+  secret: Int
+  breached: Bool
+end
+
+durable actor Vault
+  state VaultState = VaultState(secret: 777, breached: false)
+  calls claim
+
+  promise
+    not after.breached
+  end
+end
+
+fn claim(s: VaultState, _now: Time, req: ClaimReq) : (VaultState, Bool)
+  if req.token == s.secret
+    (VaultState(secret: s.secret, breached: true), true)
+  else
+    (s, false)
+  end
+end
+"#,
+    )
+    .expect("write record_harvest.mo");
+
+    let rec_out = Command::new(mo_bin())
+        .args(["statechart", &rec_src.display().to_string(), "--json"])
+        .output()
+        .expect("run statechart on record_harvest");
+    assert_eq!(
+        rec_out.status.code(),
+        Some(1),
+        "expected harvested scalar inside Record arg to trigger violation; stdout={} stderr={}",
+        String::from_utf8_lossy(&rec_out.stdout),
+        String::from_utf8_lossy(&rec_out.stderr)
+    );
+    let rec_stdout = String::from_utf8_lossy(&rec_out.stdout);
+    assert!(rec_stdout.contains("\"kind\":\"promise\""), "{rec_stdout}");
+    assert!(rec_stdout.contains("777"), "{rec_stdout}");
+
+    let expiry_src = dir.join("expiry-seen.mo");
+    std::fs::write(
+        &expiry_src,
+        r#"module ExpirySeen
+
+struct LeaseState
+  expires_at: Option(Time)
+  expired_claim: Bool
+end
+
+durable actor Lease
+  state LeaseState = LeaseState(expires_at: None, expired_claim: false)
+  calls acquire, touch
+  every 5.seconds tick
+
+  promise
+    not after.expired_claim
+  end
+end
+
+fn acquire(s: LeaseState, now: Time) : (LeaseState, Bool)
+  case s.expires_at
+    None: (LeaseState(expires_at: Some(now + 10.seconds), expired_claim: false), true)
+    Some(_): (s, false)
+  end
+end
+
+fn touch(s: LeaseState, now: Time) : (LeaseState, Bool)
+  case s.expires_at
+    Some(exp):
+      if now > exp
+        (LeaseState(expires_at: s.expires_at, expired_claim: true), true)
+      else
+        (s, false)
+      end
+    None: (s, false)
+  end
+end
+
+fn tick(s: LeaseState, _now: Time) : LeaseState
+  s
+end
+"#,
+    )
+    .expect("write expiry_seen.mo");
+
+    let exp_out = Command::new(mo_bin())
+        .args([
+            "statechart",
+            &expiry_src.display().to_string(),
+            "--max-depth",
+            "6",
+            "--json",
+        ])
+        .output()
+        .expect("run statechart on expiry_seen");
+    assert_eq!(
+        exp_out.status.code(),
+        Some(1),
+        "expected post-expiry transition after no-op timer advance to trigger violation; stdout={} stderr={}",
+        String::from_utf8_lossy(&exp_out.stdout),
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    let exp_stdout = String::from_utf8_lossy(&exp_out.stdout);
+    assert!(exp_stdout.contains("\"kind\":\"promise\""), "{exp_stdout}");
+    assert!(exp_stdout.contains("touch"), "{exp_stdout}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

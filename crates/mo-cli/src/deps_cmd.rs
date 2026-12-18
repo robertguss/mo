@@ -2,7 +2,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Stdio};
+use std::process::{Child, Command as Process, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
 use mo_check::collect_mvs_snapshot;
@@ -12,19 +15,31 @@ use mo_check::packages::{
 };
 use mo_def::ErrorCode;
 use mo_def::limits::{
-    MO_LIMIT_DEPENDENCIES, MO_LIMIT_GIT_OUTPUT, MO_LIMIT_LOCK_SIZE, MO_LIMIT_PACKAGE_FILES,
-    MO_LIMIT_PACKAGE_SIZE,
+    MO_LIMIT_DEPENDENCIES, MO_LIMIT_GIT_OUTPUT, MO_LIMIT_GIT_TIMEOUT_SECONDS, MO_LIMIT_LOCK_SIZE,
+    MO_LIMIT_PACKAGE_FILES, MO_LIMIT_PACKAGE_SIZE,
 };
 
 use crate::cli::Cli;
 use crate::render::write_diagnostics;
 
 const MAX_PACKAGE_TREE_DEPTH: usize = 64;
+const STAGE_STATE_FILE: &str = ".state";
 
-fn git_with_protocol(
+fn kill_git_child(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(raw) = i32::try_from(child.id())
+        && let Some(pid) = rustix::process::Pid::from_raw(raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+}
+
+fn git_with_protocol_timeout(
     folder: &Path,
     allow_file: bool,
     arguments: &[&str],
+    timeout: Duration,
 ) -> Result<String, String> {
     let (file_policy, protocols) = if allow_file {
         ("protocol.file.allow=user", "https:ssh:file")
@@ -32,6 +47,11 @@ fn git_with_protocol(
         ("protocol.file.allow=never", "https:ssh")
     };
     let mut cmd = Process::new("git");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     cmd.arg("-C")
         .arg(folder)
         .args([
@@ -86,43 +106,89 @@ fn git_with_protocol(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("git can't be run: {error}"))?;
-    let mut stdout = child.stdout.take().ok_or("missing Git stdout pipe")?;
-    let mut stderr = child.stderr.take().ok_or("missing Git stderr pipe")?;
-    let read = |pipe: &mut dyn Read| {
-        let mut bytes = Vec::new();
-        pipe.take(MO_LIMIT_GIT_OUTPUT + 1).read_to_end(&mut bytes)?;
-        Ok::<_, std::io::Error>(bytes)
+    let stdout = child.stdout.take().ok_or("missing Git stdout pipe")?;
+    let stderr = child.stderr.take().ok_or("missing Git stderr pipe")?;
+    let output_exceeded = Arc::new(AtomicBool::new(false));
+    let spawn_reader = |mut pipe: Box<dyn Read + Send>, exceeded: Arc<AtomicBool>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let res = (&mut pipe)
+                .take(MO_LIMIT_GIT_OUTPUT + 1)
+                .read_to_end(&mut bytes);
+            if res
+                .as_ref()
+                .is_ok_and(|_| bytes.len() as u64 > MO_LIMIT_GIT_OUTPUT)
+            {
+                exceeded.store(true, Ordering::Relaxed);
+            }
+            res.map(|_| bytes)
+        })
     };
-    let (status, out, err) = std::thread::scope(|scope| {
-        let err = scope.spawn(move || read(&mut stderr));
-        let out = read(&mut stdout);
-        if !out
-            .as_ref()
-            .is_ok_and(|bytes| bytes.len() as u64 <= MO_LIMIT_GIT_OUTPUT)
-        {
-            let _ = child.kill();
+    let out_handle = spawn_reader(Box::new(stdout), Arc::clone(&output_exceeded));
+    let err_handle = spawn_reader(Box::new(stderr), Arc::clone(&output_exceeded));
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        if output_exceeded.load(Ordering::Relaxed) {
+            kill_git_child(&mut child);
+            break child.wait();
         }
-        drop(stdout);
-        (child.wait(), out, err.join())
-    });
-    let io_error = |error: std::io::Error| format!("git {} failed: {error}", arguments[0]);
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    timed_out = true;
+                    kill_git_child(&mut child);
+                    break child.wait();
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(error) => break Err(error),
+        }
+    };
+    let cmd_name = arguments.first().copied().unwrap_or("command");
+    let io_error = |error: std::io::Error| format!("git {cmd_name} failed: {error}");
     let status = status.map_err(io_error)?;
-    let out = out.map_err(io_error)?;
-    let err = err
+    if timed_out {
+        return Err(format!(
+            "git {cmd_name} timed out after {}s",
+            timeout.as_secs()
+        ));
+    }
+    let out = out_handle
+        .join()
+        .map_err(|_| "the Git stdout reader failed")?
+        .map_err(io_error)?;
+    let err = err_handle
+        .join()
         .map_err(|_| "the Git stderr reader failed")?
         .map_err(io_error)?;
     if out.len() as u64 > MO_LIMIT_GIT_OUTPUT || err.len() as u64 > MO_LIMIT_GIT_OUTPUT {
-        return Err(format!("git {} produced too much output", arguments[0]));
+        return Err(format!("git {cmd_name} produced too much output"));
     }
     if status.success() {
         Ok(String::from_utf8_lossy(&out).trim().to_string())
     } else {
         Err(format!(
-            "git {} failed: {}",
-            arguments[0],
+            "git {cmd_name} failed: {}",
             String::from_utf8_lossy(&err).trim()
         ))
     }
+}
+
+fn git_with_protocol(
+    folder: &Path,
+    allow_file: bool,
+    arguments: &[&str],
+) -> Result<String, String> {
+    git_with_protocol_timeout(
+        folder,
+        allow_file,
+        arguments,
+        Duration::from_secs(MO_LIMIT_GIT_TIMEOUT_SECONDS),
+    )
 }
 
 fn git(folder: &Path, arguments: &[&str]) -> Result<String, String> {
@@ -456,12 +522,65 @@ impl Drop for Stage {
     }
 }
 
+fn write_stage_state(dir: &Path, contents: &str) -> std::io::Result<()> {
+    let tmp = dir.join(".state.tmp");
+    let final_path = dir.join(STAGE_STATE_FILE);
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, &final_path)
+}
+
+fn recover_abandoned_stage(dir: &Path, vendor: &Path) -> Result<(), String> {
+    let err = |error| {
+        format!(
+            "recovering interrupted dependency stage {}: {error}",
+            dir.display()
+        )
+    };
+    let state_text = fs::read_to_string(dir.join(STAGE_STATE_FILE)).unwrap_or_default();
+    let mut lines = state_text.lines();
+    if lines.next() == Some("committing") && dir.join(LOCK_FILE).exists() {
+        let backup = dir.join(".backup");
+        fs::create_dir_all(vendor).map_err(err)?;
+        for folder in lines {
+            if folder.is_empty()
+                || folder.contains('/')
+                || folder.contains('\\')
+                || folder == "."
+                || folder == ".."
+            {
+                continue;
+            }
+            let dest = vendor.join(folder);
+            let saved = backup.join(folder);
+            let staged = dir.join(folder);
+            if saved.exists() {
+                if dest.exists() {
+                    fs::remove_dir_all(&dest).map_err(err)?;
+                }
+                fs::rename(&saved, &dest).map_err(err)?;
+            } else if dest.exists() && !staged.exists() {
+                fs::remove_dir_all(&dest).map_err(err)?;
+            }
+        }
+    }
+    fs::remove_dir_all(dir).map_err(err)?;
+    Ok(())
+}
+
 impl Stage {
     fn open(vendor: &Path) -> Result<Self, String> {
         let parent = vendor.parent().ok_or("vendor folder has no parent")?;
         fs::create_dir_all(parent).map_err(|error| format!(".mo: {error}"))?;
         let dir = parent.join("deps-stage");
+        if dir.exists() {
+            recover_abandoned_stage(&dir, vendor)?;
+        }
         fs::create_dir(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        write_stage_state(&dir, "staging\n")
+            .map_err(|error| format!("{}: {error}", dir.display()))?;
         Ok(Self {
             dir,
             keep_backup: false,
@@ -488,6 +607,14 @@ impl Stage {
         if !lock.is_empty() {
             fs::create_dir_all(vendor).map_err(err)?;
         }
+        let mut commit_state = String::from("committing\n");
+        for entry in lock {
+            if staged_vendor.join(&entry.folder).is_dir() {
+                commit_state.push_str(&entry.folder);
+                commit_state.push('\n');
+            }
+        }
+        write_stage_state(&self.dir, &commit_state).map_err(err)?;
         let mut moved = Vec::new();
         let result = (|| -> std::io::Result<()> {
             for entry in lock {
@@ -670,5 +797,109 @@ pub fn run_deps(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i3
             let _ = writeln!(errors, "mo deps: {reason}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mo-deps-unit-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    #[test]
+    fn git_command_times_out_and_kills_hung_process_group() {
+        let dir = test_temp_dir("git-timeout");
+        let started = Instant::now();
+        let err = git_with_protocol_timeout(
+            &dir,
+            false,
+            &["-c", "alias.hang=!sleep 30", "hang"],
+            Duration::from_millis(200),
+        )
+        .expect_err("hung git command must time out");
+        let elapsed = started.elapsed();
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timeout must kill hung git promptly (took {elapsed:?})"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_open_recovers_interrupted_staging_and_committing_crashes() {
+        let dir = test_temp_dir("stage-recover");
+        let mo_dir = dir.join(".mo");
+        let vendor = mo_dir.join("deps");
+        let stage_dir = mo_dir.join("deps-stage");
+
+        fs::create_dir_all(&stage_dir).expect("mkdir abandoned staging");
+        fs::write(stage_dir.join(STAGE_STATE_FILE), "staging\n").expect("write staging state");
+        fs::write(stage_dir.join("partial.tmp"), "junk").expect("write junk");
+        {
+            let stage = Stage::open(&vendor).expect("Stage::open must recover staging crash");
+            assert!(stage.dir.join(STAGE_STATE_FILE).exists());
+            assert!(!stage.dir.join("partial.tmp").exists());
+        }
+        assert!(!stage_dir.exists());
+
+        fs::create_dir_all(vendor.join("pkg_a")).expect("mkdir vendor pkg_a");
+        fs::write(vendor.join("pkg_a").join("ver.txt"), "v2").expect("write v2");
+        fs::create_dir_all(vendor.join("pkg_new")).expect("mkdir vendor pkg_new");
+        fs::write(vendor.join("pkg_new").join("ver.txt"), "new").expect("write new");
+        fs::create_dir_all(stage_dir.join(".backup").join("pkg_a")).expect("mkdir backup pkg_a");
+        fs::write(
+            stage_dir.join(".backup").join("pkg_a").join("ver.txt"),
+            "v1",
+        )
+        .expect("write backup v1");
+        fs::write(stage_dir.join(LOCK_FILE), "uncommitted lock").expect("write staged lock");
+        fs::write(
+            stage_dir.join(STAGE_STATE_FILE),
+            "committing\npkg_a\npkg_new\n",
+        )
+        .expect("write committing state");
+        {
+            let _stage = Stage::open(&vendor).expect("Stage::open must roll back mid-commit crash");
+            assert_eq!(
+                fs::read_to_string(vendor.join("pkg_a").join("ver.txt")).expect("read restored"),
+                "v1"
+            );
+            assert!(
+                !vendor.join("pkg_new").exists(),
+                "uncommitted new vendor dir must be removed on rollback"
+            );
+        }
+
+        fs::write(vendor.join("pkg_a").join("ver.txt"), "v2").expect("write committed v2");
+        fs::create_dir_all(stage_dir.join(".backup").join("pkg_a")).expect("mkdir post backup");
+        fs::write(
+            stage_dir.join(".backup").join("pkg_a").join("ver.txt"),
+            "v1",
+        )
+        .expect("write post backup v1");
+        fs::write(stage_dir.join(STAGE_STATE_FILE), "committing\npkg_a\n")
+            .expect("write post-commit state");
+        {
+            let _stage =
+                Stage::open(&vendor).expect("Stage::open must preserve committed post-lock crash");
+            assert_eq!(
+                fs::read_to_string(vendor.join("pkg_a").join("ver.txt")).expect("read committed"),
+                "v2"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

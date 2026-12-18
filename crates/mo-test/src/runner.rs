@@ -617,8 +617,23 @@ pub(crate) fn record_sim_report(
                 sim.reorders_injected += 1;
             } else if f.kind.starts_with("timer_storm(") {
                 sim.timer_storms_injected += 1;
+            } else if f.kind.starts_with("code_swap(") {
+                sim.code_swaps_injected += 1;
             }
         }
+    }
+}
+
+pub(crate) fn record_chaos_report(
+    chaos: &mut crate::render::ChaosReceiptStats,
+    config: &TestConfig,
+    controller: Option<&mo_host::chaos::ChaosController>,
+) {
+    chaos.ran = true;
+    chaos.seed = config.chaos_seed;
+    chaos.runs += 1;
+    if let Some(ctrl) = controller {
+        chaos.faults_injected += ctrl.recorded_faults().len() as u64;
     }
 }
 
@@ -758,9 +773,12 @@ fn run_one(
             let rate = chaos::CHAOS_RATES[(seed as usize) % chaos::CHAOS_RATES.len()];
             let chaos_opt = config.chaos.then_some((seed, rate, None));
             let sim_cfg = build_sim_config(config, seed, None);
-            let (out, _, sim_report, recording) =
+            let (out, controller, sim_report, recording) =
                 run_once(chaos_opt.clone(), Some(sim_cfg.clone()));
             record_sim_report(&mut totals.receipt.sim, config, sim_report.as_ref());
+            if config.chaos {
+                record_chaos_report(&mut totals.receipt.chaos, config, controller.as_ref());
+            }
             let Some(out) = out else {
                 outcome_acc = None;
                 break;
@@ -940,6 +958,7 @@ fn run_one(
             let seed = config.chaos_seed.wrapping_add(i as u64);
             let rate = chaos::CHAOS_RATES[(seed as usize) % chaos::CHAOS_RATES.len()];
             let (out, controller, _, recording) = run_once(Some((seed, rate, None)), None);
+            record_chaos_report(&mut totals.receipt.chaos, config, controller.as_ref());
             let Some(out) = out else {
                 outcome_acc = None;
                 break;

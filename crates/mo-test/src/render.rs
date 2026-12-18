@@ -59,6 +59,15 @@ pub struct SimReceiptStats {
     pub duplicates_injected: u64,
     pub reorders_injected: u64,
     pub timer_storms_injected: u64,
+    pub code_swaps_injected: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChaosReceiptStats {
+    pub ran: bool,
+    pub seed: u64,
+    pub runs: u64,
+    pub faults_injected: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -71,6 +80,7 @@ pub struct ReceiptMetrics {
     pub recovery: KindCounts,
     pub vacuity_warnings: u64,
     pub sim: SimReceiptStats,
+    pub chaos: ChaosReceiptStats,
     pub mutant_changed_only: bool,
 }
 
@@ -134,6 +144,13 @@ impl ReceiptMetrics {
             self.sim.duplicates_injected += other.sim.duplicates_injected;
             self.sim.reorders_injected += other.sim.reorders_injected;
             self.sim.timer_storms_injected += other.sim.timer_storms_injected;
+            self.sim.code_swaps_injected += other.sim.code_swaps_injected;
+        }
+        if other.chaos.ran {
+            self.chaos.ran = true;
+            self.chaos.seed = other.chaos.seed;
+            self.chaos.runs += other.chaos.runs;
+            self.chaos.faults_injected += other.chaos.faults_injected;
         }
         self.mutant_changed_only |= other.mutant_changed_only;
     }
@@ -1317,12 +1334,37 @@ fn sanitize_receipt_display(text: &str) -> String {
         .collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramReceiptIntegrity {
+    pub files: Vec<String>,
+    pub sha256: String,
+    pub lockfile_sha256: Option<String>,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn find_manifest_root(start: &std::path::Path) -> std::path::PathBuf {
+    for ancestor in start.ancestors() {
+        if ancestor.join("mo.toml").is_file() {
+            return ancestor.to_path_buf();
+        }
+    }
+    start.to_path_buf()
+}
+
 #[must_use]
 pub fn compute_program_sha256(
     program: &CheckedProgram,
     sources: &SourceMap,
-) -> (Vec<String>, String) {
-    let entry_root = program
+) -> ProgramReceiptIntegrity {
+    let entry_dir = program
         .modules
         .modules
         .first()
@@ -1333,20 +1375,28 @@ pub fn compute_program_sha256(
                 .ok()
                 .and_then(|c| c.parent().map(std::path::Path::to_path_buf))
         });
+    let manifest_root = entry_dir.as_deref().map(find_manifest_root);
+    let display_root = manifest_root.as_deref().or(entry_dir.as_deref());
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for m in &program.modules.modules {
         if m.library {
             continue;
         }
         if let Some(sf) = sources.get(m.file) {
-            let display = canonical_receipt_path(entry_root.as_deref(), &sf.path_lossy());
+            let display = canonical_receipt_path(display_root, &sf.path_lossy());
             entries.push((display, sf.bytes().to_vec()));
         }
     }
-    if let Some(ref root) = entry_root {
+    let mut lockfile_sha256 = None;
+    if let Some(ref root) = manifest_root {
         let manifest = root.join("mo.toml");
         if let Ok(bytes) = std::fs::read(&manifest) {
             entries.push(("mo.toml".to_string(), bytes));
+        }
+        let lockfile = root.join("mo.lock");
+        if let Ok(bytes) = std::fs::read(&lockfile) {
+            lockfile_sha256 = Some(sha256_hex(&bytes));
+            entries.push(("mo.lock".to_string(), bytes));
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1365,7 +1415,11 @@ pub fn compute_program_sha256(
     for b in digest {
         let _ = write!(hex, "{b:02x}");
     }
-    (files, hex)
+    ProgramReceiptIntegrity {
+        files,
+        sha256: hex,
+        lockfile_sha256,
+    }
 }
 
 fn push_receipt_json_str(out: &mut String, s: &str) {
@@ -1397,8 +1451,7 @@ fn receipt_verdict(totals: &TestTotals, has_errors: bool) -> &'static str {
 
 #[must_use]
 pub fn render_test_receipt_text(
-    files: &[String],
-    sha256: &str,
+    integrity: &ProgramReceiptIntegrity,
     totals: &TestTotals,
     has_errors: bool,
 ) -> String {
@@ -1407,9 +1460,21 @@ pub fn render_test_receipt_text(
     let mut out = String::new();
     out.push_str("\n--- MO VERIFICATION RECEIPT ---\n");
     let _ = writeln!(out, "verdict: {verdict}");
-    let safe_files: Vec<String> = files.iter().map(|f| sanitize_receipt_display(f)).collect();
+    let safe_files: Vec<String> = integrity
+        .files
+        .iter()
+        .map(|f| sanitize_receipt_display(f))
+        .collect();
     let _ = writeln!(out, "files: {}", safe_files.join(", "));
-    let _ = writeln!(out, "sha256: {sha256}");
+    let _ = writeln!(out, "sha256: {}", integrity.sha256);
+    match &integrity.lockfile_sha256 {
+        Some(hash) => {
+            let _ = writeln!(out, "lockfile: present sha256={hash}");
+        }
+        None => {
+            let _ = writeln!(out, "lockfile: missing");
+        }
+    }
     let _ = writeln!(
         out,
         "examples: {}/{} | promises: {}/{} | anchors: {}/{}",
@@ -1434,14 +1499,22 @@ pub fn render_test_receipt_text(
     if r.sim.ran {
         let _ = writeln!(
             out,
-            "vopr_sim: seed={} chaos={} runs={} crashes={} duplicates={} reorders={} timer_storms={}",
+            "vopr_sim: seed={} chaos={} runs={} crashes={} duplicates={} reorders={} timer_storms={} code_swaps={}",
             r.sim.seed,
             r.sim.chaos,
             r.sim.runs,
             r.sim.crashes_injected,
             r.sim.duplicates_injected,
             r.sim.reorders_injected,
-            r.sim.timer_storms_injected
+            r.sim.timer_storms_injected,
+            r.sim.code_swaps_injected
+        );
+    }
+    if r.chaos.ran {
+        let _ = writeln!(
+            out,
+            "chaos: seed={} runs={} faults={}",
+            r.chaos.seed, r.chaos.runs, r.chaos.faults_injected
         );
     }
     if totals.mutants.ran {
@@ -1472,8 +1545,7 @@ pub fn render_test_receipt_text(
 
 #[must_use]
 pub fn render_test_receipt_json(
-    files: &[String],
-    sha256: &str,
+    integrity: &ProgramReceiptIntegrity,
     totals: &TestTotals,
     has_errors: bool,
 ) -> String {
@@ -1482,14 +1554,25 @@ pub fn render_test_receipt_json(
     let mut out = String::from("{\"record\":\"receipt\",\"verdict\":");
     push_receipt_json_str(&mut out, verdict);
     out.push_str(",\"files\":[");
-    for (i, f) in files.iter().enumerate() {
+    for (i, f) in integrity.files.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         push_receipt_json_str(&mut out, f);
     }
     out.push_str("],\"sha256\":");
-    push_receipt_json_str(&mut out, sha256);
+    push_receipt_json_str(&mut out, &integrity.sha256);
+    out.push_str(",\"lockfile\":");
+    match &integrity.lockfile_sha256 {
+        Some(hash) => {
+            out.push_str("{\"status\":\"present\",\"sha256\":");
+            push_receipt_json_str(&mut out, hash);
+            out.push('}');
+        }
+        None => {
+            out.push_str("{\"status\":\"missing\",\"sha256\":null}");
+        }
+    }
     let _ = write!(
         out,
         ",\"examples\":{{\"passed\":{},\"total\":{}}},\"promises\":{{\"passed\":{},\"total\":{}}},\"anchors\":{{\"passed\":{},\"total\":{}}},\"white_box_tests\":{{\"passed\":{},\"total\":{}}},\"black_box_tests\":{{\"passed\":{},\"total\":{}}},\"recovery\":{{\"passed\":{},\"total\":{}}},\"vacuity_warnings\":{}",
@@ -1511,14 +1594,25 @@ pub fn render_test_receipt_json(
     if r.sim.ran {
         let _ = write!(
             out,
-            "{{\"seed\":{},\"chaos\":{},\"runs\":{},\"crashes\":{},\"duplicates\":{},\"reorders\":{},\"timer_storms\":{}}}",
+            "{{\"seed\":{},\"chaos\":{},\"runs\":{},\"crashes\":{},\"duplicates\":{},\"reorders\":{},\"timer_storms\":{},\"code_swaps\":{}}}",
             r.sim.seed,
             r.sim.chaos,
             r.sim.runs,
             r.sim.crashes_injected,
             r.sim.duplicates_injected,
             r.sim.reorders_injected,
-            r.sim.timer_storms_injected
+            r.sim.timer_storms_injected,
+            r.sim.code_swaps_injected
+        );
+    } else {
+        out.push_str("null");
+    }
+    out.push_str(",\"chaos\":");
+    if r.chaos.ran {
+        let _ = write!(
+            out,
+            "{{\"seed\":{},\"runs\":{},\"faults\":{}}}",
+            r.chaos.seed, r.chaos.runs, r.chaos.faults_injected
         );
     } else {
         out.push_str("null");

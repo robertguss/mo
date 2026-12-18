@@ -27,11 +27,12 @@ pub use gates::{
 };
 pub use recording::TestRecording;
 pub use render::{
-    GATE_KILL_KINDS, GATE_KILL_NAMES, KindCounts, MutantTotals, Observation, ObservationKind,
-    PromiseResultReport, ReceiptMetrics, RecoveryReport, SimReceiptStats, TestOutcome, TestResult,
-    TestTotals, UNICODE16_METRICS, VacuityKind, compute_program_sha256, detect_terminal_encoding,
-    is_black_box_source, render_test_receipt_json, render_test_receipt_text, render_test_result,
-    runtime_span, write_test_item, write_test_result,
+    ChaosReceiptStats, GATE_KILL_KINDS, GATE_KILL_NAMES, KindCounts, MutantTotals, Observation,
+    ObservationKind, ProgramReceiptIntegrity, PromiseResultReport, ReceiptMetrics, RecoveryReport,
+    SimReceiptStats, TestOutcome, TestResult, TestTotals, UNICODE16_METRICS, VacuityKind,
+    compute_program_sha256, detect_terminal_encoding, is_black_box_source,
+    render_test_receipt_json, render_test_receipt_text, render_test_result, runtime_span,
+    write_test_item, write_test_result,
 };
 pub use runner::{
     CheckOutcome, GatedCheck, GatedRun, TestConfig, TestSelection, append_function_name,

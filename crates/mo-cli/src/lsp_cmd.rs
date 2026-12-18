@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use mo_base::{DiagBag, Span};
 use mo_def::limits::{MO_LIMIT_LSP_EXAMPLE_SECONDS, MO_LIMIT_LSP_MESSAGE_SIZE};
@@ -112,6 +111,57 @@ fn push_range(out: &mut String, text: &str, start: u32, end: u32) {
     out.push('}');
 }
 
+enum Event {
+    Client(String),
+    ClientClosed,
+    ExamplesDone(ExampleDone),
+}
+
+struct ExampleJob {
+    path: PathBuf,
+    generation: u64,
+    own_text: String,
+    base_by_file: BTreeMap<PathBuf, Vec<String>>,
+    analysis: Arc<Analysis>,
+}
+
+struct ExampleDone {
+    path: PathBuf,
+    generation: u64,
+    own_text: String,
+    base_by_file: BTreeMap<PathBuf, Vec<String>>,
+    failures: Vec<(Span, String)>,
+}
+
+fn format_diagnostic_item(text: &str, span: (u32, u32), code: &str, message: &str) -> String {
+    let mut item = String::from("{\"range\":");
+    push_range(&mut item, text, span.0, span.1);
+    item.push_str(",\"severity\":1,\"source\":\"mo\",\"code\":");
+    push_json_string(&mut item, code);
+    item.push_str(",\"message\":");
+    push_json_string(&mut item, message);
+    item.push('}');
+    item
+}
+
+fn has_examples_in_file(analysis: &Analysis, path: &Path) -> bool {
+    let (Some(program), Some(file)) = (
+        analysis.program.as_ref(),
+        file_index(&analysis.sources, path),
+    ) else {
+        return false;
+    };
+    program.modules.modules.iter().any(|module| {
+        if module.library || module.file != file {
+            return false;
+        }
+        let tree = &module.syntax.tree;
+        (0..tree.node_count()).any(|id| {
+            tree.node(mo_syntax::NodeId(id as u32)).kind == mo_syntax::SyntaxKind::Examples
+        })
+    })
+}
+
 struct Server<'a> {
     library: Option<&'a [u8]>,
     output: &'a mut dyn Write,
@@ -119,7 +169,9 @@ struct Server<'a> {
     dirty: BTreeSet<PathBuf>,
     published: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     workspace: WorkspaceCache,
-    cache: BTreeMap<PathBuf, Analysis>,
+    cache: BTreeMap<PathBuf, Arc<Analysis>>,
+    generations: Arc<Mutex<BTreeMap<PathBuf, u64>>>,
+    example_tx: mpsc::Sender<ExampleJob>,
 }
 
 impl Server<'_> {
@@ -130,6 +182,23 @@ impl Server<'_> {
             message.len()
         );
         let _ = self.output.flush();
+    }
+
+    fn bump_generation(&self, path: &Path) -> u64 {
+        let Ok(mut map) = self.generations.lock() else {
+            return 0;
+        };
+        let entry = map.entry(path.to_path_buf()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    fn current_generation(&self, path: &Path) -> u64 {
+        self.generations
+            .lock()
+            .ok()
+            .and_then(|map| map.get(path).copied())
+            .unwrap_or(0)
     }
 
     fn ensure_analysis(&mut self, path: &Path) {
@@ -149,63 +218,28 @@ impl Server<'_> {
                 self.library,
                 &overlay,
             );
-            self.cache.insert(path.to_path_buf(), analysis);
+            self.cache.insert(path.to_path_buf(), Arc::new(analysis));
         }
     }
 
     fn invalidate(&mut self, path: &Path) {
+        let mut bumped = Vec::new();
         self.cache.retain(|owner, analysis| {
             let affected = owner == path || file_index(&analysis.sources, path).is_some();
-            if affected && self.docs.contains_key(owner) {
-                self.dirty.insert(owner.clone());
+            if affected {
+                bumped.push(owner.clone());
+                if self.docs.contains_key(owner) {
+                    self.dirty.insert(owner.clone());
+                }
             }
             !affected
         });
+        for owner in bumped {
+            self.bump_generation(&owner);
+        }
     }
 
-    fn publish(&mut self, path: &Path) {
-        self.ensure_analysis(path);
-        let Some(analysis) = self.cache.get(path) else {
-            return;
-        };
-        let mut by_file: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
-        by_file.insert(path.to_path_buf(), Vec::new());
-        let own_text = self.docs.get(path).cloned().unwrap_or_default();
-        let mut add = |target: PathBuf, text: &str, span: (u32, u32), code: &str, message: &str| {
-            let mut item = String::from("{\"range\":");
-            push_range(&mut item, text, span.0, span.1);
-            item.push_str(",\"severity\":1,\"source\":\"mo\",\"code\":");
-            push_json_string(&mut item, code);
-            item.push_str(",\"message\":");
-            push_json_string(&mut item, message);
-            item.push('}');
-            by_file.entry(target).or_default().push(item);
-        };
-        for diagnostic in analysis.diags.items() {
-            let mut message = diagnostic.message.to_string();
-            if let Some(label) = &diagnostic.primary.text {
-                message.push_str(&format!(": {label}"));
-            }
-            if let Some(reason) = &diagnostic.reason {
-                message.push_str(&format!("\n{reason}"));
-            }
-            let span = diagnostic.primary.span;
-            let code = diagnostic.code.to_string();
-            match file_text(analysis, span.file) {
-                Some((file, _)) if file != path && self.docs.contains_key(&file) => {}
-                Some((file, text)) => add(file, &text, (span.start, span.end), &code, &message),
-                None => add(path.to_path_buf(), &own_text, (0, 0), &code, &message),
-            }
-        }
-        for (span, message) in example_failures(analysis, path) {
-            add(
-                path.to_path_buf(),
-                &own_text,
-                (span.start, span.end),
-                "example",
-                &message,
-            );
-        }
+    fn emit_diagnostics(&mut self, path: &Path, mut by_file: BTreeMap<PathBuf, Vec<String>>) {
         let stale: Vec<PathBuf> = self
             .published
             .get(path)
@@ -227,6 +261,75 @@ impl Server<'_> {
             message.push_str(&format!(",\"diagnostics\":[{}]}}}}", items.join(",")));
             self.send(&message);
         }
+    }
+
+    fn publish(&mut self, path: &Path) {
+        self.ensure_analysis(path);
+        let Some(analysis) = self.cache.get(path).cloned() else {
+            return;
+        };
+        let mut by_file: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+        by_file.insert(path.to_path_buf(), Vec::new());
+        let own_text = self.docs.get(path).cloned().unwrap_or_default();
+        for diagnostic in analysis.diags.items() {
+            let mut message = diagnostic.message.to_string();
+            if let Some(label) = &diagnostic.primary.text {
+                message.push_str(&format!(": {label}"));
+            }
+            if let Some(reason) = &diagnostic.reason {
+                message.push_str(&format!("\n{reason}"));
+            }
+            let span = diagnostic.primary.span;
+            let code = diagnostic.code.to_string();
+            match file_text(&analysis, span.file) {
+                Some((file, _)) if file != path && self.docs.contains_key(&file) => {}
+                Some((file, text)) => {
+                    let item =
+                        format_diagnostic_item(&text, (span.start, span.end), &code, &message);
+                    by_file.entry(file).or_default().push(item);
+                }
+                None => {
+                    let item = format_diagnostic_item(&own_text, (0, 0), &code, &message);
+                    by_file.entry(path.to_path_buf()).or_default().push(item);
+                }
+            }
+        }
+        if !analysis.diags.has_any() && has_examples_in_file(&analysis, path) {
+            let generation = self.bump_generation(path);
+            let job = ExampleJob {
+                path: path.to_path_buf(),
+                generation,
+                own_text,
+                base_by_file: by_file,
+                analysis,
+            };
+            match self.example_tx.send(job) {
+                Ok(()) => return,
+                Err(err) => {
+                    self.emit_diagnostics(path, err.0.base_by_file);
+                    return;
+                }
+            }
+        }
+        self.emit_diagnostics(path, by_file);
+    }
+
+    fn finish_examples(&mut self, mut done: ExampleDone) {
+        if !self.docs.contains_key(&done.path)
+            || self.current_generation(&done.path) != done.generation
+        {
+            return;
+        }
+        let items = done.base_by_file.entry(done.path.clone()).or_default();
+        for (span, message) in done.failures {
+            items.push(format_diagnostic_item(
+                &done.own_text,
+                (span.start, span.end),
+                "example",
+                &message,
+            ));
+        }
+        self.emit_diagnostics(&done.path, done.base_by_file);
     }
 
     fn refresh(&mut self) {
@@ -468,7 +571,7 @@ impl Server<'_> {
         let Some(text) = self.docs.get(path) else {
             return "null".to_string();
         };
-        match format_text(text) {
+        match crate::format::format_source_str(text) {
             Some(formatted) if formatted != *text => {
                 let mut out = String::from("[{\"range\":");
                 push_range(&mut out, text, 0, text.len() as u32);
@@ -509,10 +612,15 @@ impl Server<'_> {
                 if let Some(text) = text {
                     self.docs.insert(path.clone(), text);
                     if method == "textDocument/didOpen" {
+                        let cached: Vec<PathBuf> = self.cache.keys().cloned().collect();
                         self.cache.clear();
+                        for owner in cached {
+                            self.bump_generation(&owner);
+                        }
                         self.dirty.extend(self.docs.keys().cloned());
                     } else {
                         self.invalidate(&path);
+                        self.bump_generation(&path);
                         self.dirty.insert(path);
                     }
                 }
@@ -525,6 +633,7 @@ impl Server<'_> {
             }
             ("textDocument/didClose", Some(path)) => {
                 self.docs.remove(&path);
+                self.bump_generation(&path);
                 self.invalidate(&path);
                 for file in self.published.remove(&path).unwrap_or_default() {
                     let mut clear = String::from(
@@ -586,23 +695,6 @@ fn location(analysis: &Analysis, span: Span) -> Option<String> {
     push_range(&mut out, &text, span.start, span.end);
     out.push('}');
     Some(out)
-}
-
-fn format_text(text: &str) -> Option<String> {
-    let mut child = Process::new(std::env::current_exe().ok()?)
-        .args(["format", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdin = child.stdin.take()?;
-    let input = text.to_string();
-    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
-    let mut formatted = String::new();
-    child.stdout.take()?.read_to_string(&mut formatted).ok()?;
-    let _ = writer.join();
-    child.wait().ok()?.success().then_some(formatted)
 }
 
 fn example_failures(analysis: &Analysis, path: &Path) -> Vec<(Span, String)> {
@@ -671,16 +763,55 @@ fn example_failures(analysis: &Analysis, path: &Path) -> Vec<(Span, String)> {
 }
 
 pub fn run_lsp(cli: &Cli, output: &mut dyn Write, _errors: &mut dyn Write) -> i32 {
-    let (sender, receiver) = mpsc::channel::<String>();
+    let (event_tx, event_rx) = mpsc::channel::<Event>();
+    let client_tx = event_tx.clone();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
         while let Some(message) = read_message(&mut reader) {
-            if sender.send(message).is_err() {
+            if client_tx.send(Event::Client(message)).is_err() {
                 break;
             }
         }
+        let _ = client_tx.send(Event::ClientClosed);
     });
+    let generations = Arc::new(Mutex::new(BTreeMap::<PathBuf, u64>::new()));
+    let (example_tx, example_rx) = mpsc::channel::<ExampleJob>();
+    let worker_gens = Arc::clone(&generations);
+    let worker_tx = event_tx;
+    let _ = std::thread::Builder::new()
+        .name("mo-lsp-examples".to_string())
+        .spawn(move || {
+            while let Ok(job) = example_rx.recv() {
+                let is_current = || {
+                    worker_gens
+                        .lock()
+                        .ok()
+                        .and_then(|map| map.get(&job.path).copied())
+                        .unwrap_or(0)
+                        == job.generation
+                };
+                if !is_current() {
+                    continue;
+                }
+                let failures = example_failures(&job.analysis, &job.path);
+                if !is_current() {
+                    continue;
+                }
+                if worker_tx
+                    .send(Event::ExamplesDone(ExampleDone {
+                        path: job.path,
+                        generation: job.generation,
+                        own_text: job.own_text,
+                        base_by_file: job.base_by_file,
+                        failures,
+                    }))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
     let mut server = Server {
         library: cli.library.as_deref(),
         output,
@@ -689,14 +820,22 @@ pub fn run_lsp(cli: &Cli, output: &mut dyn Write, _errors: &mut dyn Write) -> i3
         published: BTreeMap::new(),
         workspace: WorkspaceCache::default(),
         cache: BTreeMap::new(),
+        generations,
+        example_tx,
     };
     let mut shut_down = false;
-    while let Ok(first) = receiver.recv() {
+    while let Ok(first) = event_rx.recv() {
         let mut batch = vec![first];
-        batch.extend(receiver.try_iter());
-        for message in batch {
-            if let Some(status) = server.handle(&message, &mut shut_down) {
-                return status;
+        batch.extend(event_rx.try_iter());
+        for event in batch {
+            match event {
+                Event::Client(message) => {
+                    if let Some(status) = server.handle(&message, &mut shut_down) {
+                        return status;
+                    }
+                }
+                Event::ExamplesDone(done) => server.finish_examples(done),
+                Event::ClientClosed => return 1,
             }
         }
         server.refresh();
