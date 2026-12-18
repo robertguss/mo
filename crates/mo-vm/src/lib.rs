@@ -231,6 +231,36 @@ pub fn default_scheduler_workers() -> usize {
         .clamp(1, max_workers)
 }
 
+#[derive(Clone)]
+pub struct SharedNativeCode {
+    program_checksum: u64,
+    header_checksum: u64,
+    function_count: usize,
+    #[cfg(feature = "jit")]
+    native: jit_runtime::NativeCode,
+}
+
+impl SharedNativeCode {
+    #[must_use]
+    pub fn matches_file(&self, file: &VerifiedBytecode) -> bool {
+        self.program_checksum == file.program_checksum
+            && self.header_checksum == file.header.checksum
+            && self.function_count == file.functions.len()
+    }
+
+    #[must_use]
+    pub fn ptr_id(&self) -> usize {
+        #[cfg(feature = "jit")]
+        {
+            Arc::as_ptr(&self.native) as usize
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            0
+        }
+    }
+}
+
 pub struct Image {
     engine: Engine,
     #[cfg(feature = "jit")]
@@ -506,8 +536,36 @@ impl Image {
         self.engine
     }
 
+    #[must_use]
+    pub fn shared_native_code(&self) -> SharedNativeCode {
+        SharedNativeCode {
+            program_checksum: self.file.program_checksum,
+            header_checksum: self.file.header.checksum,
+            function_count: self.file.functions.len(),
+            #[cfg(feature = "jit")]
+            native: Arc::clone(&self.native),
+        }
+    }
+
+    pub fn attach_shared_native(&mut self, shared: &SharedNativeCode) -> bool {
+        if !shared.matches_file(&self.file) {
+            return false;
+        }
+        #[cfg(feature = "jit")]
+        {
+            self.native = Arc::clone(&shared.native);
+        }
+        true
+    }
+
     pub fn set_engine(&mut self, engine: Engine) -> Result<(), EngineError> {
         self.prepare_engine(engine)?;
+        self.engine = engine;
+        Ok(())
+    }
+
+    pub fn set_engine_eager(&mut self, engine: Engine) -> Result<(), EngineError> {
+        self.prepare_engine_eager(engine)?;
         self.engine = engine;
         Ok(())
     }
@@ -519,7 +577,21 @@ impl Image {
         #[cfg(feature = "jit")]
         if engine == Engine::Jit {
             self.native
-                .get_or_init(|| jit_runtime::compile(&self.file))
+                .get_or_init(|| jit_runtime::compile_lazy(&self.file))
+                .as_ref()
+                .map_err(|error| EngineError::Compile(Arc::clone(error)))?;
+        }
+        Ok(())
+    }
+
+    fn prepare_engine_eager(&self, engine: Engine) -> Result<(), EngineError> {
+        if !engine.is_available() {
+            return Err(EngineError::Unavailable);
+        }
+        #[cfg(feature = "jit")]
+        if engine == Engine::Jit {
+            self.native
+                .get_or_init(|| jit_runtime::compile_eager(&self.file))
                 .as_ref()
                 .map_err(|error| EngineError::Compile(Arc::clone(error)))?;
         }
@@ -869,6 +941,12 @@ impl<'a> Process<'a> {
 
     pub fn set_engine(&mut self, engine: Engine) -> Result<(), EngineError> {
         self.image.prepare_engine(engine)?;
+        self.engine = engine;
+        Ok(())
+    }
+
+    pub fn set_engine_eager(&mut self, engine: Engine) -> Result<(), EngineError> {
+        self.image.prepare_engine_eager(engine)?;
         self.engine = engine;
         Ok(())
     }
@@ -3316,7 +3394,7 @@ mod tests {
         let mut jit = mo_jit::host_supports_jit().then(|| {
             let mut native =
                 Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
-            native.set_engine(Engine::Jit).unwrap();
+            native.set_engine_eager(Engine::Jit).unwrap();
             assert!(image.native_for(Engine::Jit).unwrap().can_enter(0));
             native
         });
@@ -3598,7 +3676,7 @@ mod tests {
 
     #[cfg(feature = "jit")]
     fn native_tail_with_preemption(image: &Image, limits: Limits) -> (i64, u64) {
-        image.prepare_engine(Engine::Jit).unwrap();
+        image.prepare_engine_eager(Engine::Jit).unwrap();
         let jit = image.native_for(Engine::Jit).unwrap();
         let mut host = HostContext::stdio(Vec::new(), Vec::new());
         let mut stack_bytes = frame_size_bytes(image.file.functions[0].register_types.len());

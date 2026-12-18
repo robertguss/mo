@@ -68,6 +68,9 @@ pub trait UpgradeSync: Send + Sync {
     fn begin_quiesce(&self, force_purge: bool) -> Result<(), String>;
     fn poll_quiesce(&self) -> Option<Result<(), String>>;
     fn prepare_activation(&self) -> Result<(), String>;
+    fn pending_shared_native(&self) -> Option<mo_vm::SharedNativeCode> {
+        None
+    }
     fn commit(&self) -> Result<(), String>;
     fn poll_commit(&self) -> Option<Result<(), String>> {
         Some(Ok(()))
@@ -249,6 +252,15 @@ impl ProtocolServer {
         })
     }
 
+    #[must_use]
+    pub fn native_ptr_id(&self) -> usize {
+        self.service.image.shared_native_code().ptr_id()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "peer upgrade staging forwards coordinator bundle, context, migration, library, digest, and shared native handle"
+    )]
     pub fn stage_peer_upgrade(
         &mut self,
         bundle: &[u8],
@@ -257,6 +269,7 @@ impl ProtocolServer {
         migration: Option<&str>,
         library: Option<&std::path::Path>,
         build_digest: [u8; 32],
+        shared_native: Option<&mo_vm::SharedNativeCode>,
     ) -> Result<(), String> {
         self.staged_peer_upgrade = None;
         let active = self
@@ -321,7 +334,7 @@ impl ProtocolServer {
             Ok((img, mig.map(str::to_string), rep))
         };
 
-        let (cand_img, chosen_mig, mut report) = match migration {
+        let (mut cand_img, chosen_mig, mut report) = match migration {
             None => try_compile(None)?,
             Some(m) => match try_compile(None) {
                 Ok(ok) => ok,
@@ -379,6 +392,9 @@ impl ProtocolServer {
         };
         let cand_prog = cand_img.program.clone();
         let cand_digest = sha256_bytes(bundle);
+        if let Some(shared) = shared_native {
+            cand_img.image.attach_shared_native(shared);
+        }
         let prepared = self
             .service
             .prepare_swap(
@@ -2057,7 +2073,7 @@ impl ProtocolServer {
             Err((code, class, msg)) => {
                 report.refuse(code, class, msg);
             }
-            Ok(cand_img) => {
+            Ok(mut cand_img) => {
                 let Some(active) = active_prog else {
                     report.refuse(
                         ErrorCode::UpgradeSourceMismatch as u16,
@@ -2189,6 +2205,12 @@ impl ProtocolServer {
                                 report_json,
                             };
 
+                            if let Some(shared) = upgrade_sync
+                                .as_ref()
+                                .and_then(|sync| sync.pending_shared_native())
+                            {
+                                cand_img.image.attach_shared_native(&shared);
+                            }
                             match self.service.prepare_swap(
                                 cand_img.image,
                                 cand_img.service,

@@ -16,8 +16,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 
 ## Current Position
 
-- **Active Phase:** Phase 2 — Architectural Subtraction `[GATE]` (PR 2.1 `#495`, PR 2.2 `#496`, PR 2.3 `#497` merged; PR 2.4 / Roadmap 2.3 + Phase 2 Exit Gate ready for review)
-- **Next Required Action:** Review and merge PR 2.4 (completing Phase 2), then run `/plan phase 3` for Phase 3 (Honest JIT Tiering, Stdlib Performance & Verification Quality).
+- **Active Phase:** Phase 3 — Honest JIT Tiering, Stdlib Performance & Verification Quality (Phase 2 merged `#495`–`#498`; Phase 3 plan & Governance Gates `#2`/`#3` approved; PR 3.1 / Roadmap 3.1 ready for review)
+- **Next Required Action:** Review and merge PR 3.1 (tiered/shared Cranelift JIT & bounded RSS), then proceed to PR 3.2 (Roadmap 3.2 — stdlib hot paths, `lib/web.mo` split & Brick bar).
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -34,8 +34,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 | **Phases 1–6 & 7.1** | Core compiler, BEAM processes, `HttpServer`, stdlib, verification CLI, JIT | Done (in git) |
 | **Phase 0** | Security, Soundness & Truth Stop-Bleed | Done (`#488`–`#491`) |
 | **Phase 1** | Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps | Done (`#492`–`#494`) |
-| **Phase 2** | Architectural Subtraction (~25k+ LOC of duplicate/dead layers) | Done (PR 2.4 in review) |
-| **Phase 3** | Honest JIT Tiering, Stdlib Performance & Verification Quality | Pending |
+| **Phase 2** | Architectural Subtraction (~25k+ LOC of duplicate/dead layers) | Done (`#495`–`#498`) |
+| **Phase 3** | Honest JIT Tiering, Stdlib Performance & Verification Quality | Active |
 | **Phase 4** | Dogfood DX Hardening (`7.2`–`7.3`) & Pre-1.0 Re-evaluation | Pending |
 
 ---
@@ -202,12 +202,16 @@ Delete duplicated layers, surviving C-port fossils, and unnecessary maintenance 
 
 Fix real-world performance cliffs, stdlib algorithmic bugs, and shallow verification heuristics.
 
-- [ ] **3.1 Tiered/Shared Cranelift JIT & Bounded RSS (`DF-010`)**
-  - Share `NativeCode` across HTTP scheduler and all durable actors (`1` compile per startup/`mo push`,
-    not `1 + N_actors`); drop `JITModule` metadata after finalization via custom
-    `JITMemoryProvider`; replace eager load-time full-opt Cranelift compilation with lazy/tiered
-    hot-function compilation (cutting ~20-module cold start from `~4.8s` to `< 1s` and keeping
-    CLI `--help` at VM speed); add direct unit tests in `crates/mo-jit`.
+- [x] **3.1 Tiered/Shared Cranelift JIT & Bounded RSS (`DF-010`)**
+  - Shared `NativeCode` (`SharedNativeCode` guarded by bytecode identity checksum) across HTTP
+    scheduler and all durable actors on startup and every `mo push` (`1` instance, not
+    `1 + N_actors`); dropped short-lived `JITModule` metadata immediately after
+    `finalize_definitions()` via `SharedMemoryHandle` (`JITMemoryProvider`) in `trampoline.rs`;
+    replaced eager load-time compilation with lock-free lazy per-function compilation + loop-backedge
+    OSR (`MO_LIMIT_JIT_CALL_THRESHOLD = 32`, `MO_LIMIT_JIT_LOOP_THRESHOLD = 64`, cold code in
+    `run_loop_fast`, cross-batch `Linkage::Import` native calls, eager API retained for `mo-fe`
+    differential checks); added direct `mo-jit` unit tests, lazy+OSR parity tests, shared-handle
+    tests, and a 10-push JIT RSS soak test.
 - [ ] **3.2 Stdlib Hot-Path, Splitting & Brick Bar (`DF-004`)**
   - Rewrite `lib/url.mo` and `lib/web.mo` (`escape_html`, pre-split routes, `Crypto.sha256` ETags,
     `Map`-indexed `PubSub`) off O(n²) loops; delete `lib/http-server.mo`'s duplicate UTF-8

@@ -120,7 +120,7 @@ fn run(
     bits: fn(Value) -> u64,
 ) -> TestResult<(Result<u64, String>, u64)> {
     let mut process = Process::new(image, limits, HostContext::stdio(Vec::new(), Vec::new()));
-    process.set_engine(engine)?;
+    process.set_engine_eager(engine)?;
     let (outcome, steps) = process.call_with_budget(0, args, work);
     let value = match outcome {
         Outcome::Returned(value) => Ok(bits(value)),
@@ -937,7 +937,7 @@ fn jit_helper_panic_unwinds_cleanly_without_abort() -> TestResult<()> {
         Vec::new(),
     );
     let mut process = Process::new(&image, limits, host);
-    process.set_engine(Engine::Jit)?;
+    process.set_engine_eager(Engine::Jit)?;
 
     let caught = catch_unwind(AssertUnwindSafe(|| process.call_main_counted(0, Some(100))));
     let Err(payload) = caught else {
@@ -949,5 +949,183 @@ fn jit_helper_panic_unwinds_cleanly_without_abort() -> TestResult<()> {
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("");
     assert_eq!(message, "host writer boom");
+    Ok(())
+}
+
+#[test]
+fn lazy_tiering_and_loop_osr_match_vm_exactly() -> TestResult<()> {
+    if !mo_jit::host_supports_jit() {
+        return Ok(());
+    }
+    let int_ty = TypeDef {
+        kind: TypeKind::Int,
+        parameters: Vec::new(),
+        result: NO_INDEX,
+        function: NO_INDEX,
+        capability: None,
+        name_idx: None,
+        name: None,
+        fields: Vec::new(),
+        cases: Vec::new(),
+        is_reference: false,
+        has_fields: false,
+    };
+    let bool_ty = TypeDef {
+        kind: TypeKind::Bool,
+        parameters: Vec::new(),
+        result: NO_INDEX,
+        function: NO_INDEX,
+        capability: None,
+        name_idx: None,
+        name: None,
+        fields: Vec::new(),
+        cases: Vec::new(),
+        is_reference: false,
+        has_fields: false,
+    };
+    let types = TypeTable::finish(vec![int_ty, bool_ty], Vec::new())?;
+    let param = ParameterDef {
+        ty: 0,
+        ownership: ParamOwnership::Owned,
+    };
+    let helper_fn = FunctionDef {
+        name: 1,
+        module: 0,
+        kind: FunctionKind::Function,
+        spec_code: false,
+        parameters: vec![param; 2],
+        result_type: 0,
+        capture_types: Vec::new(),
+        register_types: vec![0, 0, 0],
+        code: [op(Opcode::AddInt, 0, &[2, 0, 1]), op(Opcode::Ret, 0, &[2])].concat(),
+    };
+    let loop_head = 9u32;
+    let body_pc = 17u32;
+    let exit_pc = 30u32;
+    let osr_loop_fn = FunctionDef {
+        name: 2,
+        module: 0,
+        kind: FunctionKind::Function,
+        spec_code: false,
+        parameters: vec![param],
+        result_type: 0,
+        capture_types: Vec::new(),
+        register_types: vec![0, 0, 0, 1, 0],
+        code: [
+            op(Opcode::Const, 0, &[1, 0]),
+            op(Opcode::Const, 0, &[2, 0]),
+            op(Opcode::Const, 0, &[4, 1]),
+            op(Opcode::LtInt, 0, &[3, 1, 0]),
+            op(Opcode::Branch, 0, &[3, body_pc, exit_pc]),
+            op(Opcode::Clear, 0, &[3]),
+            op(Opcode::Call, 2, &[2, 0, 2, 1]),
+            op(Opcode::AddInt, 0, &[1, 1, 4]),
+            op(Opcode::Jump, 0, &[loop_head]),
+            op(Opcode::Ret, 0, &[2]),
+        ]
+        .concat(),
+    };
+    let cold_fn = FunctionDef {
+        name: 3,
+        module: 0,
+        kind: FunctionKind::Function,
+        spec_code: false,
+        parameters: vec![param],
+        result_type: 0,
+        capture_types: Vec::new(),
+        register_types: vec![0, 0],
+        code: [op(Opcode::AddInt, 0, &[1, 0, 0]), op(Opcode::Ret, 0, &[1])].concat(),
+    };
+    let debug = DebugEntry {
+        spans: Vec::new(),
+        names: Vec::new(),
+        text: NO_INDEX,
+        file: NO_INDEX,
+        start: 0,
+        end: 0,
+        subject: NO_INDEX,
+        expectation: AnchorExpectation::NotAnchor,
+        lines: Vec::new(),
+    };
+    let raw = BytecodeFile {
+        header: Header {
+            magic: BYTECODE_MAGIC,
+            major: BYTECODE_MAJOR,
+            minor: BYTECODE_MINOR,
+            flags: BYTECODE_FLAGS_NONE,
+            checksum: 0,
+        },
+        program_checksum: 0,
+        strings: vec![
+            "Main".into(),
+            "Main.add_helper".into(),
+            "Main.sum_loop".into(),
+            "Main.cold_double".into(),
+        ],
+        types,
+        constants: vec![
+            ConstantDef {
+                ty: 0,
+                value: ConstantValue::Immediate64(0i64.to_le_bytes()),
+            },
+            ConstantDef {
+                ty: 0,
+                value: ConstantValue::Immediate64(1i64.to_le_bytes()),
+            },
+        ],
+        globals: Vec::new(),
+        init: Vec::new(),
+        functions: vec![helper_fn, osr_loop_fn, cold_fn],
+        code_offsets: Vec::new(),
+        modules: vec![ModuleDef {
+            name: 0,
+            capability_mask: 0,
+            types: Vec::new(),
+            functions: vec![0, 1, 2],
+            globals: Vec::new(),
+        }],
+        files: Vec::new(),
+        debug: vec![debug; 3],
+        services: Vec::new(),
+    };
+    let file = mo_bytecode::verify_file(&raw)?;
+    let limits = Limits::default();
+    let vm_image = Image::init(file.clone(), limits).map_err(|e| e.1.reason)?;
+    let mut vm_proc = Process::new(
+        &vm_image,
+        limits,
+        HostContext::stdio(Vec::new(), Vec::new()),
+    );
+    let (vm_out, vm_steps) = vm_proc.call_with_budget(1, vec![Value::Int(200)], 100_000);
+    let (vm_cold_out, vm_cold_steps) = vm_proc.call_with_budget(2, vec![Value::Int(21)], 100_000);
+
+    let mut jit_image = Image::init(file, limits).map_err(|e| e.1.reason)?;
+    jit_image.set_engine(Engine::Jit)?;
+    let mut jit_proc = Process::new(
+        &jit_image,
+        limits,
+        HostContext::stdio(Vec::new(), Vec::new()),
+    );
+    jit_proc.set_engine(Engine::Jit)?;
+    let (jit_out, jit_steps) = jit_proc.call_with_budget(1, vec![Value::Int(200)], 100_000);
+    let (jit_cold_out, jit_cold_steps) =
+        jit_proc.call_with_budget(2, vec![Value::Int(21)], 100_000);
+
+    assert_eq!(vm_steps, jit_steps);
+    assert_eq!(vm_cold_steps, jit_cold_steps);
+    match (vm_out, jit_out) {
+        (Outcome::Returned(a), Outcome::Returned(b)) => {
+            assert_eq!(a.as_int(), 19_900);
+            assert_eq!(a.as_int(), b.as_int());
+        }
+        _ => return Err("unexpected sum_loop outcomes".into()),
+    }
+    match (vm_cold_out, jit_cold_out) {
+        (Outcome::Returned(a), Outcome::Returned(b)) => {
+            assert_eq!(a.as_int(), 42);
+            assert_eq!(a.as_int(), b.as_int());
+        }
+        _ => return Err("unexpected cold_double outcomes".into()),
+    }
     Ok(())
 }

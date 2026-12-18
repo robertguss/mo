@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 use mo_bytecode::CaseShape;
+#[cfg(feature = "jit")]
+use mo_def::limits::MO_LIMIT_PROCESS_REDUCTIONS;
 use mo_heap::hash::inline_payload_to_value;
 use mo_heap::{HeapObj, InlinePayload, Value};
 
@@ -549,9 +551,27 @@ impl ExecCtx<'_, '_, '_> {
     }
 
     pub(crate) fn run_loop_fast(&mut self) -> StepOutcome {
+        let mut jit_handoff = false;
+        self.run_fast_inner::<false>(&mut jit_handoff)
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn run_fast_for_jit(&mut self) -> Option<StepOutcome> {
+        let mut jit_handoff = false;
+        let out = self.run_fast_inner::<true>(&mut jit_handoff);
+        if jit_handoff { None } else { Some(out) }
+    }
+
+    fn run_fast_inner<const WITH_JIT: bool>(&mut self, jit_handoff: &mut bool) -> StepOutcome {
         let mut start_steps = self.steps_done;
         let mut steps = start_steps;
         let mut remaining = self.fast_slice_budget();
+        let mut keep_running_capped = false;
+        #[cfg(feature = "jit")]
+        if WITH_JIT && self.keep_running.is_some() && remaining > MO_LIMIT_PROCESS_REDUCTIONS {
+            remaining = MO_LIMIT_PROCESS_REDUCTIONS;
+            keep_running_capped = true;
+        }
         let mut fn_cache: [(u32, Option<&DecodedFunction>); 4] = [(u32::MAX, None); 4];
 
         let (mut program, mut base, mut top_end, mut ip): (&DecodedFunction, usize, usize, usize) = {
@@ -561,6 +581,22 @@ impl ExecCtx<'_, '_, '_> {
             let ip = prog.by_pc[f.pc as usize] as usize;
             (prog, f.base, f.base + f.reg_count, ip)
         };
+
+        macro_rules! jump_to {
+            ($target:expr) => {{
+                let next_ip: usize = $target;
+                #[cfg(feature = "jit")]
+                if WITH_JIT && next_ip <= ip {
+                    let cur_fn = self.cur_frame().function;
+                    if self.native.is_some_and(|jit| jit.record_backedge(cur_fn)) {
+                        self.sync_fast_state(start_steps, steps, program.pcs[next_ip], top_end);
+                        *jit_handoff = true;
+                        return StepOutcome::Yielded;
+                    }
+                }
+                ip = next_ip;
+            }};
+        }
 
         macro_rules! lookup_fn {
             ($fn_id:expr) => {{
@@ -584,9 +620,28 @@ impl ExecCtx<'_, '_, '_> {
                 if let Some(out) = self.step_one_slow() {
                     return out;
                 }
+                #[cfg(feature = "jit")]
+                if WITH_JIT {
+                    let f = self.cur_frame();
+                    if self.native.is_some_and(|jit| {
+                        jit.can_enter(f.function) || (f.pc == 0 && jit.record_call(f.function))
+                    }) {
+                        *jit_handoff = true;
+                        return StepOutcome::Yielded;
+                    }
+                }
                 start_steps = self.steps_done;
                 steps = start_steps;
                 remaining = self.fast_slice_budget();
+                keep_running_capped = false;
+                #[cfg(feature = "jit")]
+                if WITH_JIT
+                    && self.keep_running.is_some()
+                    && remaining > MO_LIMIT_PROCESS_REDUCTIONS
+                {
+                    remaining = MO_LIMIT_PROCESS_REDUCTIONS;
+                    keep_running_capped = true;
+                }
                 let f = self.cur_frame();
                 base = f.base;
                 top_end = f.base + f.reg_count;
@@ -599,6 +654,10 @@ impl ExecCtx<'_, '_, '_> {
         loop {
             if remaining == 0 {
                 self.sync_fast_state(start_steps, steps, program.pcs[ip], top_end);
+                if WITH_JIT && keep_running_capped {
+                    *jit_handoff = true;
+                    return StepOutcome::Yielded;
+                }
                 if self.work_remaining == Some(0) {
                     return StepOutcome::Done(ControlledOutcome::Cancelled);
                 }
@@ -786,7 +845,7 @@ impl ExecCtx<'_, '_, '_> {
                     let d = base + usize::from(dst);
                     regs[d] = Value::Bool(flag);
                     self.stack.states[d] = RegState::Value;
-                    ip = if flag { t_ip as usize } else { f_ip as usize };
+                    jump_to!(if flag { t_ip as usize } else { f_ip as usize });
                 }
                 FastOp::ConstAddInt {
                     c_dst,
@@ -976,7 +1035,7 @@ impl ExecCtx<'_, '_, '_> {
                         s1,
                         MoveKind::from_bits((flags >> 2) & 3),
                     );
-                    ip = target_ip as usize;
+                    jump_to!(target_ip as usize);
                 }
                 FastOp::MoveQuadJump {
                     extra_idx,
@@ -1027,7 +1086,7 @@ impl ExecCtx<'_, '_, '_> {
                         (w3 >> 16) as u16,
                         MoveKind::from_bits(((flags >> 10) & 3) as u8),
                     );
-                    ip = target_ip as usize;
+                    jump_to!(target_ip as usize);
                 }
                 FastOp::LoopStepJump {
                     extra_idx,
@@ -1098,7 +1157,7 @@ impl ExecCtx<'_, '_, '_> {
                         }
                         states[idx] = RegState::Undefined;
                     }
-                    ip = target_ip as usize;
+                    jump_to!(target_ip as usize);
                 }
                 FastOp::InitRunJump {
                     start,
@@ -1125,7 +1184,7 @@ impl ExecCtx<'_, '_, '_> {
                         };
                         states[d] = RegState::Value;
                     }
-                    ip = target_ip as usize;
+                    jump_to!(target_ip as usize);
                 }
                 FastOp::Clear { reg } => {
                     remaining -= 1;
@@ -1184,7 +1243,7 @@ impl ExecCtx<'_, '_, '_> {
                         }
                         states[idx] = RegState::Undefined;
                     }
-                    ip = target_ip as usize;
+                    jump_to!(target_ip as usize);
                 }
                 FastOp::Dup { dst, src, dst_ref } => {
                     remaining -= 1;
@@ -1278,13 +1337,13 @@ impl ExecCtx<'_, '_, '_> {
                 FastOp::Jump { target_ip } => {
                     remaining -= 1;
                     steps += 1;
-                    ip = target_ip as usize;
+                    jump_to!(target_ip as usize);
                 }
                 FastOp::Branch { cond, t_ip, f_ip } => {
                     remaining -= 1;
                     steps += 1;
                     let flag = self.stack.regs[base + usize::from(cond)].as_bool();
-                    ip = if flag { t_ip as usize } else { f_ip as usize };
+                    jump_to!(if flag { t_ip as usize } else { f_ip as usize });
                 }
                 FastOp::Switch {
                     scrut,
@@ -1295,7 +1354,7 @@ impl ExecCtx<'_, '_, '_> {
                     steps += 1;
                     let tag = self.stack.regs[base + usize::from(scrut)].as_tag() as usize;
                     debug_assert!(tag < usize::from(count));
-                    ip = program.extra[start as usize + tag] as usize;
+                    jump_to!(program.extra[start as usize + tag] as usize);
                 }
                 FastOp::CaseFieldInline { dst, src, kind } => {
                     remaining -= 1;
@@ -1453,6 +1512,12 @@ impl ExecCtx<'_, '_, '_> {
                     top_end = new_end;
                     ip = 0;
                     program = callee_prog;
+                    #[cfg(feature = "jit")]
+                    if WITH_JIT && self.native.is_some_and(|jit| jit.record_call(callee)) {
+                        self.sync_fast_state(start_steps, steps, 0, top_end);
+                        *jit_handoff = true;
+                        return StepOutcome::Yielded;
+                    }
                 }
                 FastOp::CallClosure {
                     dst,
@@ -1552,6 +1617,12 @@ impl ExecCtx<'_, '_, '_> {
                     top_end = new_end;
                     ip = 0;
                     program = callee_prog;
+                    #[cfg(feature = "jit")]
+                    if WITH_JIT && self.native.is_some_and(|jit| jit.record_call(callee)) {
+                        self.sync_fast_state(start_steps, steps, 0, top_end);
+                        *jit_handoff = true;
+                        return StepOutcome::Yielded;
+                    }
                 }
                 FastOp::Ret { reg, copy } => {
                     remaining -= 1;
@@ -1589,9 +1660,10 @@ impl ExecCtx<'_, '_, '_> {
                         return StepOutcome::Done(ControlledOutcome::Returned(ret_val));
                     }
                     let caller = self.cur_frame();
+                    let caller_fn = caller.function;
                     base = caller.base;
                     top_end = caller.base + caller.reg_count;
-                    program = lookup_fn!(caller.function);
+                    program = lookup_fn!(caller_fn);
                     let dst = done.destination as usize;
                     let d = base + dst;
                     self.stack.regs[d] = ret_val;
@@ -1605,6 +1677,12 @@ impl ExecCtx<'_, '_, '_> {
                     } else {
                         program.by_pc[done.resume_pc as usize] as usize
                     };
+                    #[cfg(feature = "jit")]
+                    if WITH_JIT && self.native.is_some_and(|jit| jit.can_enter(caller_fn)) {
+                        self.sync_fast_state(start_steps, steps, program.pcs[ip], top_end);
+                        *jit_handoff = true;
+                        return StepOutcome::Yielded;
+                    }
                 }
                 FastOp::PrimListAppend {
                     dst,

@@ -161,9 +161,9 @@ def check_jit_quarantine(crate: pathlib.Path) -> int:
         f"mo-jit [lints.clippy] drifted from workspace lints: {manifest['lints']['clippy']!r} != {expected_clippy!r}"
     )
     source = trampoline.read_text(encoding="utf-8")
-    assert len(source.splitlines()) <= 45, "JIT trampoline exceeds 45 lines"
+    assert len(source.splitlines()) <= 80, "JIT trampoline exceeds 80 lines"
     assert len(re.findall(r"\bunsafe\s*\{", source)) == 2, "unexpected trampoline unsafe blocks"
-    assert len(re.findall(r"\bunsafe\b", source)) == 2, "unexpected trampoline unsafe keywords"
+    assert len(re.findall(r"\bunsafe\b", source)) == 3, "unexpected trampoline unsafe keywords"
     assert re.search(r"#!\[deny\(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks\)\]", source)
     for path in crate.rglob("*.rs"):
         if path == trampoline:

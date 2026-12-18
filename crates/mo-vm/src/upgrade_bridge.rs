@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::{ActorBackend, Engine, Image, Limits};
+use crate::{ActorBackend, Engine, Image, Limits, SharedNativeCode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrainOutcome {
@@ -39,7 +39,8 @@ impl PreparedUpgrade {
         let file = load(wire)?;
         #[cfg(feature = "jit")]
         let native = if engine == Engine::Jit {
-            let compiled = crate::jit_runtime::compile(&file).map_err(|error| error.to_string())?;
+            let compiled =
+                crate::jit_runtime::compile_lazy(&file).map_err(|error| error.to_string())?;
             Arc::new(std::sync::OnceLock::from(Ok(compiled)))
         } else {
             Default::default()
@@ -49,6 +50,17 @@ impl PreparedUpgrade {
             #[cfg(feature = "jit")]
             native,
         })
+    }
+
+    #[must_use]
+    pub fn shared_native_code(&self) -> SharedNativeCode {
+        SharedNativeCode {
+            program_checksum: self.file.program_checksum,
+            header_checksum: self.file.header.checksum,
+            function_count: self.file.functions.len(),
+            #[cfg(feature = "jit")]
+            native: Arc::clone(&self.native),
+        }
     }
 }
 

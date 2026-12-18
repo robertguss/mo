@@ -91,6 +91,7 @@ pub struct ServeOptions<'a> {
 
 pub struct DurableBundleInput<'a> {
     pub engine: mo_vm::Engine,
+    pub shared_native: Option<&'a mo_vm::SharedNativeCode>,
     pub candidate: Option<(Vec<u8>, [u8; 32])>,
     pub initial_context: Option<&'a [u8]>,
     pub actor: Option<&'a str>,
@@ -108,6 +109,7 @@ pub struct DurableBundleInput<'a> {
 
 pub struct OwnedDurableBundleSpec {
     pub engine: mo_vm::Engine,
+    pub shared_native: Option<mo_vm::SharedNativeCode>,
     pub candidate: Option<(Vec<u8>, [u8; 32])>,
     pub initial_context: Option<Vec<u8>>,
     pub actor: Option<String>,
@@ -128,6 +130,7 @@ impl OwnedDurableBundleSpec {
     pub fn as_input(&self) -> DurableBundleInput<'_> {
         DurableBundleInput {
             engine: self.engine,
+            shared_native: self.shared_native.as_ref(),
             candidate: self.candidate.clone(),
             initial_context: self.initial_context.as_deref(),
             actor: self.actor.as_deref(),
@@ -868,6 +871,9 @@ pub fn open_or_upgrade_durable_service(
         svc
     };
 
+    if let Some(shared) = spec.shared_native {
+        service_loop.image.attach_shared_native(shared);
+    }
     if let Err(error) = service_loop.image.set_engine(spec.engine) {
         emit_diag(errors, ErrorCode::ToolServiceStart, &error.to_string());
         return Err(1);
@@ -973,6 +979,7 @@ pub fn run_serve_service(
     let opened = match open_or_upgrade_durable_service(
         &DurableBundleInput {
             engine: opts.engine,
+            shared_native: None,
             candidate: candidate_bundle,
             initial_context: None,
             actor: opts.actor,
