@@ -11,6 +11,7 @@ mo-core.workspace = true
 mo-def.workspace = true
 
 [dev-dependencies]
+mo-core = { workspace = true, features = ["codec-parse"] }
 mo-heap.workspace = true
 mo-host.workspace = true
 mo-vm.workspace = true

@@ -43,91 +43,6 @@ impl Drop for TempWorkspace {
     }
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (idx, b) in line.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match b {
-            b'\\' if in_quotes => escaped = true,
-            b'"' => in_quotes = !in_quotes,
-            b'#' if !in_quotes => return line[..idx].trim_end(),
-            _ => {}
-        }
-    }
-    line
-}
-
-fn parse_quoted(val: &str) -> Result<String, String> {
-    let bytes = val.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
-        return Err(format!("expected quoted string in recipe.toml, got {val}"));
-    }
-    let mut out = String::new();
-    let mut chars = val[1..val.len() - 1].chars();
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            return Err(format!("unescaped quote in recipe.toml string: {val}"));
-        }
-        if c == '\\' {
-            let esc = chars
-                .next()
-                .ok_or_else(|| "unterminated escape in recipe.toml".to_string())?;
-            match esc {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                _ => return Err(format!("unsupported escape '\\{esc}' in recipe.toml")),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    Ok(out)
-}
-
-fn parse_array(val: &str) -> Result<Vec<String>, String> {
-    let inner = val
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .ok_or_else(|| format!("expected list in recipe.toml, got {val}"))?
-        .trim();
-    if inner.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut items = Vec::new();
-    let mut start = 0usize;
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (idx, b) in inner.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match b {
-            b'\\' if in_quotes => escaped = true,
-            b'"' => in_quotes = !in_quotes,
-            b',' if !in_quotes => {
-                items.push(parse_quoted(inner[start..idx].trim())?);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    if in_quotes {
-        return Err("unterminated string in recipe.toml list".to_string());
-    }
-    let tail = inner[start..].trim();
-    if !tail.is_empty() {
-        items.push(parse_quoted(tail)?);
-    }
-    Ok(items)
-}
-
 fn load_recipe_manifest(raw_path: &Path) -> Result<RecipeManifest, String> {
     let meta = fs::symlink_metadata(raw_path)
         .map_err(|e| format!("cannot access recipe '{}': {e}", raw_path.display()))?;
@@ -168,11 +83,19 @@ fn load_recipe_manifest(raw_path: &Path) -> Result<RecipeManifest, String> {
     if raw_bytes.len() as u64 > MO_LIMIT_MANIFEST_SIZE {
         return Err("recipe.toml exceeds manifest size limit".to_string());
     }
-    let text = String::from_utf8(raw_bytes)
-        .map_err(|_| format!("'{}' is not valid UTF-8", manifest_path.display()))?;
+    let doc = mo_base::parse_toml_bytes(&raw_bytes).map_err(|e| match e {
+        mo_base::TomlError::ForbiddenExecKey(key) => {
+            format!("key '{key}' is forbidden in recipe.toml (Layer 0: zero build-time execution)")
+        }
+        mo_base::TomlError::InvalidUtf8 => {
+            format!("'{}' is not valid UTF-8", manifest_path.display())
+        }
+        mo_base::TomlError::KeyOutsideSection => {
+            "recipe.toml keys must appear under [recipe]".to_string()
+        }
+        other => format!("recipe.toml: {other}"),
+    })?;
 
-    let mut in_recipe = false;
-    let mut seen_keys = HashSet::new();
     let mut name = None;
     let mut summary = String::new();
     let mut module = None;
@@ -180,48 +103,63 @@ fn load_recipe_manifest(raw_path: &Path) -> Result<RecipeManifest, String> {
     let mut exports = Vec::new();
     let mut spec_file = "spec.mo".to_string();
 
-    for raw_line in text.lines() {
-        let line = strip_toml_comment(raw_line.trim()).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let sec = line[1..line.len() - 1].trim();
-            if sec == "recipe" {
-                if in_recipe {
-                    return Err("duplicate [recipe] section in recipe.toml".to_string());
-                }
-                in_recipe = true;
-                continue;
-            }
+    for section in &doc.sections {
+        if section.name != "recipe" {
             return Err(format!(
-                "unsupported section '[{sec}]' in recipe.toml (only [recipe] is permitted)"
+                "unsupported section '[{}]' in recipe.toml (only [recipe] is permitted)",
+                section.name
             ));
         }
-        if !in_recipe {
-            return Err("recipe.toml keys must appear under [recipe]".to_string());
-        }
-        let (key, val) = line
-            .split_once('=')
-            .ok_or_else(|| format!("malformed line in recipe.toml: {line}"))?;
-        let key = key.trim();
-        let val = val.trim();
-        if !seen_keys.insert(key.to_string()) {
-            return Err(format!("duplicate key '{key}' in recipe.toml"));
-        }
-        match key {
-            "name" => name = Some(parse_quoted(val)?),
-            "summary" => summary = parse_quoted(val)?,
-            "module" => module = Some(parse_quoted(val)?),
-            "allow" => allow = parse_array(val)?,
-            "exports" => exports = parse_array(val)?,
-            "spec" => spec_file = parse_quoted(val)?,
-            "build" | "hooks" | "scripts" | "postinstall" | "preinstall" | "macros" => {
-                return Err(format!(
-                    "key '{key}' is forbidden in recipe.toml (Layer 0: zero build-time execution)"
-                ));
+        for (key, val) in &section.entries {
+            match key.as_str() {
+                "name" => {
+                    name = Some(
+                        val.as_str()
+                            .ok_or_else(|| {
+                                "expected quoted string for 'name' in recipe.toml".to_string()
+                            })?
+                            .to_string(),
+                    );
+                }
+                "summary" => {
+                    summary = val
+                        .as_str()
+                        .ok_or_else(|| {
+                            "expected quoted string for 'summary' in recipe.toml".to_string()
+                        })?
+                        .to_string();
+                }
+                "module" => {
+                    module = Some(
+                        val.as_str()
+                            .ok_or_else(|| {
+                                "expected quoted string for 'module' in recipe.toml".to_string()
+                            })?
+                            .to_string(),
+                    );
+                }
+                "allow" => {
+                    allow = val
+                        .as_array()
+                        .ok_or_else(|| "expected list for 'allow' in recipe.toml".to_string())?
+                        .to_vec();
+                }
+                "exports" => {
+                    exports = val
+                        .as_array()
+                        .ok_or_else(|| "expected list for 'exports' in recipe.toml".to_string())?
+                        .to_vec();
+                }
+                "spec" => {
+                    spec_file = val
+                        .as_str()
+                        .ok_or_else(|| {
+                            "expected quoted string for 'spec' in recipe.toml".to_string()
+                        })?
+                        .to_string();
+                }
+                other => return Err(format!("unknown key '{other}' in recipe.toml")),
             }
-            other => return Err(format!("unknown key '{other}' in recipe.toml")),
         }
     }
 
@@ -376,7 +314,7 @@ fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 }
 
 pub fn run_recipe_check(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
-    let Some(recipe_raw) = cli.recipe.as_deref() else {
+    let Some(recipe_raw) = cli.test.recipe.as_deref() else {
         return fail_recipe_msg(cli, None, "missing --recipe PATH", output, errors);
     };
     let recipe_path = bytes_to_path(recipe_raw);

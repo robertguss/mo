@@ -10,7 +10,6 @@ use mo_def::MO_CORE_TEXT_VERSION;
 const ENTRY_PROGRAM: &str = r#"(Program () ((FunDecl "entry" () (int) (lit (int 1)) "Example" (function) 0)) () "entry" (noSource))"#;
 const REFUSED_PROGRAM: &str = r#"(Program () ((FunDecl "entry" () (tuple ((int))) (tuple ((lit (int 1)))) "Example" (function) 0)) () "entry" (noSource))"#;
 const WORLD: &str = "(World () () () () () () 0 (RandomState 0x0000000000000001 0x0000000000000001 0x0000000000000001 0x0000000000000001) () ())";
-const DIRTY_SOURCE: &str = "module Example\nfn result( ) : Int\n 1\nend\n";
 const FORMATTED_SOURCE: &str = "module Example\nfn result() : Int\n  1\nend\n";
 const INVALID_SOURCE: &str = "module Example\nfn\n";
 
@@ -70,74 +69,6 @@ fn core(payload: &str) -> String {
 }
 
 #[test]
-fn codegen_core_and_roundtrip_agree_on_files_stdin_and_disassembly() -> io::Result<()> {
-    let workspace = Workspace::new("bytecode")?;
-    let program = core(ENTRY_PROGRAM);
-    let run = core(&format!("(Run {ENTRY_PROGRAM} {WORLD} (entry ()) 0)"));
-    workspace.write("entry.core", &program)?;
-
-    let output = workspace.run(&["codegen-core", "entry.core", "-o", "-entry.bc"], 0)?;
-    assert!(output.stdout.is_empty() && output.stderr.is_empty());
-    let bytecode = workspace.read("-entry.bc")?;
-    assert!(bytecode.starts_with(b"MOBC"));
-
-    let output = workspace.invoke(
-        &["codegen-core", "--kind=run", "-", "--output", "-"],
-        0,
-        Some(&run),
-    )?;
-    assert_eq!(output.stdout, bytecode);
-    assert!(output.stderr.is_empty());
-    workspace.write("run.bc", &output.stdout)?;
-
-    let disassembly = workspace.run(&["codegen-core", "--disassemble", "entry.core"], 0)?;
-    let listing = String::from_utf8_lossy(&disassembly.stdout);
-    assert!(listing.contains("\"Example.entry\""), "{listing}");
-    assert!(listing.contains("ret r0"), "{listing}");
-    assert!(disassembly.stderr.is_empty());
-
-    let output = workspace.run(&["roundtrip-bc", "--", "-entry.bc"], 0)?;
-    assert_eq!(output.stdout, disassembly.stdout);
-    assert!(output.stderr.is_empty());
-    let output = workspace.run(&["roundtrip-bc", "--check", "--", "-entry.bc", "run.bc"], 0)?;
-    assert!(output.stdout.is_empty() && output.stderr.is_empty());
-
-    workspace.write("truncated.bc", &bytecode[..4])?;
-    let output = workspace.run(&["roundtrip-bc", "--check", "run.bc", "truncated.bc"], 1)?;
-    assert!(output.stdout.is_empty());
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        diagnostic.contains("truncated.bc: bytecode load failed:"),
-        "{diagnostic}"
-    );
-    Ok(())
-}
-
-#[test]
-fn codegen_core_failures_preserve_existing_output() -> io::Result<()> {
-    let workspace = Workspace::new("codegen-errors")?;
-    workspace.write("out.bc", b"previous output")?;
-    workspace.write("refused.core", core(REFUSED_PROGRAM))?;
-    let output = workspace.run(&["codegen-core", "refused.core", "-o", "out.bc"], 1)?;
-    assert!(output.stdout.is_empty());
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert!(diagnostic.contains("error E1201:"), "{diagnostic}");
-    assert!(
-        diagnostic.contains("Zero/one-element tuples"),
-        "{diagnostic}"
-    );
-    assert_eq!(workspace.read("out.bc")?, b"previous output");
-
-    let output = workspace.invoke(&["codegen-core", "-o", "out.bc"], 1, Some("not Core\n"))?;
-    assert!(output.stdout.is_empty());
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert!(diagnostic.contains("error E1019:"), "{diagnostic}");
-    assert!(diagnostic.contains("<stdin>:1:"), "{diagnostic}");
-    assert_eq!(workspace.read("out.bc")?, b"previous output");
-    Ok(())
-}
-
-#[test]
 fn codegen_core_batch_reports_every_input_and_writes_only_successes() -> io::Result<()> {
     let workspace = Workspace::new("codegen-batch")?;
     let bigint = r#"(Program () ((FunDecl "entry" () (bigInt) (lit (bigInt -258)) "Example" (function) 0)) () "entry" (noSource))"#;
@@ -186,100 +117,19 @@ fn codegen_core_batch_reports_every_input_and_writes_only_successes() -> io::Res
 }
 
 #[test]
-fn format_checks_without_writing_and_reports_invalid_input_as_json() -> io::Result<()> {
-    let workspace = Workspace::new("format")?;
-    workspace.write("dirty.mo", DIRTY_SOURCE)?;
-    workspace.write("invalid.mo", INVALID_SOURCE)?;
-
-    let output = workspace.run(&["format", "--check", "--json", "dirty.mo"], 1)?;
-    assert!(output.stdout.is_empty() && output.stderr.is_empty());
-    assert_eq!(workspace.read("dirty.mo")?, DIRTY_SOURCE.as_bytes());
-
-    let output = workspace.invoke(&["format", "--stdin"], 0, Some(DIRTY_SOURCE))?;
-    assert_eq!(output.stdout, FORMATTED_SOURCE.as_bytes());
-    assert!(output.stderr.is_empty());
-    let output = workspace.run(&["format", "dirty.mo"], 0)?;
-    assert!(output.stdout.is_empty() && output.stderr.is_empty());
-    assert_eq!(workspace.read("dirty.mo")?, FORMATTED_SOURCE.as_bytes());
-    let output = workspace.run(&["format", "--check", "--json", "dirty.mo"], 0)?;
-    assert!(output.stdout.is_empty() && output.stderr.is_empty());
-
-    let output = workspace.run(&["format", "--json", "invalid.mo"], 1)?;
-    assert!(output.stdout.is_empty());
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(diagnostic.lines().count(), 1, "{diagnostic}");
-    assert!(
-        diagnostic.starts_with(r#"{"record":"diagnostic","code":"E0017","#),
-        "{diagnostic}"
-    );
-    assert!(
-        diagnostic.contains(r#""file":"invalid.mo""#),
-        "{diagnostic}"
-    );
-    assert_eq!(workspace.read("invalid.mo")?, INVALID_SOURCE.as_bytes());
-    Ok(())
-}
-
-#[test]
-fn format_batch_frames_successes_and_failures_in_input_order() -> io::Result<()> {
-    let workspace = Workspace::new("format-batch")?;
-    workspace.write("-dirty.mo", DIRTY_SOURCE)?;
-    workspace.write("invalid.mo", INVALID_SOURCE)?;
-    workspace.write("formatted.mo", FORMATTED_SOURCE)?;
-    let output = workspace.run(
-        &[
-            "format-batch",
-            "--",
-            "-dirty.mo",
-            "invalid.mo",
-            "formatted.mo",
-        ],
-        0,
-    )?;
-    let formatted_record = format!("R {}\n{FORMATTED_SOURCE}", FORMATTED_SOURCE.len());
-    assert_eq!(
-        output.stdout,
-        format!("{formatted_record}E 17\n{formatted_record}").as_bytes()
-    );
-    assert!(output.stderr.is_empty());
-    assert_eq!(workspace.read("-dirty.mo")?, DIRTY_SOURCE.as_bytes());
-    Ok(())
-}
-
-#[test]
-fn invalid_frontend_options_fail_before_creating_or_replacing_output() -> io::Result<()> {
+fn invalid_frontend_options_fail_cleanly() -> io::Result<()> {
     let workspace = Workspace::new("invalid-options")?;
     workspace.write("entry.core", core(ENTRY_PROGRAM))?;
     workspace.write("example.mo", FORMATTED_SOURCE)?;
-    workspace.write("existing.bc", b"previous output")?;
     let cases: &[(&[&str], &str)] = &[
-        (&["parse", "--fragment", "--header"], "mutually exclusive"),
-        (&["parse", "--header", "--fragment"], "mutually exclusive"),
-        (&["format", "--stdout", "--check"], "mutually exclusive"),
-        (&["format", "--check", "--stdout"], "mutually exclusive"),
         (
             &["check", "--json", "--emit=core", "example.mo"],
             "cannot be combined",
         ),
         (&["check", "--stage", "unknown"], "invalid --stage"),
-        (&["check-batch", "--stage=unknown"], "invalid --stage"),
         (&["check", "--emit", "types"], "unsupported --emit"),
         (&["check", "--lib"], "--lib requires an argument"),
         (&["lower", "--lib"], "--lib requires an argument"),
-        (&["emit", "--lib"], "--lib requires an argument"),
-        (&["emit", "example.mo"], "requires -o OUT.bc"),
-        (&["emit", "example.mo", "-o"], "requires an output path"),
-        (
-            &[
-                "codegen-core",
-                "--kind",
-                "unknown",
-                "entry.core",
-                "-o",
-                "existing.bc",
-            ],
-            "expected auto, program, or run",
-        ),
         (
             &["codegen-core-batch", "--out-dir"],
             "--out-dir requires an argument",
@@ -303,15 +153,13 @@ fn invalid_frontend_options_fail_before_creating_or_replacing_output() -> io::Re
         let diagnostic = String::from_utf8_lossy(&out.stderr);
         assert!(diagnostic.contains(text), "{args:?}: {diagnostic}");
     }
-    assert_eq!(workspace.read("example.mo")?, FORMATTED_SOURCE.as_bytes());
-    assert_eq!(workspace.read("existing.bc")?, b"previous output");
     let help = workspace.run(&["--help"], 0)?;
     for command in [
-        "parse",
+        "core-check",
+        "core-print",
+        "parse-batch",
         "lower",
         "codegen-core-batch",
-        "roundtrip-bc",
-        "emit",
     ] {
         assert!(String::from_utf8_lossy(&help.stdout).contains(&format!("mo-fe {command}")));
     }
@@ -319,19 +167,14 @@ fn invalid_frontend_options_fail_before_creating_or_replacing_output() -> io::Re
 }
 
 #[test]
-fn frontend_missing_sources_are_errors_and_emit_preserves_the_target() -> io::Result<()> {
+fn frontend_missing_sources_are_errors() -> io::Result<()> {
     let workspace = Workspace::new("missing-source")?;
-    workspace.write("existing.bc", b"previous output")?;
-    for command in ["parse", "format", "check", "lower"] {
+    for command in ["check", "lower"] {
         let out = workspace.run(&[command, "missing.mo"], 1)?;
         assert!(out.stdout.is_empty(), "{command}: {out:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("missing.mo"));
     }
-    let out = workspace.run(&["emit", "missing.mo", "-o", "existing.bc"], 1)?;
-    assert!(out.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("missing.mo"));
-    assert_eq!(workspace.read("existing.bc")?, b"previous output");
-    for command in ["core-print", "core-check", "codegen-core"] {
+    for command in ["core-print", "core-check"] {
         let out = workspace.run(&[command, "missing.core"], 2)?;
         assert!(out.stdout.is_empty(), "{command}: {out:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("missing.core"));
@@ -340,7 +183,7 @@ fn frontend_missing_sources_are_errors_and_emit_preserves_the_target() -> io::Re
 }
 
 #[test]
-fn parse_check_lower_and_emit_subcommands_cover_all_stages_and_batches() -> io::Result<()> {
+fn parse_batch_check_and_lower_subcommands_cover_all_stages() -> io::Result<()> {
     let workspace = Workspace::new("stages")?;
     let valid_src = "module Demo\nfn add(a: Int, b: Int) : Int\n  a + b\nend\nfn main(console: Console)\n  console.print(\"#{add(2, 3)}\")\nend\ntest \"adds\"\n  assert add(2, 3) == 5\nend\n";
     let type_err_src = "module Bad\nfn wrong() : Int\n  \"text\"\nend\n";
@@ -349,15 +192,6 @@ fn parse_check_lower_and_emit_subcommands_cover_all_stages_and_batches() -> io::
     workspace.write("bad.mo", type_err_src)?;
     workspace.write("invalid.mo", INVALID_SOURCE)?;
     workspace.write("frag.mo", frag_src)?;
-
-    let p_mod = workspace.run(&["parse", "demo.mo"], 0)?;
-    assert!(p_mod.stderr.is_empty());
-    let p_hdr = workspace.run(&["parse", "--header", "demo.mo"], 0)?;
-    assert!(p_hdr.stderr.is_empty());
-    let p_frag = workspace.invoke(&["parse", "--fragment", "-"], 0, Some(frag_src))?;
-    assert!(p_frag.stderr.is_empty());
-    let p_err = workspace.run(&["parse", "--json", "invalid.mo"], 1)?;
-    assert!(String::from_utf8_lossy(&p_err.stderr).contains("\"record\":\"diagnostic\""));
 
     let pb = workspace.run(&["parse-batch", "--", "demo.mo", "invalid.mo"], 0)?;
     let pb_s = String::from_utf8_lossy(&pb.stdout);
@@ -405,20 +239,6 @@ fn parse_check_lower_and_emit_subcommands_cover_all_stages_and_batches() -> io::
     let emit_bc = workspace.run(&["check", "--no-library", "--emit=bytecode", "demo.mo"], 0)?;
     assert!(String::from_utf8_lossy(&emit_bc.stdout).contains("Demo"));
 
-    let cb = workspace.run(
-        &[
-            "check-batch",
-            "--stage=full",
-            "--no-library",
-            "--",
-            "demo.mo",
-            "bad.mo",
-        ],
-        0,
-    )?;
-    let cb_s = String::from_utf8_lossy(&cb.stdout);
-    assert!(cb_s.lines().count() == 2, "{cb_s}");
-
     let low = workspace.run(&["lower", "--no-library", "demo.mo"], 0)?;
     assert!(String::from_utf8_lossy(&low.stdout).starts_with("(core "));
     let low_tests = workspace.run(&["lower", "--tests", "--no-library", "demo.mo"], 0)?;
@@ -438,27 +258,6 @@ fn parse_check_lower_and_emit_subcommands_cover_all_stages_and_batches() -> io::
         0,
     )?;
     assert!(!lb.stdout.is_empty());
-
-    let emitted = workspace.run(&["emit", "--no-library", "demo.mo", "-o", "demo.bc"], 0)?;
-    assert!(emitted.stderr.is_empty());
-    assert!(workspace.read("demo.bc")?.starts_with(b"MOBC"));
-    let emitted_tests = workspace.run(
-        &[
-            "emit",
-            "--tests",
-            "--no-library",
-            "demo.mo",
-            "-o",
-            "demo-tests.bc",
-        ],
-        0,
-    )?;
-    assert!(emitted_tests.stderr.is_empty());
-    assert!(workspace.read("demo-tests.bc")?.starts_with(b"MOBC"));
-    let _ = workspace.run(
-        &["emit", "--no-library", "--json", "bad.mo", "-o", "bad.bc"],
-        1,
-    )?;
     Ok(())
 }
 

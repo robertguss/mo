@@ -127,23 +127,8 @@ pub enum EmitKind {
     Symbols,
 }
 
-#[derive(Debug, Clone)]
-pub struct Cli {
-    pub command: Command,
-    pub help: bool,
-    pub json: bool,
-    pub list: bool,
-    pub dry_run: bool,
-    pub reuse: bool,
-    pub coverage: bool,
-    pub lcov: Option<Vec<u8>>,
-    pub reference: bool,
-    pub emit: EmitKind,
-    pub limits: Limits,
-    pub calls: u32,
-    pub sequences: u32,
-    pub seconds: u32,
-    pub jobs: u32,
+#[derive(Debug, Clone, Default)]
+pub struct ServeOpts {
     pub port: u16,
     pub has_port: bool,
     pub watch: bool,
@@ -153,12 +138,68 @@ pub struct Cli {
     pub allow_host: Option<Vec<u8>>,
     pub admin_socket: Option<Vec<u8>>,
     pub push_base: Option<Vec<u8>>,
-    pub output: Option<Vec<u8>>,
-    pub asset_dir: Option<Vec<u8>>,
-    pub(crate) bundled_assets: Option<std::path::PathBuf>,
+    pub actor: Option<Vec<u8>>,
+    pub schedulers: Option<u32>,
+    pub force_purge: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TestOpts {
+    pub list: bool,
+    pub coverage: bool,
+    pub lcov: Option<Vec<u8>>,
+    pub calls: u32,
+    pub sequences: u32,
+    pub seconds: u32,
+    pub jobs: u32,
+    pub mutants: bool,
+    pub module: Option<Vec<u8>>,
+    pub only: Vec<Vec<u8>>,
+    pub chaos: bool,
+    pub seed: Option<u64>,
+    pub chaos_runs: Option<u32>,
+    pub sim: bool,
+    pub sim_runs: Option<u32>,
+    pub sim_duplicates: bool,
+    pub sim_crashes: bool,
+    pub sim_code_swaps: bool,
+    pub recipe: Option<Vec<u8>>,
+    pub black_box: bool,
+    pub changed: bool,
+}
+
+impl Default for TestOpts {
+    fn default() -> Self {
+        Self {
+            list: false,
+            coverage: false,
+            lcov: None,
+            calls: 200,
+            sequences: 200,
+            seconds: 2,
+            jobs: 0,
+            mutants: false,
+            module: None,
+            only: Vec::new(),
+            chaos: false,
+            seed: None,
+            chaos_runs: None,
+            sim: false,
+            sim_runs: None,
+            sim_duplicates: false,
+            sim_crashes: false,
+            sim_code_swaps: false,
+            recipe: None,
+            black_box: false,
+            changed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UpgradeOpts {
     pub failure: u64,
     pub fetch_failure: u64,
-    pub actor: Option<Vec<u8>>,
     pub artifact: Option<Vec<u8>>,
     pub revised: Option<Vec<u8>>,
     pub recover: bool,
@@ -169,102 +210,18 @@ pub struct Cli {
     pub migration: Option<Vec<u8>>,
     pub upgrade: bool,
     pub adopt: bool,
-    pub unconfined: bool,
-    pub confine_child: bool,
-    pub rlimit_child: bool,
-    pub sandbox_compile_out: Option<Vec<u8>>,
-    pub sandbox_exec_bc: bool,
     pub compile_context: Option<Vec<u8>>,
     pub candidate: Option<Vec<u8>>,
-    pub mutants: bool,
     pub door_plan: bool,
-    pub library: Option<Vec<u8>>,
-    pub root: Option<Vec<u8>>,
-    pub state_dir: Option<Vec<u8>>,
-    pub install_name: Option<Vec<u8>>,
-    pub bin_dir: Option<Vec<u8>>,
-    pub stdin_mode: bool,
-    pub update: bool,
-    pub emit_tests: bool,
-    pub sandbox: bool,
-    pub read_only: bool,
-    pub allow_hosts: Option<Vec<u8>>,
-    pub timeout_seconds: u32,
-    pub module: Option<Vec<u8>>,
-    pub only: Vec<Vec<u8>>,
-    pub files: Vec<Vec<u8>>,
-    pub function: Option<Vec<u8>>,
-    pub arguments: Vec<Vec<u8>>,
-    pub record: Option<Vec<u8>>,
-    pub to_test: bool,
-    pub mcp: bool,
-    pub rewind_step: Option<u64>,
-    pub rewind_back: Option<u64>,
-    pub watch_var: Option<Vec<u8>>,
-    pub inspect_expr: Option<Vec<u8>>,
-    pub chaos: bool,
-    pub seed: Option<u64>,
-    pub chaos_runs: Option<u32>,
-    pub sim: bool,
-    pub sim_runs: Option<u32>,
-    pub sim_duplicates: bool,
-    pub sim_crashes: bool,
-    pub sim_code_swaps: bool,
-    pub force_purge: bool,
-    pub kit_dir: Option<Vec<u8>>,
-    pub kit_from: Option<Vec<u8>>,
-    pub force: bool,
-    pub recipe: Option<Vec<u8>>,
-    pub view: Option<Vec<u8>>,
-    pub max_states: Option<u32>,
-    pub statechart_max_depth: Option<u32>,
-    pub to_test_path: Option<Vec<u8>>,
-    pub allow_violations: bool,
     pub allow_alarms: bool,
     pub receipt: bool,
-    pub compare: Option<Vec<u8>>,
-    pub trials: Option<u32>,
-    pub warmup: Option<u32>,
-    pub allow_debug: bool,
-    pub black_box: bool,
-    pub changed: bool,
-    pub schedulers: Option<u32>,
-    pub engine: Engine,
 }
 
-impl Default for Cli {
+impl Default for UpgradeOpts {
     fn default() -> Self {
         Self {
-            command: Command::Check,
-            help: false,
-            json: false,
-            list: false,
-            dry_run: false,
-            reuse: false,
-            coverage: false,
-            lcov: None,
-            reference: false,
-            emit: EmitKind::None,
-            limits: Limits::default(),
-            calls: 200,
-            sequences: 200,
-            seconds: 2,
-            jobs: 0,
-            port: 0,
-            has_port: false,
-            watch: false,
-            bind_host: None,
-            data: None,
-            ready_file: None,
-            allow_host: None,
-            admin_socket: None,
-            push_base: None,
-            output: None,
-            asset_dir: None,
-            bundled_assets: None,
             failure: 0,
             fetch_failure: 0,
-            actor: None,
             artifact: None,
             revised: None,
             recover: false,
@@ -275,15 +232,112 @@ impl Default for Cli {
             migration: None,
             upgrade: false,
             adopt: false,
-            unconfined: false,
-            confine_child: false,
-            rlimit_child: false,
-            sandbox_compile_out: None,
-            sandbox_exec_bc: false,
             compile_context: None,
             candidate: None,
-            mutants: false,
             door_plan: false,
+            allow_alarms: false,
+            receipt: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SandboxOpts {
+    pub unconfined: bool,
+    pub confine_child: bool,
+    pub rlimit_child: bool,
+    pub sandbox_compile_out: Option<Vec<u8>>,
+    pub sandbox_exec_bc: bool,
+    pub sandbox: bool,
+    pub read_only: bool,
+    pub allow_hosts: Option<Vec<u8>>,
+    pub timeout_seconds: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BenchOpts {
+    pub compare: Option<Vec<u8>>,
+    pub trials: Option<u32>,
+    pub warmup: Option<u32>,
+    pub allow_debug: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StatechartOpts {
+    pub view: Option<Vec<u8>>,
+    pub max_states: Option<u32>,
+    pub max_depth: Option<u32>,
+    pub to_test_path: Option<Vec<u8>>,
+    pub allow_violations: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct KitOpts {
+    pub dir: Option<Vec<u8>>,
+    pub from: Option<Vec<u8>>,
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RewindOpts {
+    pub record: Option<Vec<u8>>,
+    pub to_test: bool,
+    pub mcp: bool,
+    pub step: Option<u64>,
+    pub back: Option<u64>,
+    pub watch_var: Option<Vec<u8>>,
+    pub inspect_expr: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Cli {
+    pub command: Command,
+    pub help: bool,
+    pub json: bool,
+    pub dry_run: bool,
+    pub reuse: bool,
+    pub reference: bool,
+    pub emit: EmitKind,
+    pub limits: Limits,
+    pub output: Option<Vec<u8>>,
+    pub asset_dir: Option<Vec<u8>>,
+    pub(crate) bundled_assets: Option<std::path::PathBuf>,
+    pub library: Option<Vec<u8>>,
+    pub root: Option<Vec<u8>>,
+    pub state_dir: Option<Vec<u8>>,
+    pub install_name: Option<Vec<u8>>,
+    pub bin_dir: Option<Vec<u8>>,
+    pub stdin_mode: bool,
+    pub update: bool,
+    pub emit_tests: bool,
+    pub files: Vec<Vec<u8>>,
+    pub function: Option<Vec<u8>>,
+    pub arguments: Vec<Vec<u8>>,
+    pub engine: Engine,
+    pub serve: ServeOpts,
+    pub test: TestOpts,
+    pub upgrade: UpgradeOpts,
+    pub sandbox: SandboxOpts,
+    pub bench: BenchOpts,
+    pub statechart: StatechartOpts,
+    pub kit: KitOpts,
+    pub rewind: RewindOpts,
+}
+
+impl Default for Cli {
+    fn default() -> Self {
+        Self {
+            command: Command::Check,
+            help: false,
+            json: false,
+            dry_run: false,
+            reuse: false,
+            reference: false,
+            emit: EmitKind::None,
+            limits: Limits::default(),
+            output: None,
+            asset_dir: None,
+            bundled_assets: None,
             library: None,
             root: None,
             state_dir: None,
@@ -292,50 +346,18 @@ impl Default for Cli {
             stdin_mode: false,
             update: false,
             emit_tests: false,
-            sandbox: false,
-            read_only: false,
-            allow_hosts: None,
-            timeout_seconds: 0,
-            module: None,
-            only: Vec::new(),
             files: Vec::new(),
             function: None,
             arguments: Vec::new(),
-            record: None,
-            to_test: false,
-            mcp: false,
-            rewind_step: None,
-            rewind_back: None,
-            watch_var: None,
-            inspect_expr: None,
-            chaos: false,
-            seed: None,
-            chaos_runs: None,
-            sim: false,
-            sim_runs: None,
-            sim_duplicates: false,
-            sim_crashes: false,
-            sim_code_swaps: false,
-            force_purge: false,
-            kit_dir: None,
-            kit_from: None,
-            force: false,
-            recipe: None,
-            view: None,
-            max_states: None,
-            statechart_max_depth: None,
-            to_test_path: None,
-            allow_violations: false,
-            allow_alarms: false,
-            receipt: false,
-            compare: None,
-            trials: None,
-            warmup: None,
-            allow_debug: false,
-            black_box: false,
-            changed: false,
-            schedulers: None,
             engine: Engine::default_production(),
+            serve: ServeOpts::default(),
+            test: TestOpts::default(),
+            upgrade: UpgradeOpts::default(),
+            sandbox: SandboxOpts::default(),
+            bench: BenchOpts::default(),
+            statechart: StatechartOpts::default(),
+            kit: KitOpts::default(),
+            rewind: RewindOpts::default(),
         }
     }
 }
@@ -709,6 +731,8 @@ struct FlagSpec {
     value: FlagValue,
     maximum: u64,
     commands: u32,
+    placeholder: &'static str,
+    help: &'static str,
 }
 
 const fn cmd_mask(cmds: &[Command]) -> u32 {
@@ -747,6 +771,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Statechart,
             Command::Bench,
         ]),
+        placeholder: "",
+        help: "emit newline-delimited JSON output",
     },
     FlagSpec {
         id: FlagId::DryRun,
@@ -756,6 +782,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Fix, Command::Kit]),
+        placeholder: "",
+        help: "preview changes without writing files",
     },
     FlagSpec {
         id: FlagId::List,
@@ -765,6 +793,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Test, Command::Doc]),
+        placeholder: "",
+        help: "list selected tests, promises, and examples without running them",
     },
     FlagSpec {
         id: FlagId::Reference,
@@ -774,6 +804,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Guide]),
+        placeholder: "",
+        help: "print the Mo Language Reference instead of the agent guide",
     },
     FlagSpec {
         id: FlagId::Only,
@@ -783,6 +815,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "NAME",
+        help: "run only checks matching NAME (repeatable)",
     },
     FlagSpec {
         id: FlagId::In,
@@ -792,6 +826,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "MODULE",
+        help: "run only checks declared in MODULE",
     },
     FlagSpec {
         id: FlagId::MaxStack,
@@ -801,6 +837,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Bytes,
         maximum: usize::MAX as u64,
         commands: cmd_mask(&[Command::Run, Command::Test, Command::Query]),
+        placeholder: "BYTES",
+        help: "VM stack limit (e.g. 8MiB)",
     },
     FlagSpec {
         id: FlagId::MaxDepth,
@@ -810,6 +848,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Count,
         maximum: u32::MAX as u64,
         commands: cmd_mask(&[Command::Run, Command::Test, Command::Query]),
+        placeholder: "N",
+        help: "VM call depth limit",
     },
     FlagSpec {
         id: FlagId::MaxHeap,
@@ -819,6 +859,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Bytes,
         maximum: usize::MAX as u64,
         commands: cmd_mask(&[Command::Run, Command::Test, Command::Query, Command::Serve]),
+        placeholder: "BYTES",
+        help: "VM heap limit (e.g. 1GiB)",
     },
     FlagSpec {
         id: FlagId::Calls,
@@ -828,6 +870,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Count,
         maximum: u32::MAX as u64,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "N",
+        help: "maximum inputs/sequences per promise or recovery check",
     },
     FlagSpec {
         id: FlagId::Seconds,
@@ -837,6 +881,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Count,
         maximum: u32::MAX as u64,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "N",
+        help: "time budget per promise in seconds",
     },
     FlagSpec {
         id: FlagId::Chaos,
@@ -846,6 +892,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "",
+        help: "inject deterministic chaos faults into fake capabilities",
     },
     FlagSpec {
         id: FlagId::Seed,
@@ -855,6 +903,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "N",
+        help: "base seed for --sim or --chaos (default 1)",
     },
     FlagSpec {
         id: FlagId::ChaosRuns,
@@ -864,6 +914,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Count,
         maximum: MO_LIMIT_CHAOS_RUNS,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "N",
+        help: "chaos runs per check (default 16)",
     },
     FlagSpec {
         id: FlagId::Sim,
@@ -873,6 +925,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "",
+        help: "run tests under the deterministic VOPR process simulator",
     },
     FlagSpec {
         id: FlagId::SimRuns,
@@ -882,6 +936,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Count,
         maximum: MO_LIMIT_CHAOS_RUNS,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "N",
+        help: "simulated VOPR runs per check (default 16)",
     },
     FlagSpec {
         id: FlagId::SimDuplicates,
@@ -891,6 +947,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "",
+        help: "inject duplicate message deliveries under --sim (implies --sim)",
     },
     FlagSpec {
         id: FlagId::SimCrashes,
@@ -900,6 +958,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "",
+        help: "inject supervised worker crashes under --sim (implies --sim)",
     },
     FlagSpec {
         id: FlagId::SimCodeSwaps,
@@ -909,6 +969,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "",
+        help: "inject CodeSwap signals into simulated processes under --sim (implies --sim)",
     },
     FlagSpec {
         id: FlagId::ForcePurge,
@@ -918,6 +980,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Push]),
+        placeholder: "",
+        help: "terminate stubborn old-generation processes with CodePurged after the drain timeout",
     },
     FlagSpec {
         id: FlagId::AssetDir,
@@ -927,6 +991,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Build]),
+        placeholder: "DIR",
+        help: "embed assets for ReadFiles",
     },
     FlagSpec {
         id: FlagId::Output,
@@ -936,6 +1002,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Emit, Command::Build, Command::Replay]),
+        placeholder: "FILE",
+        help: "output file path",
     },
     FlagSpec {
         id: FlagId::Record,
@@ -945,6 +1013,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Run, Command::Test]),
+        placeholder: "PATH",
+        help: "record a .motrace flight trace (file for run, directory for test)",
     },
     FlagSpec {
         id: FlagId::ToTest,
@@ -954,6 +1024,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Replay]),
+        placeholder: "",
+        help: "emit a zero-I/O regression test for the trace",
     },
     FlagSpec {
         id: FlagId::Mcp,
@@ -963,6 +1035,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Rewind]),
+        placeholder: "",
+        help: "speak JSON-RPC 2.0 MCP over stdin/stdout",
     },
     FlagSpec {
         id: FlagId::Step,
@@ -972,6 +1046,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Rewind]),
+        placeholder: "N",
+        help: "move to exact VM instruction step N",
     },
     FlagSpec {
         id: FlagId::Back,
@@ -981,6 +1057,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Rewind]),
+        placeholder: "N",
+        help: "move back N VM instruction steps",
     },
     FlagSpec {
         id: FlagId::WatchVar,
@@ -990,6 +1068,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Rewind]),
+        placeholder: "VAR",
+        help: "find the exact step where local VAR last changed",
     },
     FlagSpec {
         id: FlagId::Inspect,
@@ -999,6 +1079,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Rewind]),
+        placeholder: "PATH",
+        help: "inspect a local or nested path (var.field.0)",
     },
     FlagSpec {
         id: FlagId::Port,
@@ -1008,6 +1090,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Port,
         maximum: 0,
         commands: cmd_mask(&[Command::Serve]),
+        placeholder: "N",
+        help: "TCP port to listen on (0..65535)",
     },
     FlagSpec {
         id: FlagId::Data,
@@ -1022,6 +1106,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Query,
             Command::Diff,
         ]),
+        placeholder: "DIR",
+        help: "data/root directory for server files, state, and SQLite",
     },
     FlagSpec {
         id: FlagId::AllowHost,
@@ -1031,6 +1117,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Serve]),
+        placeholder: "HOST",
+        help: "additional allowed HTTP Host header for service requests",
     },
     FlagSpec {
         id: FlagId::Coverage,
@@ -1040,6 +1128,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "",
+        help: "report line, branch, and promise coverage",
     },
     FlagSpec {
         id: FlagId::Lcov,
@@ -1049,6 +1139,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "FILE",
+        help: "write coverage in LCOV format",
     },
     FlagSpec {
         id: FlagId::Reuse,
@@ -1058,6 +1150,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Check]),
+        placeholder: "",
+        help: "report constructor reuse and parameter ownership",
     },
     FlagSpec {
         id: FlagId::Emit,
@@ -1067,6 +1161,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Check]),
+        placeholder: "core|bytecode|symbols",
+        help: "print lowered Mo Core, disassembled bytecode, or symbol index JSON",
     },
     FlagSpec {
         id: FlagId::Failure,
@@ -1076,6 +1172,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Id,
         maximum: 0,
         commands: cmd_mask(&[Command::Replay, Command::Query]),
+        placeholder: "ID",
+        help: "recorded failure record ID",
     },
     FlagSpec {
         id: FlagId::Export,
@@ -1085,6 +1183,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Replay, Command::Query]),
+        placeholder: "FILE",
+        help: "MOEX state/failure export artifact path",
     },
     FlagSpec {
         id: FlagId::Fix,
@@ -1094,6 +1194,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Replay, Command::Rewind]),
+        placeholder: "FILE",
+        help: "revised source file to replay against",
     },
     FlagSpec {
         id: FlagId::Recover,
@@ -1103,6 +1205,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Replay, Command::Query, Command::History]),
+        placeholder: "",
+        help: "reconstruct state from recovery log instead of snapshot",
     },
     FlagSpec {
         id: FlagId::MaxWork,
@@ -1112,6 +1216,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Count,
         maximum: u64::MAX,
         commands: cmd_mask(&[Command::Run, Command::Query]),
+        placeholder: "N",
+        help: "maximum query VM work steps",
     },
     FlagSpec {
         id: FlagId::Bundle,
@@ -1121,6 +1227,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Emit, Command::Test]),
+        placeholder: "",
+        help: "treat FILE as a service source bundle",
     },
     FlagSpec {
         id: FlagId::ConfineChild,
@@ -1130,6 +1238,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Run, Command::Emit, Command::Test]),
+        placeholder: "",
+        help: "confine internal compile child process",
     },
     FlagSpec {
         id: FlagId::RlimitChild,
@@ -1139,6 +1249,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Run, Command::Emit, Command::Test]),
+        placeholder: "",
+        help: "apply resource limits to internal compile child process",
     },
     FlagSpec {
         id: FlagId::SandboxCompileOut,
@@ -1148,6 +1260,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Run]),
+        placeholder: "PATH",
+        help: "write compiled sandbox bytecode for internal compile child",
     },
     FlagSpec {
         id: FlagId::SandboxExecBc,
@@ -1157,6 +1271,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Run]),
+        placeholder: "",
+        help: "execute verified sandbox bytecode in internal run child",
     },
     FlagSpec {
         id: FlagId::UpgradeFrom,
@@ -1166,6 +1282,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Check]),
+        placeholder: "FILE",
+        help: "check upgrade compatibility from an existing source file",
     },
     FlagSpec {
         id: FlagId::OldBundle,
@@ -1175,6 +1293,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Emit, Command::Test, Command::Rehearse]),
+        placeholder: "FILE",
+        help: "previous service source bundle",
     },
     FlagSpec {
         id: FlagId::Migrate,
@@ -1191,6 +1311,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Push,
             Command::Diff,
         ]),
+        placeholder: "MOD.FN",
+        help: "migration function for state upgrade",
     },
     FlagSpec {
         id: FlagId::Upgrade,
@@ -1200,6 +1322,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Serve]),
+        placeholder: "",
+        help: "upgrade saved service state on startup",
     },
     FlagSpec {
         id: FlagId::Adopt,
@@ -1209,6 +1333,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Serve]),
+        placeholder: "",
+        help: "adopt existing service data directory",
     },
     FlagSpec {
         id: FlagId::Unconfined,
@@ -1218,6 +1344,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Run, Command::Serve]),
+        placeholder: "",
+        help: "disable child confinement where unavailable",
     },
     FlagSpec {
         id: FlagId::Context,
@@ -1227,6 +1355,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Emit, Command::Test, Command::Rehearse]),
+        placeholder: "FILE",
+        help: "recorded compile context file",
     },
     FlagSpec {
         id: FlagId::Artifact,
@@ -1236,6 +1366,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Rehearse]),
+        placeholder: "FILE",
+        help: "MOEX state export artifact file",
     },
     FlagSpec {
         id: FlagId::Candidate,
@@ -1245,6 +1377,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Rehearse]),
+        placeholder: "FILE",
+        help: "candidate source file to rehearse",
     },
     FlagSpec {
         id: FlagId::AdminSocket,
@@ -1254,6 +1388,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Serve, Command::Push, Command::Query]),
+        placeholder: "PATH",
+        help: "Unix domain socket path for operator/admin tools",
     },
     FlagSpec {
         id: FlagId::Base,
@@ -1263,6 +1399,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Push, Command::Test]),
+        placeholder: "DIGEST",
+        help: "expected active program source digest",
     },
     FlagSpec {
         id: FlagId::Mutants,
@@ -1272,6 +1410,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "",
+        help: "run mutation checks after all tests pass",
     },
     FlagSpec {
         id: FlagId::Jobs,
@@ -1281,6 +1421,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Count,
         maximum: MO_LIMIT_TEST_JOBS,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "N",
+        help: "worker thread count for checks and --mutants (default: available cores)",
     },
     FlagSpec {
         id: FlagId::Engine,
@@ -1290,6 +1432,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Run, Command::Serve, Command::Build, Command::Bench]),
+        placeholder: "vm|jit",
+        help: "bytecode execution engine",
     },
     FlagSpec {
         id: FlagId::Schedulers,
@@ -1299,6 +1443,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Count,
         maximum: MO_LIMIT_SCHEDULER_WORKERS_MAX,
         commands: cmd_mask(&[Command::Run, Command::Serve]),
+        placeholder: "N",
+        help: "number of OS scheduler worker threads (default: available cores)",
     },
     FlagSpec {
         id: FlagId::Lib,
@@ -1325,6 +1471,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Statechart,
             Command::Bench,
         ]),
+        placeholder: "DIR",
+        help: "override embedded standard library with DIR",
     },
     FlagSpec {
         id: FlagId::Root,
@@ -1334,6 +1482,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Run, Command::Build, Command::Install]),
+        placeholder: "DIR",
+        help: "starting folder for Files, ReadFiles, and Command",
     },
     FlagSpec {
         id: FlagId::StateDir,
@@ -1343,6 +1493,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Run, Command::Build, Command::Install]),
+        placeholder: "DIR",
+        help: "separate folder for Sqlite databases",
     },
     FlagSpec {
         id: FlagId::Name,
@@ -1352,6 +1504,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Install]),
+        placeholder: "NAME",
+        help: "installed launcher executable name",
     },
     FlagSpec {
         id: FlagId::BinDir,
@@ -1361,6 +1515,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Install]),
+        placeholder: "DIR",
+        help: "destination directory for installed launcher",
     },
     FlagSpec {
         id: FlagId::Stdin,
@@ -1370,6 +1526,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Format]),
+        placeholder: "",
+        help: "read Mo source from stdin and write formatted source to stdout",
     },
     FlagSpec {
         id: FlagId::Update,
@@ -1379,6 +1537,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Deps]),
+        placeholder: "",
+        help: "fetch every git dependency again and write mo.lock anew",
     },
     FlagSpec {
         id: FlagId::Bind,
@@ -1388,6 +1548,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Serve]),
+        placeholder: "HOST",
+        help: "IPv4 bind address (default 127.0.0.1)",
     },
     FlagSpec {
         id: FlagId::Watch,
@@ -1397,6 +1559,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Run]),
+        placeholder: "",
+        help: "restart automatically when modified .mo files change",
     },
     FlagSpec {
         id: FlagId::ReadyFile,
@@ -1406,6 +1570,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Serve]),
+        placeholder: "PATH",
+        help: "write server readiness JSON atomically once listening",
     },
     FlagSpec {
         id: FlagId::Tests,
@@ -1415,6 +1581,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Emit]),
+        placeholder: "",
+        help: "emit bytecode including test functions",
     },
     FlagSpec {
         id: FlagId::Sandbox,
@@ -1424,6 +1592,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Run]),
+        placeholder: "",
+        help: "run under fail-closed capability and OS sandbox bounds",
     },
     FlagSpec {
         id: FlagId::ReadOnly,
@@ -1433,6 +1603,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Run]),
+        placeholder: "",
+        help: "deny writable Files, Sqlite, and Command capabilities in run --sandbox",
     },
     FlagSpec {
         id: FlagId::AllowHosts,
@@ -1442,6 +1614,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Run]),
+        placeholder: "HOSTS",
+        help: "comma-separated host[:port] allowlist enabling Network in run --sandbox",
     },
     FlagSpec {
         id: FlagId::Timeout,
@@ -1451,6 +1625,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Count,
         maximum: 3600,
         commands: cmd_mask(&[Command::Run]),
+        placeholder: "SECONDS",
+        help: "wall-clock timeout in seconds for run --sandbox (1..3600)",
     },
     FlagSpec {
         id: FlagId::KitDir,
@@ -1460,6 +1636,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Kit]),
+        placeholder: "DIR",
+        help: "destination folder for copied kit files (default '.')",
     },
     FlagSpec {
         id: FlagId::KitFrom,
@@ -1469,6 +1647,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Kit]),
+        placeholder: "DIR",
+        help: "local folder containing kit.toml and .mo files",
     },
     FlagSpec {
         id: FlagId::Force,
@@ -1478,6 +1658,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Kit]),
+        placeholder: "",
+        help: "overwrite existing destination files when adding a kit",
     },
     FlagSpec {
         id: FlagId::Recipe,
@@ -1487,6 +1669,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Check]),
+        placeholder: "PATH",
+        help: "verify an implementation against a Spec Recipe directory or recipe.toml",
     },
     FlagSpec {
         id: FlagId::Actor,
@@ -1507,6 +1691,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::History,
             Command::Statechart,
         ]),
+        placeholder: "NAME",
+        help: "select a durable actor by name when multiple exist",
     },
     FlagSpec {
         id: FlagId::View,
@@ -1516,6 +1702,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Statechart]),
+        placeholder: "MOD.FN",
+        help: "pure fn(State) : Text function for custom statechart node labels",
     },
     FlagSpec {
         id: FlagId::MaxStates,
@@ -1525,6 +1713,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Count,
         maximum: MO_LIMIT_STATECHART_MAX_STATES,
         commands: cmd_mask(&[Command::Statechart]),
+        placeholder: "N",
+        help: "maximum concrete states to explore (default 512)",
     },
     FlagSpec {
         id: FlagId::StatechartMaxDepth,
@@ -1534,6 +1724,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Count,
         maximum: MO_LIMIT_STATECHART_MAX_DEPTH,
         commands: cmd_mask(&[Command::Statechart]),
+        placeholder: "N",
+        help: "maximum BFS exploration depth (default 8, max 32)",
     },
     FlagSpec {
         id: FlagId::StatechartToTest,
@@ -1543,6 +1735,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Statechart]),
+        placeholder: "PATH",
+        help: "write a runnable Mo test replaying the shortest counterexample",
     },
     FlagSpec {
         id: FlagId::AllowViolations,
@@ -1552,6 +1746,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Statechart]),
+        placeholder: "",
+        help: "exit 0 even when statechart exploration finds a promise violation",
     },
     FlagSpec {
         id: FlagId::AllowAlarms,
@@ -1561,6 +1757,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Diff]),
+        placeholder: "",
+        help: "exit 0 even when Trust Receipt alarms fire on mo diff",
     },
     FlagSpec {
         id: FlagId::Receipt,
@@ -1570,6 +1768,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "",
+        help: "emit a deterministic machine-generated verification receipt",
     },
     FlagSpec {
         id: FlagId::Compare,
@@ -1579,6 +1779,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Bench]),
+        placeholder: "FN_A:FN_B",
+        help: "compare two benchmark functions in alternating A/B trials",
     },
     FlagSpec {
         id: FlagId::Trials,
@@ -1588,6 +1790,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Count,
         maximum: MO_LIMIT_BENCH_MAX_TRIALS,
         commands: cmd_mask(&[Command::Bench]),
+        placeholder: "N",
+        help: "measured trials per benchmark (5..200, default 11)",
     },
     FlagSpec {
         id: FlagId::Warmup,
@@ -1597,6 +1801,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Bench]),
+        placeholder: "N",
+        help: "unmeasured warmup rounds before timing (default 2)",
     },
     FlagSpec {
         id: FlagId::AllowDebug,
@@ -1606,6 +1812,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Bench]),
+        placeholder: "",
+        help: "allow running mo bench on a debug build (for self-tests only)",
     },
     FlagSpec {
         id: FlagId::BlackBox,
@@ -1615,6 +1823,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "",
+        help: "run only external *_test.mo black-box boundary tests",
     },
     FlagSpec {
         id: FlagId::Changed,
@@ -1624,6 +1834,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Test]),
+        placeholder: "",
+        help: "scope --mutants to functions modified in git diff (default HEAD)",
     },
 ];
 
@@ -1637,11 +1849,11 @@ fn set_flag(
     let op_bytes = || operand.map(<[u8]>::to_vec);
     let op_slice = operand.unwrap_or(&[]);
     match id {
-        FlagId::Artifact => out.artifact = op_bytes(),
-        FlagId::Candidate => out.candidate = op_bytes(),
-        FlagId::AdminSocket => out.admin_socket = op_bytes(),
-        FlagId::Base => out.push_base = op_bytes(),
-        FlagId::Mutants => out.mutants = true,
+        FlagId::Artifact => out.upgrade.artifact = op_bytes(),
+        FlagId::Candidate => out.upgrade.candidate = op_bytes(),
+        FlagId::AdminSocket => out.serve.admin_socket = op_bytes(),
+        FlagId::Base => out.serve.push_base = op_bytes(),
+        FlagId::Mutants => out.test.mutants = true,
         FlagId::Lib => out.library = op_bytes(),
         FlagId::Root => out.root = op_bytes(),
         FlagId::StateDir => out.state_dir = op_bytes(),
@@ -1667,42 +1879,42 @@ fn set_flag(
                     operand,
                 ));
             }
-            out.bind_host = op_bytes();
+            out.serve.bind_host = op_bytes();
         }
-        FlagId::Watch => out.watch = true,
-        FlagId::ReadyFile => out.ready_file = op_bytes(),
+        FlagId::Watch => out.serve.watch = true,
+        FlagId::ReadyFile => out.serve.ready_file = op_bytes(),
         FlagId::Tests => out.emit_tests = true,
-        FlagId::Context => out.compile_context = op_bytes(),
-        FlagId::Bundle => out.source_bundle = true,
-        FlagId::UpgradeFrom => out.upgrade_from = op_bytes(),
-        FlagId::OldBundle => out.old_bundle = op_bytes(),
-        FlagId::Migrate => out.migration = op_bytes(),
-        FlagId::Upgrade => out.upgrade = true,
-        FlagId::Adopt => out.adopt = true,
-        FlagId::Unconfined => out.unconfined = true,
-        FlagId::ConfineChild => out.confine_child = true,
-        FlagId::RlimitChild => out.rlimit_child = true,
-        FlagId::SandboxCompileOut => out.sandbox_compile_out = op_bytes(),
-        FlagId::SandboxExecBc => out.sandbox_exec_bc = true,
+        FlagId::Context => out.upgrade.compile_context = op_bytes(),
+        FlagId::Bundle => out.upgrade.source_bundle = true,
+        FlagId::UpgradeFrom => out.upgrade.upgrade_from = op_bytes(),
+        FlagId::OldBundle => out.upgrade.old_bundle = op_bytes(),
+        FlagId::Migrate => out.upgrade.migration = op_bytes(),
+        FlagId::Upgrade => out.upgrade.upgrade = true,
+        FlagId::Adopt => out.upgrade.adopt = true,
+        FlagId::Unconfined => out.sandbox.unconfined = true,
+        FlagId::ConfineChild => out.sandbox.confine_child = true,
+        FlagId::RlimitChild => out.sandbox.rlimit_child = true,
+        FlagId::SandboxCompileOut => out.sandbox.sandbox_compile_out = op_bytes(),
+        FlagId::SandboxExecBc => out.sandbox.sandbox_exec_bc = true,
         FlagId::Json => out.json = true,
-        FlagId::List => out.list = true,
+        FlagId::List => out.test.list = true,
         FlagId::DryRun => out.dry_run = true,
         FlagId::Reference => out.reference = true,
         FlagId::Reuse => out.reuse = true,
-        FlagId::Coverage => out.coverage = true,
-        FlagId::Lcov => out.lcov = op_bytes(),
+        FlagId::Coverage => out.test.coverage = true,
+        FlagId::Lcov => out.test.lcov = op_bytes(),
         FlagId::Only => {
             if let Some(op) = op_bytes() {
-                out.only.push(op);
+                out.test.only.push(op);
             }
         }
-        FlagId::In => out.module = op_bytes(),
+        FlagId::In => out.test.module = op_bytes(),
         FlagId::MaxStack => out.limits.stack_size = n as usize,
         FlagId::MaxDepth => out.limits.call_depth = n as u32,
         FlagId::MaxHeap => out.limits.heap_size = n as usize,
-        FlagId::Calls => out.calls = n as u32,
-        FlagId::Seconds => out.seconds = n as u32,
-        FlagId::Chaos => out.chaos = true,
+        FlagId::Calls => out.test.calls = n as u32,
+        FlagId::Seconds => out.test.seconds = n as u32,
+        FlagId::Chaos => out.test.chaos = true,
         FlagId::Seed => {
             let Some(seed) = parse_nonnegative(op_slice) else {
                 return Err(refuse(
@@ -1711,26 +1923,26 @@ fn set_flag(
                     operand,
                 ));
             };
-            out.seed = Some(seed);
+            out.test.seed = Some(seed);
         }
-        FlagId::ChaosRuns => out.chaos_runs = Some(n as u32),
-        FlagId::Sim => out.sim = true,
-        FlagId::SimRuns => out.sim_runs = Some(n as u32),
-        FlagId::SimDuplicates => out.sim_duplicates = true,
-        FlagId::SimCrashes => out.sim_crashes = true,
-        FlagId::SimCodeSwaps => out.sim_code_swaps = true,
-        FlagId::ForcePurge => out.force_purge = true,
-        FlagId::Jobs => out.jobs = n as u32,
+        FlagId::ChaosRuns => out.test.chaos_runs = Some(n as u32),
+        FlagId::Sim => out.test.sim = true,
+        FlagId::SimRuns => out.test.sim_runs = Some(n as u32),
+        FlagId::SimDuplicates => out.test.sim_duplicates = true,
+        FlagId::SimCrashes => out.test.sim_crashes = true,
+        FlagId::SimCodeSwaps => out.test.sim_code_swaps = true,
+        FlagId::ForcePurge => out.serve.force_purge = true,
+        FlagId::Jobs => out.test.jobs = n as u32,
         FlagId::Engine => {
             let raw = std::str::from_utf8(op_slice).unwrap_or_default();
             out.engine = raw.parse().map_err(|error: mo_vm::EngineError| {
                 refuse(&error.to_string(), Some(arg), operand)
             })?;
         }
-        FlagId::Schedulers => out.schedulers = Some(n as u32),
-        FlagId::Record => out.record = op_bytes(),
-        FlagId::ToTest => out.to_test = true,
-        FlagId::Mcp => out.mcp = true,
+        FlagId::Schedulers => out.serve.schedulers = Some(n as u32),
+        FlagId::Record => out.rewind.record = op_bytes(),
+        FlagId::ToTest => out.rewind.to_test = true,
+        FlagId::Mcp => out.rewind.mcp = true,
         FlagId::Step => {
             let Some(step) = parse_nonnegative(op_slice) else {
                 return Err(refuse(
@@ -1739,7 +1951,7 @@ fn set_flag(
                     operand,
                 ));
             };
-            out.rewind_step = Some(step);
+            out.rewind.step = Some(step);
         }
         FlagId::Back => {
             let Some(back) = parse_nonnegative(op_slice) else {
@@ -1749,10 +1961,10 @@ fn set_flag(
                     operand,
                 ));
             };
-            out.rewind_back = Some(back);
+            out.rewind.back = Some(back);
         }
-        FlagId::WatchVar => out.watch_var = op_bytes(),
-        FlagId::Inspect => out.inspect_expr = op_bytes(),
+        FlagId::WatchVar => out.rewind.watch_var = op_bytes(),
+        FlagId::Inspect => out.rewind.inspect_expr = op_bytes(),
         FlagId::Output => out.output = op_bytes(),
         FlagId::AssetDir => out.asset_dir = op_bytes(),
         FlagId::Port => {
@@ -1763,11 +1975,11 @@ fn set_flag(
                     operand,
                 ));
             };
-            out.port = port;
-            out.has_port = true;
+            out.serve.port = port;
+            out.serve.has_port = true;
         }
-        FlagId::Data => out.data = op_bytes(),
-        FlagId::AllowHost => out.allow_host = op_bytes(),
+        FlagId::Data => out.serve.data = op_bytes(),
+        FlagId::AllowHost => out.serve.allow_host = op_bytes(),
         FlagId::Emit => match &arg[7..] {
             b"core" => out.emit = EmitKind::Core,
             b"bytecode" => out.emit = EmitKind::Bytecode,
@@ -1784,34 +1996,34 @@ fn set_flag(
             let Some(fid) = parse_failure_id(op_slice) else {
                 return Err(refuse("failure id must be positive", Some(arg), operand));
             };
-            out.failure = fid;
+            out.upgrade.failure = fid;
         }
-        FlagId::Export => out.artifact = op_bytes(),
-        FlagId::Fix => out.revised = op_bytes(),
-        FlagId::Recover => out.recover = true,
-        FlagId::MaxWork => out.max_work = n,
-        FlagId::Sandbox => out.sandbox = true,
-        FlagId::ReadOnly => out.read_only = true,
-        FlagId::AllowHosts => out.allow_hosts = op_bytes(),
-        FlagId::Timeout => out.timeout_seconds = n as u32,
-        FlagId::Actor => out.actor = op_bytes(),
-        FlagId::KitDir => out.kit_dir = op_bytes(),
-        FlagId::KitFrom => out.kit_from = op_bytes(),
-        FlagId::Force => out.force = true,
-        FlagId::Recipe => out.recipe = op_bytes(),
-        FlagId::View => out.view = op_bytes(),
-        FlagId::MaxStates => out.max_states = Some(n as u32),
-        FlagId::StatechartMaxDepth => out.statechart_max_depth = Some(n as u32),
-        FlagId::StatechartToTest => out.to_test_path = op_bytes(),
-        FlagId::AllowViolations => out.allow_violations = true,
-        FlagId::AllowAlarms => out.allow_alarms = true,
-        FlagId::Receipt => out.receipt = true,
-        FlagId::Compare => out.compare = op_bytes(),
+        FlagId::Export => out.upgrade.artifact = op_bytes(),
+        FlagId::Fix => out.upgrade.revised = op_bytes(),
+        FlagId::Recover => out.upgrade.recover = true,
+        FlagId::MaxWork => out.upgrade.max_work = n,
+        FlagId::Sandbox => out.sandbox.sandbox = true,
+        FlagId::ReadOnly => out.sandbox.read_only = true,
+        FlagId::AllowHosts => out.sandbox.allow_hosts = op_bytes(),
+        FlagId::Timeout => out.sandbox.timeout_seconds = n as u32,
+        FlagId::Actor => out.serve.actor = op_bytes(),
+        FlagId::KitDir => out.kit.dir = op_bytes(),
+        FlagId::KitFrom => out.kit.from = op_bytes(),
+        FlagId::Force => out.kit.force = true,
+        FlagId::Recipe => out.test.recipe = op_bytes(),
+        FlagId::View => out.statechart.view = op_bytes(),
+        FlagId::MaxStates => out.statechart.max_states = Some(n as u32),
+        FlagId::StatechartMaxDepth => out.statechart.max_depth = Some(n as u32),
+        FlagId::StatechartToTest => out.statechart.to_test_path = op_bytes(),
+        FlagId::AllowViolations => out.statechart.allow_violations = true,
+        FlagId::AllowAlarms => out.upgrade.allow_alarms = true,
+        FlagId::Receipt => out.upgrade.receipt = true,
+        FlagId::Compare => out.bench.compare = op_bytes(),
         FlagId::Trials => {
             if n < MO_LIMIT_BENCH_MIN_TRIALS {
                 return Err(refuse("--trials must be at least 5", Some(arg), operand));
             }
-            out.trials = Some(n as u32);
+            out.bench.trials = Some(n as u32);
         }
         FlagId::Warmup => {
             let Some(w) = parse_nonnegative(op_slice) else {
@@ -1829,11 +2041,11 @@ fn set_flag(
                     op_slice,
                 ));
             }
-            out.warmup = Some(w as u32);
+            out.bench.warmup = Some(w as u32);
         }
-        FlagId::AllowDebug => out.allow_debug = true,
-        FlagId::BlackBox => out.black_box = true,
-        FlagId::Changed => out.changed = true,
+        FlagId::AllowDebug => out.bench.allow_debug = true,
+        FlagId::BlackBox => out.test.black_box = true,
+        FlagId::Changed => out.test.changed = true,
     }
     Ok(())
 }
@@ -1909,7 +2121,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
                 if val.is_empty() || val[0] == b'-' {
                     return Err(refuse(fetch_usage, None, None));
                 }
-                out.admin_socket = Some(val.to_vec());
+                out.serve.admin_socket = Some(val.to_vec());
             } else if arg == b"--actor" && !seen_actor && i + 1 < argv.len() {
                 seen_actor = true;
                 i += 1;
@@ -1918,7 +2130,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
                 if val.is_empty() || val[0] == b'-' {
                     return Err(refuse(fetch_usage, None, None));
                 }
-                out.actor = Some(val.to_vec());
+                out.serve.actor = Some(val.to_vec());
             } else if arg == b"--out" && !seen_out && i + 1 < argv.len() {
                 seen_out = true;
                 i += 1;
@@ -1934,7 +2146,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
                 let kind = argv[i].as_slice();
                 check_option_budget(kind, &mut count, &mut total)?;
                 if kind == b"state" {
-                    out.fetch_failure = 0;
+                    out.upgrade.fetch_failure = 0;
                 } else if kind == b"failure" && i + 1 < argv.len() {
                     i += 1;
                     let id = argv[i].as_slice();
@@ -1942,7 +2154,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
                     let Some(fid) = parse_failure_id(id) else {
                         return Err(refuse("failure id must be positive", None, None));
                     };
-                    out.fetch_failure = fid;
+                    out.upgrade.fetch_failure = fid;
                 } else {
                     return Err(refuse(fetch_usage, None, None));
                 }
@@ -2162,7 +2374,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             | Command::Kit
     ) && out.files.is_empty()
         && !(out.command == Command::Format && out.stdin_mode)
-        && !(out.command == Command::Replay && out.data.is_some())
+        && !(out.command == Command::Replay && out.serve.data.is_some())
     {
         return Err(refuse("command needs a file", Some(command), None));
     }
@@ -2188,26 +2400,28 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     let replay_trace = replay
         && out.files.len() == 1
         && mo_host::trace::is_trace_file(bytes_to_path(&out.files[0]).as_ref());
-    if replay && !replay_trace && out.failure == 0 {
+    if replay && !replay_trace && out.upgrade.failure == 0 {
         return Err(refuse("replay needs --failure ID", Some(command), None));
     }
-    if replay && !replay_trace && (out.data.is_none() == out.artifact.is_none()) {
+    if replay && !replay_trace && (out.serve.data.is_none() == out.upgrade.artifact.is_none()) {
         return Err(refuse(
             "give exactly one of --data DIR and --export ARTIFACT",
             Some(command),
             None,
         ));
     }
-    if replay_trace && (out.data.is_some() || out.artifact.is_some() || out.failure != 0) {
+    if replay_trace
+        && (out.serve.data.is_some() || out.upgrade.artifact.is_some() || out.upgrade.failure != 0)
+    {
         return Err(refuse(
             "a .motrace replay takes no --data, --export or --failure",
             Some(command),
             None,
         ));
     }
-    let query_sources = u32::from(out.data.is_some())
-        + u32::from(out.artifact.is_some())
-        + u32::from(out.admin_socket.is_some());
+    let query_sources = u32::from(out.serve.data.is_some())
+        + u32::from(out.upgrade.artifact.is_some())
+        + u32::from(out.serve.admin_socket.is_some());
     if query && query_sources != 1 {
         return Err(refuse(
             "give exactly one of --data DIR, --export ARTIFACT and --admin-socket PATH",
@@ -2215,14 +2429,14 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
-    if query && out.data.is_some() && out.failure == 0 {
+    if query && out.serve.data.is_some() && out.upgrade.failure == 0 {
         return Err(refuse(
             "a query over a data folder needs --failure ID",
             Some(command),
             None,
         ));
     }
-    if out.recover && (out.artifact.is_some() || out.admin_socket.is_some()) {
+    if out.upgrade.recover && (out.upgrade.artifact.is_some() || out.serve.admin_socket.is_some()) {
         return Err(refuse(
             "--recover reads a data folder, not --export or --admin-socket",
             Some(b"--recover"),
@@ -2239,7 +2453,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     if out.command == Command::Emit && out.output.is_none() {
         return Err(refuse("emit needs -o FILE", Some(command), None));
     }
-    if out.emit_tests && out.source_bundle {
+    if out.emit_tests && out.upgrade.source_bundle {
         return Err(refuse(
             "--tests and --bundle cannot be combined",
             Some(b"--tests"),
@@ -2256,22 +2470,22 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         | FlagId::MaxDepth.bit()
         | FlagId::MaxHeap.bit();
 
-    if out.changed && !out.mutants {
+    if out.test.changed && !out.test.mutants {
         return Err(refuse(
             "--changed requires --mutants",
             Some(b"--changed"),
             None,
         ));
     }
-    if out.command == Command::Test && out.push_base.is_some() {
-        if !out.changed {
+    if out.command == Command::Test && out.serve.push_base.is_some() {
+        if !out.test.changed {
             return Err(refuse(
                 "--base on test requires --changed",
                 Some(b"--base"),
                 None,
             ));
         }
-        if let Some(raw) = out.push_base.as_deref()
+        if let Some(raw) = out.serve.push_base.as_deref()
             && std::str::from_utf8(raw).is_err()
         {
             return Err(refuse(
@@ -2281,7 +2495,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             ));
         }
     }
-    if out.mutants && (out.source_bundle || (seen & limited) != 0) {
+    if out.test.mutants && (out.upgrade.source_bundle || (seen & limited) != 0) {
         return Err(refuse(
             "--mutants runs every check and tries every mutant; it takes no \
              --only, --in, --calls, --seconds, --max-stack, --max-depth, --max-heap \
@@ -2290,40 +2504,42 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
-    let sim_active = out.sim
-        || out.sim_runs.is_some()
-        || out.sim_duplicates
-        || out.sim_crashes
-        || out.sim_code_swaps;
-    if out.chaos_runs.is_some() && !out.chaos {
+    let sim_active = out.test.sim
+        || out.test.sim_runs.is_some()
+        || out.test.sim_duplicates
+        || out.test.sim_crashes
+        || out.test.sim_code_swaps;
+    if out.test.chaos_runs.is_some() && !out.test.chaos {
         return Err(refuse(
             "--chaos-runs requires --chaos",
             Some(b"--chaos-runs"),
             None,
         ));
     }
-    if out.chaos_runs.is_some() && sim_active {
+    if out.test.chaos_runs.is_some() && sim_active {
         return Err(refuse(
             "--chaos-runs cannot be combined with --sim; use --sim-runs",
             Some(b"--chaos-runs"),
             None,
         ));
     }
-    if out.seed.is_some() && !sim_active && !out.chaos {
+    if out.test.seed.is_some() && !sim_active && !out.test.chaos {
         return Err(refuse(
             "--seed requires --sim or --chaos",
             Some(b"--seed"),
             None,
         ));
     }
-    if (sim_active || out.chaos) && (out.list || out.mutants || out.source_bundle) {
+    if (sim_active || out.test.chaos)
+        && (out.test.list || out.test.mutants || out.upgrade.source_bundle)
+    {
         return Err(refuse(
             "--sim and --chaos cannot be combined with --list, --mutants or --bundle",
             Some(if sim_active { b"--sim" } else { b"--chaos" }),
             None,
         ));
     }
-    let checks = out.command == Command::Test && out.source_bundle;
+    let checks = out.command == Command::Test && out.upgrade.source_bundle;
     if checks && (out.json || (seen & (planned | FlagId::Seconds.bit())) != 0) {
         return Err(refuse(
             "test --bundle runs upgrade checks over the whole bundle; \
@@ -2333,14 +2549,14 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         ));
     }
     if checks {
-        out.seconds = (MO_LIMIT_CHECK_WALL_US / 1_000_000) as u32;
+        out.test.seconds = (MO_LIMIT_CHECK_WALL_US / 1_000_000) as u32;
     }
     if out.command == Command::Serve && out.files.is_empty() && (seen & FlagId::Data.bit()) == 0 {
         return Err(refuse("serve needs --data DIR", Some(command), None));
     }
     if out.command == Command::Serve
         && out.files.is_empty()
-        && (out.upgrade || out.adopt || out.migration.is_some())
+        && (out.upgrade.upgrade || out.upgrade.adopt || out.upgrade.migration.is_some())
     {
         return Err(refuse(
             "upgrade or adoption needs a source file",
@@ -2348,7 +2564,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
-    if out.command == Command::Push && out.admin_socket.is_none() {
+    if out.command == Command::Push && out.serve.admin_socket.is_none() {
         return Err(refuse(
             "usage: mo push FILE --admin-socket PATH [--base DIGEST] \
              [--migrate Module.function] [--json]",
@@ -2356,12 +2572,12 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
-    if out.migration.is_some()
+    if out.upgrade.migration.is_some()
         && !matches!(out.command, Command::Push | Command::Diff)
-        && !(out.upgrade
-            || out.upgrade_from.is_some()
-            || out.old_bundle.is_some()
-            || out.compile_context.is_some())
+        && !(out.upgrade.upgrade
+            || out.upgrade.upgrade_from.is_some()
+            || out.upgrade.old_bundle.is_some()
+            || out.upgrade.compile_context.is_some())
     {
         return Err(refuse(
             "--migrate needs --upgrade or an old program",
@@ -2371,9 +2587,9 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     }
     if out.command == Command::Rehearse
         && (!out.files.is_empty()
-            || out.artifact.is_none()
-            || out.old_bundle.is_none()
-            || out.candidate.is_none())
+            || out.upgrade.artifact.is_none()
+            || out.upgrade.old_bundle.is_none()
+            || out.upgrade.candidate.is_none())
     {
         return Err(refuse(
             "rehearse needs --artifact, --old-bundle and --candidate, and no files",
@@ -2381,14 +2597,17 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
-    if out.old_bundle.is_some() && !out.source_bundle && out.command != Command::Rehearse {
+    if out.upgrade.old_bundle.is_some()
+        && !out.upgrade.source_bundle
+        && out.command != Command::Rehearse
+    {
         return Err(refuse(
             "--old-bundle needs --bundle",
             Some(b"--old-bundle"),
             None,
         ));
     }
-    if out.command == Command::Run && !out.sandbox {
+    if out.command == Command::Run && !out.sandbox.sandbox {
         if out.json {
             return Err(refuse(
                 "--json on run requires --sandbox",
@@ -2396,21 +2615,21 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
                 None,
             ));
         }
-        if out.read_only {
+        if out.sandbox.read_only {
             return Err(refuse(
                 "--read-only requires --sandbox",
                 Some(b"--read-only"),
                 None,
             ));
         }
-        if out.allow_hosts.is_some() {
+        if out.sandbox.allow_hosts.is_some() {
             return Err(refuse(
                 "--allow-hosts requires --sandbox",
                 Some(b"--allow-hosts"),
                 None,
             ));
         }
-        if out.timeout_seconds > 0 {
+        if out.sandbox.timeout_seconds > 0 {
             return Err(refuse(
                 "--timeout requires --sandbox",
                 Some(b"--timeout"),
@@ -2424,35 +2643,35 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
                 None,
             ));
         }
-        if out.unconfined {
+        if out.sandbox.unconfined {
             return Err(refuse(
                 "--unconfined requires --sandbox",
                 Some(b"--unconfined"),
                 None,
             ));
         }
-        if out.confine_child {
+        if out.sandbox.confine_child {
             return Err(refuse(
                 "--confine-child requires --sandbox",
                 Some(b"--confine-child"),
                 None,
             ));
         }
-        if out.rlimit_child {
+        if out.sandbox.rlimit_child {
             return Err(refuse(
                 "--rlimit-child requires --sandbox",
                 Some(b"--rlimit-child"),
                 None,
             ));
         }
-        if out.sandbox_compile_out.is_some() {
+        if out.sandbox.sandbox_compile_out.is_some() {
             return Err(refuse(
                 "--sandbox-compile-out requires --sandbox",
                 Some(b"--sandbox-compile-out"),
                 None,
             ));
         }
-        if out.sandbox_exec_bc {
+        if out.sandbox.sandbox_exec_bc {
             return Err(refuse(
                 "--sandbox-exec-bc requires --sandbox",
                 Some(b"--sandbox-exec-bc"),
@@ -2460,81 +2679,82 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             ));
         }
     }
-    if out.sandbox && out.sandbox_compile_out.is_some() && !out.rlimit_child {
+    if out.sandbox.sandbox && out.sandbox.sandbox_compile_out.is_some() && !out.sandbox.rlimit_child
+    {
         return Err(refuse(
             "--sandbox-compile-out requires --rlimit-child",
             Some(b"--sandbox-compile-out"),
             None,
         ));
     }
-    if out.sandbox && out.sandbox_exec_bc && !out.rlimit_child {
+    if out.sandbox.sandbox && out.sandbox.sandbox_exec_bc && !out.sandbox.rlimit_child {
         return Err(refuse(
             "--sandbox-exec-bc requires --rlimit-child",
             Some(b"--sandbox-exec-bc"),
             None,
         ));
     }
-    if out.sandbox_compile_out.is_some() && out.sandbox_exec_bc {
+    if out.sandbox.sandbox_compile_out.is_some() && out.sandbox.sandbox_exec_bc {
         return Err(refuse(
             "--sandbox-compile-out and --sandbox-exec-bc cannot be combined",
             Some(b"--sandbox-compile-out"),
             Some(b"--sandbox-exec-bc"),
         ));
     }
-    if out.sandbox && out.record.is_some() {
+    if out.sandbox.sandbox && out.rewind.record.is_some() {
         return Err(refuse(
             "--record and --sandbox cannot be combined",
             Some(b"--record"),
             Some(b"--sandbox"),
         ));
     }
-    if out.sandbox && out.state_dir.is_some() {
+    if out.sandbox.sandbox && out.state_dir.is_some() {
         return Err(refuse(
             "--state-dir and --sandbox cannot be combined",
             Some(b"--state-dir"),
             Some(b"--sandbox"),
         ));
     }
-    if out.sandbox && out.watch {
+    if out.sandbox.sandbox && out.serve.watch {
         return Err(refuse(
             "--watch and --sandbox cannot be combined",
             Some(b"--watch"),
             Some(b"--sandbox"),
         ));
     }
-    if out.sandbox && !out.sandbox_exec_bc && out.file(0).ends_with(b".bc") {
+    if out.sandbox.sandbox && !out.sandbox.sandbox_exec_bc && out.file(0).ends_with(b".bc") {
         return Err(refuse(
             "mo run --sandbox requires a source file, not .bc bytecode",
             Some(out.file(0)),
             None,
         ));
     }
-    if out.lcov.is_some() && !out.coverage {
+    if out.test.lcov.is_some() && !out.test.coverage {
         return Err(refuse("--lcov requires --coverage", Some(b"--lcov"), None));
     }
-    if out.receipt && (out.list || out.source_bundle) {
+    if out.upgrade.receipt && (out.test.list || out.upgrade.source_bundle) {
         return Err(refuse(
             "--receipt cannot be combined with --list or --bundle",
             Some(b"--receipt"),
             None,
         ));
     }
-    if out.coverage && (out.list || out.mutants || out.source_bundle) {
+    if out.test.coverage && (out.test.list || out.test.mutants || out.upgrade.source_bundle) {
         return Err(refuse(
             "--coverage requires running ordinary test observations",
             Some(b"--coverage"),
             None,
         ));
     }
-    if out.recipe.is_some() {
-        if out.upgrade_from.is_some() {
+    if out.test.recipe.is_some() {
+        if out.upgrade.upgrade_from.is_some() {
             return Err(refuse(
                 "--recipe and --upgrade-from cannot be combined",
                 Some(b"--recipe"),
                 Some(b"--upgrade-from"),
             ));
         }
-        if out.migration.is_some() {
+        if out.upgrade.migration.is_some() {
             return Err(refuse(
                 "--recipe and --migrate cannot be combined",
                 Some(b"--recipe"),
@@ -2555,7 +2775,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
                 Some(b"--emit"),
             ));
         }
-        if out.actor.is_some() {
+        if out.serve.actor.is_some() {
             return Err(refuse(
                 "--recipe and --actor cannot be combined",
                 Some(b"--recipe"),
@@ -2570,7 +2790,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             Some(b"--emit"),
         ));
     }
-    if out.emit == EmitKind::Symbols && out.upgrade_from.is_some() {
+    if out.emit == EmitKind::Symbols && out.upgrade.upgrade_from.is_some() {
         return Err(refuse(
             "--upgrade-from and --emit=symbols cannot be combined",
             Some(b"--upgrade-from"),
@@ -2584,220 +2804,16 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             Some(b"--emit"),
         ));
     }
-    out.door_plan = checks;
-    if out.door_plan {
-        out.calls = MO_DOOR_PLAN_INPUTS as u32;
+    out.upgrade.door_plan = checks;
+    if out.upgrade.door_plan {
+        out.test.calls = MO_DOOR_PLAN_INPUTS as u32;
     }
-    out.sequences = if out.door_plan {
+    out.test.sequences = if out.upgrade.door_plan {
         MO_DOOR_PLAN_SEQUENCES as u32
     } else {
-        out.calls
+        out.test.calls
     };
     Ok(out)
-}
-
-fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
-    match id {
-        FlagId::Json => ("", "emit newline-delimited JSON output"),
-        FlagId::Reuse => ("", "report constructor reuse and parameter ownership"),
-        FlagId::Coverage => ("", "report line, branch, and promise coverage"),
-        FlagId::Lcov => ("FILE", "write coverage in LCOV format"),
-        FlagId::DryRun => ("", "preview changes without writing files"),
-        FlagId::List => (
-            "",
-            "list selected tests, promises, and examples without running them",
-        ),
-        FlagId::Reference => (
-            "",
-            "print the Mo Language Reference instead of the agent guide",
-        ),
-        FlagId::Only => ("NAME", "run only checks matching NAME (repeatable)"),
-        FlagId::In => ("MODULE", "run only checks declared in MODULE"),
-        FlagId::MaxStack => ("BYTES", "VM stack limit (e.g. 8MiB)"),
-        FlagId::MaxDepth => ("N", "VM call depth limit"),
-        FlagId::MaxHeap => ("BYTES", "VM heap limit (e.g. 1GiB)"),
-        FlagId::Calls => (
-            "N",
-            "maximum inputs/sequences per promise or recovery check",
-        ),
-        FlagId::Seconds => ("N", "time budget per promise in seconds"),
-        FlagId::Chaos => (
-            "",
-            "inject deterministic chaos faults into fake capabilities",
-        ),
-        FlagId::Seed => ("N", "base seed for --sim or --chaos (default 1)"),
-        FlagId::ChaosRuns => ("N", "chaos runs per check (default 16)"),
-        FlagId::Sim => (
-            "",
-            "run tests under the deterministic VOPR process simulator",
-        ),
-        FlagId::SimRuns => ("N", "simulated VOPR runs per check (default 16)"),
-        FlagId::SimDuplicates => (
-            "",
-            "inject duplicate message deliveries under --sim (implies --sim)",
-        ),
-        FlagId::SimCrashes => (
-            "",
-            "inject supervised worker crashes under --sim (implies --sim)",
-        ),
-        FlagId::SimCodeSwaps => (
-            "",
-            "inject CodeSwap signals into simulated processes under --sim (implies --sim)",
-        ),
-        FlagId::ForcePurge => (
-            "",
-            "terminate stubborn old-generation processes with CodePurged after the drain timeout",
-        ),
-        FlagId::Output => ("FILE", "output file path"),
-        FlagId::AssetDir => ("DIR", "embed assets for ReadFiles"),
-        FlagId::Record => (
-            "PATH",
-            "record a .motrace flight trace (file for run, directory for test)",
-        ),
-        FlagId::ToTest => ("", "emit a zero-I/O regression test for the trace"),
-        FlagId::Mcp => ("", "speak JSON-RPC 2.0 MCP over stdin/stdout"),
-        FlagId::Step => ("N", "move to exact VM instruction step N"),
-        FlagId::Back => ("N", "move back N VM instruction steps"),
-        FlagId::WatchVar => ("VAR", "find the exact step where local VAR last changed"),
-        FlagId::Inspect => ("PATH", "inspect a local or nested path (var.field.0)"),
-        FlagId::Port => ("N", "TCP port to listen on (0..65535)"),
-        FlagId::Data => (
-            "DIR",
-            "data/root directory for server files, state, and SQLite",
-        ),
-        FlagId::AllowHost => (
-            "HOST",
-            "additional allowed HTTP Host header for service requests",
-        ),
-        FlagId::Emit => (
-            "core|bytecode|symbols",
-            "print lowered Mo Core, disassembled bytecode, or symbol index JSON",
-        ),
-        FlagId::Failure => ("ID", "recorded failure record ID"),
-        FlagId::Export => ("FILE", "MOEX state/failure export artifact path"),
-        FlagId::Fix => ("FILE", "revised source file to replay against"),
-        FlagId::Recover => (
-            "",
-            "reconstruct state from recovery log instead of snapshot",
-        ),
-        FlagId::MaxWork => ("N", "maximum query VM work steps"),
-        FlagId::Bundle => ("", "treat FILE as a service source bundle"),
-        FlagId::UpgradeFrom => (
-            "FILE",
-            "check upgrade compatibility from an existing source file",
-        ),
-        FlagId::OldBundle => ("FILE", "previous service source bundle"),
-        FlagId::Migrate => ("MOD.FN", "migration function for state upgrade"),
-        FlagId::Upgrade => ("", "upgrade saved service state on startup"),
-        FlagId::Adopt => ("", "adopt existing service data directory"),
-        FlagId::Unconfined => ("", "disable child confinement where unavailable"),
-        FlagId::Context => ("FILE", "recorded compile context file"),
-        FlagId::Artifact => ("FILE", "MOEX state export artifact file"),
-        FlagId::Candidate => ("FILE", "candidate source file to rehearse"),
-        FlagId::AdminSocket => ("PATH", "Unix domain socket path for operator/admin tools"),
-        FlagId::Base => ("DIGEST", "expected active program source digest"),
-        FlagId::Mutants => ("", "run mutation checks after all tests pass"),
-        FlagId::Jobs => (
-            "N",
-            "worker thread count for checks and --mutants (default: available cores)",
-        ),
-        FlagId::Lib => ("DIR", "override embedded standard library with DIR"),
-        FlagId::Root => ("DIR", "starting folder for Files, ReadFiles, and Command"),
-        FlagId::StateDir => ("DIR", "separate folder for Sqlite databases"),
-        FlagId::Name => ("NAME", "installed launcher executable name"),
-        FlagId::BinDir => ("DIR", "destination directory for installed launcher"),
-        FlagId::Stdin => (
-            "",
-            "read Mo source from stdin and write formatted source to stdout",
-        ),
-        FlagId::Update => (
-            "",
-            "fetch every git dependency again and write mo.lock anew",
-        ),
-        FlagId::Bind => ("HOST", "IPv4 bind address (default 127.0.0.1)"),
-        FlagId::Watch => ("", "restart automatically when modified .mo files change"),
-        FlagId::ReadyFile => (
-            "PATH",
-            "write server readiness JSON atomically once listening",
-        ),
-        FlagId::Tests => ("", "emit bytecode including test functions"),
-        FlagId::ConfineChild => ("", "confine internal compile child process"),
-        FlagId::RlimitChild => (
-            "",
-            "apply resource limits to internal compile child process",
-        ),
-        FlagId::SandboxCompileOut => (
-            "PATH",
-            "write compiled sandbox bytecode for internal compile child",
-        ),
-        FlagId::SandboxExecBc => (
-            "",
-            "execute verified sandbox bytecode in internal run child",
-        ),
-        FlagId::Sandbox => ("", "run under fail-closed capability and OS sandbox bounds"),
-        FlagId::ReadOnly => (
-            "",
-            "deny writable Files, Sqlite, and Command capabilities in run --sandbox",
-        ),
-        FlagId::AllowHosts => (
-            "HOSTS",
-            "comma-separated host[:port] allowlist enabling Network in run --sandbox",
-        ),
-        FlagId::Timeout => (
-            "SECONDS",
-            "wall-clock timeout in seconds for run --sandbox (1..3600)",
-        ),
-        FlagId::Actor => ("NAME", "select a durable actor by name when multiple exist"),
-        FlagId::KitDir => (
-            "DIR",
-            "destination folder for copied kit files (default '.')",
-        ),
-        FlagId::KitFrom => ("DIR", "local folder containing kit.toml and .mo files"),
-        FlagId::Force => ("", "overwrite existing destination files when adding a kit"),
-        FlagId::Recipe => (
-            "PATH",
-            "verify an implementation against a Spec Recipe directory or recipe.toml",
-        ),
-        FlagId::View => (
-            "MOD.FN",
-            "pure fn(State) : Text function for custom statechart node labels",
-        ),
-        FlagId::MaxStates => ("N", "maximum concrete states to explore (default 512)"),
-        FlagId::StatechartMaxDepth => ("N", "maximum BFS exploration depth (default 8, max 32)"),
-        FlagId::StatechartToTest => (
-            "PATH",
-            "write a runnable Mo test replaying the shortest counterexample",
-        ),
-        FlagId::AllowViolations => (
-            "",
-            "exit 0 even when statechart exploration finds a promise violation",
-        ),
-        FlagId::AllowAlarms => ("", "exit 0 even when Trust Receipt alarms fire on mo diff"),
-        FlagId::Receipt => (
-            "",
-            "emit a deterministic machine-generated verification receipt",
-        ),
-        FlagId::Compare => (
-            "FN_A:FN_B",
-            "compare two benchmark functions in alternating A/B trials",
-        ),
-        FlagId::Trials => ("N", "measured trials per benchmark (5..200, default 11)"),
-        FlagId::Warmup => ("N", "unmeasured warmup rounds before timing (default 2)"),
-        FlagId::AllowDebug => (
-            "",
-            "allow running mo bench on a debug build (for self-tests only)",
-        ),
-        FlagId::BlackBox => ("", "run only external *_test.mo black-box boundary tests"),
-        FlagId::Changed => (
-            "",
-            "scope --mutants to functions modified in git diff (default HEAD)",
-        ),
-        FlagId::Engine => ("vm|jit", "bytecode execution engine"),
-        FlagId::Schedulers => (
-            "N",
-            "number of OS scheduler worker threads (default: available cores)",
-        ),
-    }
 }
 
 fn command_help_summary(command: Command) -> (&'static str, &'static str) {
@@ -2977,7 +2993,7 @@ pub fn format_help(command: Option<Command>) -> String {
                     continue;
                 }
                 let name = std::str::from_utf8(spec.name).unwrap_or("");
-                let (placeholder, flag_desc) = flag_help_meta(spec.id);
+                let (placeholder, flag_desc) = (spec.placeholder, spec.help);
                 let label = if spec.prefix {
                     format!("{name}{placeholder}")
                 } else if placeholder.is_empty() {

@@ -217,7 +217,7 @@ fn cli_parser_commands_flags_and_errors() {
     ]))
     .expect("fetch");
     assert_eq!(f.command, Command::Fetch);
-    assert_eq!(f.fetch_failure, 42);
+    assert_eq!(f.upgrade.fetch_failure, 42);
 
     assert!(valid_install_name(b"my_tool-1.2"));
     assert!(!valid_install_name(b"-bad"));

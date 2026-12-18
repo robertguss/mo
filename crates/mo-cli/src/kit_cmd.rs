@@ -62,91 +62,6 @@ fn valid_kit_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (idx, b) in line.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match b {
-            b'\\' if in_quotes => escaped = true,
-            b'"' => in_quotes = !in_quotes,
-            b'#' if !in_quotes => return line[..idx].trim_end(),
-            _ => {}
-        }
-    }
-    line
-}
-
-fn parse_quoted(val: &str) -> Result<String, String> {
-    let bytes = val.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
-        return Err(format!("expected quoted string in kit.toml, got {val}"));
-    }
-    let mut out = String::new();
-    let mut chars = val[1..val.len() - 1].chars();
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            return Err(format!("unescaped quote in kit.toml string: {val}"));
-        }
-        if c == '\\' {
-            let esc = chars
-                .next()
-                .ok_or_else(|| "unterminated escape in kit.toml".to_string())?;
-            match esc {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                _ => return Err(format!("unsupported escape '\\{esc}' in kit.toml")),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    Ok(out)
-}
-
-fn parse_array(val: &str) -> Result<Vec<String>, String> {
-    let inner = val
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .ok_or_else(|| format!("expected list in kit.toml, got {val}"))?
-        .trim();
-    if inner.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut items = Vec::new();
-    let mut start = 0usize;
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (idx, b) in inner.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match b {
-            b'\\' if in_quotes => escaped = true,
-            b'"' => in_quotes = !in_quotes,
-            b',' if !in_quotes => {
-                items.push(parse_quoted(inner[start..idx].trim())?);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    if in_quotes {
-        return Err("unterminated string in kit.toml list".to_string());
-    }
-    let tail = inner[start..].trim();
-    if !tail.is_empty() {
-        items.push(parse_quoted(tail)?);
-    }
-    Ok(items)
-}
-
 fn load_local_kit(dir: &Path) -> Result<LoadedKit, String> {
     let meta = fs::symlink_metadata(dir)
         .map_err(|e| format!("cannot access kit directory '{}': {e}", dir.display()))?;
@@ -174,57 +89,71 @@ fn load_local_kit(dir: &Path) -> Result<LoadedKit, String> {
     if raw_bytes.len() as u64 > MO_LIMIT_MANIFEST_SIZE {
         return Err("kit.toml exceeds manifest size limit".to_string());
     }
-    let raw = String::from_utf8(raw_bytes)
-        .map_err(|_| format!("'{}' is not valid UTF-8", manifest_path.display()))?;
-    let mut in_kit = false;
-    let mut seen_keys = HashSet::new();
+    let doc = mo_base::parse_toml_bytes(&raw_bytes).map_err(|e| match e {
+        mo_base::TomlError::ForbiddenExecKey(key) => {
+            format!("key '{key}' is forbidden in kit.toml (Layer 0: zero build-time execution)")
+        }
+        mo_base::TomlError::InvalidUtf8 => {
+            format!("'{}' is not valid UTF-8", manifest_path.display())
+        }
+        mo_base::TomlError::KeyOutsideSection => {
+            "kit.toml keys must appear under [kit]".to_string()
+        }
+        other => format!("kit.toml: {other}"),
+    })?;
     let mut name = None;
     let mut summary = None;
     let mut requires = Vec::new();
     let mut capabilities = Vec::new();
     let mut file_names = Vec::new();
 
-    for raw_line in raw.lines() {
-        let line = strip_toml_comment(raw_line.trim()).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let sec = line[1..line.len() - 1].trim();
-            if sec == "kit" {
-                if in_kit {
-                    return Err("duplicate [kit] section in kit.toml".to_string());
-                }
-                in_kit = true;
-                continue;
-            }
+    for section in &doc.sections {
+        if section.name != "kit" {
             return Err(format!(
-                "unsupported section '[{sec}]' in kit.toml (only [kit] is permitted)"
+                "unsupported section '[{}]' in kit.toml (only [kit] is permitted)",
+                section.name
             ));
         }
-        if !in_kit {
-            return Err("kit.toml keys must appear under [kit]".to_string());
-        }
-        let (key, val) = line
-            .split_once('=')
-            .ok_or_else(|| format!("malformed line in kit.toml: {line}"))?;
-        let key = key.trim();
-        let val = val.trim();
-        if !seen_keys.insert(key.to_string()) {
-            return Err(format!("duplicate key '{key}' in kit.toml"));
-        }
-        match key {
-            "name" => name = Some(parse_quoted(val)?),
-            "summary" => summary = Some(parse_quoted(val)?),
-            "requires" => requires = parse_array(val)?,
-            "capabilities" => capabilities = parse_array(val)?,
-            "files" => file_names = parse_array(val)?,
-            "build" | "hooks" | "scripts" | "postinstall" | "preinstall" | "macros" => {
-                return Err(format!(
-                    "key '{key}' is forbidden in kit.toml (Layer 0: zero build-time execution)"
-                ));
+        for (key, val) in &section.entries {
+            match key.as_str() {
+                "name" => {
+                    name = Some(
+                        val.as_str()
+                            .ok_or_else(|| {
+                                "expected quoted string for 'name' in kit.toml".to_string()
+                            })?
+                            .to_string(),
+                    );
+                }
+                "summary" => {
+                    summary = Some(
+                        val.as_str()
+                            .ok_or_else(|| {
+                                "expected quoted string for 'summary' in kit.toml".to_string()
+                            })?
+                            .to_string(),
+                    );
+                }
+                "requires" => {
+                    requires = val
+                        .as_array()
+                        .ok_or_else(|| "expected list for 'requires' in kit.toml".to_string())?
+                        .to_vec();
+                }
+                "capabilities" => {
+                    capabilities = val
+                        .as_array()
+                        .ok_or_else(|| "expected list for 'capabilities' in kit.toml".to_string())?
+                        .to_vec();
+                }
+                "files" => {
+                    file_names = val
+                        .as_array()
+                        .ok_or_else(|| "expected list for 'files' in kit.toml".to_string())?
+                        .to_vec();
+                }
+                other => return Err(format!("unknown key '{other}' in kit.toml")),
             }
-            other => return Err(format!("unknown key '{other}' in kit.toml")),
         }
     }
 
@@ -394,10 +323,10 @@ pub fn run_kit(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32
 
 fn run_list(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     if cli.files.len() > 1
-        || cli.kit_from.is_some()
-        || cli.kit_dir.is_some()
+        || cli.kit.from.is_some()
+        || cli.kit.dir.is_some()
         || cli.dry_run
-        || cli.force
+        || cli.kit.force
     {
         return fail_kit_usage(cli, "mo kit list accepts only --json", output, errors);
     }
@@ -437,7 +366,7 @@ fn resolve_target_kit(cli: &Cli) -> Result<LoadedKit, (i32, String)> {
             std::str::from_utf8(b).map_err(|_| (2, "kit name must be valid UTF-8".to_string()))
         })
         .transpose()?;
-    match (&cli.kit_from, name_arg) {
+    match (&cli.kit.from, name_arg) {
         (Some(_), Some(_)) => Err((
             2,
             "pass either a kit name or --from DIR, not both".to_string(),
@@ -449,7 +378,7 @@ fn resolve_target_kit(cli: &Cli) -> Result<LoadedKit, (i32, String)> {
 }
 
 fn run_show(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
-    if cli.kit_dir.is_some() || cli.dry_run || cli.force {
+    if cli.kit.dir.is_some() || cli.dry_run || cli.kit.force {
         return fail_kit_usage(
             cli,
             "mo kit show accepts only a kit name or --from DIR and --json",
@@ -499,7 +428,8 @@ fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
         Err((status, msg)) => return fail_kit_status(cli, status, &msg, output, errors),
     };
     let dest_dir = cli
-        .kit_dir
+        .kit
+        .dir
         .as_deref()
         .map(|b| bytes_to_path(b).into_owned())
         .unwrap_or_else(|| Path::new(".").to_path_buf());
@@ -560,7 +490,7 @@ fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
             errors,
         );
     }
-    if !conflicts.is_empty() && !cli.force {
+    if !conflicts.is_empty() && !cli.kit.force {
         return fail_kit(
             cli,
             &format!(
@@ -585,7 +515,7 @@ fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
         let dir_bytes = dest_dir.as_os_str().as_encoded_bytes();
         for f in &kit.files {
             let target = dest_dir.join(&f.name);
-            let write_res = if cli.force {
+            let write_res = if cli.kit.force {
                 write_atomic_file(
                     dir_bytes,
                     &f.name,

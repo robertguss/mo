@@ -233,7 +233,7 @@ pub fn run_rewind(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> 
             return 1;
         }
     };
-    if cli.mcp {
+    if cli.rewind.mcp {
         return serve_mcp(
             "mo-rewind",
             None,
@@ -246,7 +246,7 @@ pub fn run_rewind(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> 
 
     let mut out = String::new();
     let json = cli.json;
-    if let Some(fix) = cli.revised.as_deref() {
+    if let Some(fix) = cli.upgrade.revised.as_deref() {
         let fix_path = bytes_to_path(fix);
         let result = session.verify_fix(None, Some(fix_path.as_ref()));
         if json {
@@ -265,7 +265,7 @@ pub fn run_rewind(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> 
         };
     }
     let mut positioned: Option<StepSnapshot> = None;
-    if let Some(step) = cli.rewind_step {
+    if let Some(step) = cli.rewind.step {
         match session.goto(step) {
             Ok(snap) => positioned = Some(snap),
             Err(msg) => {
@@ -273,7 +273,7 @@ pub fn run_rewind(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> 
                 return 1;
             }
         }
-    } else if let Some(back) = cli.rewind_back {
+    } else if let Some(back) = cli.rewind.back {
         match session.back(back) {
             Ok(snap) => positioned = Some(snap),
             Err(msg) => {
@@ -282,7 +282,7 @@ pub fn run_rewind(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> 
             }
         }
     }
-    if let Some(var) = cli.watch_var.as_deref() {
+    if let Some(var) = cli.rewind.watch_var.as_deref() {
         let name = String::from_utf8_lossy(var).into_owned();
         match session.watch_var(&name, None) {
             Ok(result) => {
@@ -308,7 +308,7 @@ pub fn run_rewind(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> 
                 return 1;
             }
         }
-    } else if let Some(expr) = cli.inspect_expr.as_deref() {
+    } else if let Some(expr) = cli.rewind.inspect_expr.as_deref() {
         let text = String::from_utf8_lossy(expr).into_owned();
         let (name, path) = split_inspect(&text);
         match session.inspect(&name, path.as_deref()) {

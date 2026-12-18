@@ -81,7 +81,7 @@ fn mo_kit_list_show_add_dry_run_overwrite_and_local_from() -> Result<(), Box<dyn
     assert!(target.join("auth.mo").is_file());
     assert!(target.join("session.mo").is_file());
 
-    let (status, _, stderr) = run_mo(&target, &["test", "auth.mo"])?;
+    let (status, _, stderr) = run_mo(&target, &["test", "--seconds", "10", "auth.mo"])?;
     assert_eq!(status, Some(0), "copied kit must pass mo test: {stderr}");
 
     fs::write(target.join("auth.mo"), "module Auth\n")?;
@@ -151,7 +151,7 @@ fn mo_kit_list_show_add_dry_run_overwrite_and_local_from() -> Result<(), Box<dyn
         let (status, _, stderr) = run_mo(&work, &["kit", "add", kit, "--dir", starter_str])?;
         assert_eq!(status, Some(0), "kit add {kit} failed: {stderr}");
     }
-    let (status, stdout, stderr) = run_mo(&starter_dir, &["test", "main.mo"])?;
+    let (status, stdout, stderr) = run_mo(&starter_dir, &["test", "--seconds", "10", "main.mo"])?;
     assert_eq!(
         status,
         Some(0),

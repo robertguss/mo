@@ -53,10 +53,9 @@ for family, body in re.findall(
     operations.update({(family, tag): wire for tag, wire in pairs if wire in spellings})
 
 # Parameterized constructors are not in the nullary tables. Check their actual
-# codec clauses too, rather than assuming that a known name still exists.
-schema = (defs_dir / "text_schema.def").read_text()
+# Lean codec clauses too, rather than assuming that a known name still exists.
 for family, tag, wire in [("LIST", "LIT", "lit"), ("LIST", "ZIP", "zip"), ("MAP", "LIT", "lit")]:
-    if f"MO_CORE_{family}_OP_{tag}" in schema and re.search(rf'\| \.{wire}\b', lean):
+    if re.search(rf'\| \.{wire}\b', lean):
         operations[family, tag] = wire
 
 families = {"BIGINT": "BIG", "DECIMAL": "DEC", "DURATION": "TIME", "UNICODE16": "UNICODE"}

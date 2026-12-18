@@ -25,6 +25,9 @@ path = "src/bin/test_cli.rs"
 default = ["jit"]
 jit = ["mo-service/jit", "mo-vm/jit"]
 
+[build-dependencies]
+mo-base.workspace = true
+
 [dependencies]
 mo-base.workspace = true
 mo-bytecode.workspace = true
@@ -48,6 +51,7 @@ thiserror.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
 
 [dev-dependencies]
+mo-core = { workspace = true, features = ["codec-parse"] }
 rcgen.workspace = true
 rustls.workspace = true
 

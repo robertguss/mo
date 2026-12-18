@@ -320,118 +320,60 @@ pub fn tree_sha256(dir: &Path) -> Option<String> {
     hash_folder(dir, "", 0, &mut hasher, &mut budget).then(|| hex(&hasher.finalize()))
 }
 
-fn parse_lock_table(table: &str) -> Option<Vec<(String, String)>> {
-    let bytes = table.as_bytes();
-    let mut pos = 0usize;
-    let mut out = Vec::new();
-    let skip_ws = |p: &mut usize| {
-        while *p < bytes.len() && (bytes[*p] == b' ' || bytes[*p] == b'\t') {
-            *p += 1;
-        }
-    };
-    skip_ws(&mut pos);
-    if bytes.get(pos) == Some(&b'}') {
-        return Some(out);
-    }
-    loop {
-        skip_ws(&mut pos);
-        let k_start = pos;
-        while pos < bytes.len()
-            && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_' || bytes[pos] == b'-')
-        {
-            pos += 1;
-        }
-        if pos == k_start {
-            return None;
-        }
-        let key = table[k_start..pos].to_string();
-        skip_ws(&mut pos);
-        if bytes.get(pos) != Some(&b'=') {
-            return None;
-        }
-        pos += 1;
-        skip_ws(&mut pos);
-        if bytes.get(pos) != Some(&b'"') {
-            return None;
-        }
-        pos += 1;
-        let v_start = pos;
-        while pos < bytes.len() && bytes[pos] != b'"' {
-            if bytes[pos] == b'\\' {
-                return None;
-            }
-            pos += 1;
-        }
-        if bytes.get(pos) != Some(&b'"') {
-            return None;
-        }
-        let val = table[v_start..pos].to_string();
-        pos += 1;
-        out.push((key, val));
-        skip_ws(&mut pos);
-        if bytes.get(pos) == Some(&b'}') {
-            pos += 1;
-            skip_ws(&mut pos);
-            return (pos == bytes.len()).then_some(out);
-        }
-        if bytes.get(pos) != Some(&b',') {
-            return None;
-        }
-        pos += 1;
-    }
-}
-
 #[must_use]
 pub fn read_lock_str(text: &str) -> Option<Vec<LockEntry>> {
-    if text.len() as u64 > MO_LIMIT_LOCK_SIZE {
+    if text.len() as u64 > MO_LIMIT_LOCK_SIZE || text.contains('\\') {
         return None;
     }
+    let doc = mo_base::parse_toml_str(text).ok()?;
     let mut entries = Vec::new();
-    for line in text.lines() {
-        if line.is_empty() || line.starts_with('#') || line == "[packages]" {
-            continue;
-        }
-        let (folder, table) = line.split_once(" = { ")?;
-        let pairs = parse_lock_table(table)?;
-        let get = |k: &str| {
-            pairs
-                .iter()
-                .find(|(pk, _)| pk == k)
-                .map(|(_, v)| v.as_str())
-        };
-        let git = get("git")?.to_string();
-        if !git_url_allowed(&git)
-            || entries.len() as u64 >= MO_LIMIT_DEPENDENCIES
-            || entries.iter().any(|e: &LockEntry| e.folder == folder)
-        {
+    for section in &doc.sections {
+        if section.name != "packages" {
             return None;
         }
-        let subdir = get("subdir").map(ToOwned::to_owned);
-        if let Some(ref sub) = subdir
-            && !git_subdir_allowed(sub)
-        {
-            return None;
+        for (folder, val) in &section.entries {
+            let pairs = val.as_inline_table()?;
+            let get = |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(pk, _)| pk == k)
+                    .and_then(|(_, v)| v.as_str())
+            };
+            let git = get("git")?.to_string();
+            if !git_url_allowed(&git)
+                || entries.len() as u64 >= MO_LIMIT_DEPENDENCIES
+                || entries.iter().any(|e: &LockEntry| e.folder == *folder)
+            {
+                return None;
+            }
+            let subdir = get("subdir").map(ToOwned::to_owned);
+            if let Some(ref sub) = subdir
+                && !git_subdir_allowed(sub)
+            {
+                return None;
+            }
+            let selector = match (get("version"), get("rev")) {
+                (Some(ver), None) => GitSelector::Version(SemVer::parse(ver)?),
+                (None, Some(rev)) if git_rev_allowed(rev) => GitSelector::Rev(rev.to_string()),
+                _ => return None,
+            };
+            let legacy = matches!(&selector, GitSelector::Rev(rev)
+                if subdir.is_none() && *folder == legacy_vendor_folder(&git, rev));
+            if !legacy && *folder != vendor_folder(&git, subdir.as_deref(), &selector.folder_key())
+            {
+                return None;
+            }
+            let commit = get("commit")?.to_string();
+            let sha256 = get("sha256")?.to_string();
+            entries.push(LockEntry {
+                folder: folder.clone(),
+                git,
+                subdir,
+                selector,
+                commit,
+                sha256,
+            });
         }
-        let selector = match (get("version"), get("rev")) {
-            (Some(ver), None) => GitSelector::Version(SemVer::parse(ver)?),
-            (None, Some(rev)) if git_rev_allowed(rev) => GitSelector::Rev(rev.to_string()),
-            _ => return None,
-        };
-        let legacy = matches!(&selector, GitSelector::Rev(rev)
-            if subdir.is_none() && folder == legacy_vendor_folder(&git, rev));
-        if !legacy && folder != vendor_folder(&git, subdir.as_deref(), &selector.folder_key()) {
-            return None;
-        }
-        let commit = get("commit")?.to_string();
-        let sha256 = get("sha256")?.to_string();
-        entries.push(LockEntry {
-            folder: folder.to_string(),
-            git,
-            subdir,
-            selector,
-            commit,
-            sha256,
-        });
     }
     Some(entries)
 }

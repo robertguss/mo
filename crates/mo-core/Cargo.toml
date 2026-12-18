@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+codec-parse = []
+
 [dependencies]
 mo-base.workspace = true
 mo-def.workspace = true

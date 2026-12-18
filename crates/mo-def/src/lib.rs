@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 
+pub mod capability;
+pub mod sig;
 pub mod stdlib_types;
+
+pub use capability::Capability;
+pub use sig::{SigAbility, SigDesc, SigType};
 
 use std::fmt;
 
@@ -66,6 +71,7 @@ pub struct PrimInfo {
     pub module: &'static str,
     pub name: &'static str,
     pub signature: &'static str,
+    pub sig: SigDesc,
     pub params: &'static str,
     pub bugs: &'static str,
 }
@@ -77,6 +83,7 @@ pub struct HostOpInfo {
     pub module: &'static str,
     pub name: &'static str,
     pub signature: &'static str,
+    pub sig: SigDesc,
     pub params: &'static str,
     pub bugs: &'static str,
     pub spec_only: bool,

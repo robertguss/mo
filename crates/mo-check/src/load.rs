@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use mo_base::{
-    DiagBag, Diagnostic, Label, SourceError, SourceMap, Span, module_path, utf8::is_valid_utf8,
+    DiagBag, Diagnostic, Label, SourceError, SourceMap, Span, TomlError, module_path,
+    parse_toml_bytes,
 };
 use mo_def::ErrorCode;
 use mo_def::limits::{
@@ -1185,141 +1186,47 @@ impl<'s, 'd> Loader<'s, 'd> {
         Some(raw)
     }
 
-    fn is_forbidden_exec_key(name: &str) -> bool {
-        name.split('.').any(|seg| {
-            matches!(
-                seg.to_ascii_lowercase().as_str(),
-                "build" | "hooks" | "scripts" | "postinstall" | "preinstall" | "macros"
-            )
-        })
-    }
-
     fn parse_manifest_bytes(&mut self, manifest_path: &[u8], raw: &[u8]) -> Option<ParsedManifest> {
-        if raw.contains(&0) {
-            self.manifest_error(manifest_path, "mo.toml contains a NUL byte", None);
-            return None;
-        }
-        if !is_valid_utf8(raw) {
-            self.manifest_error(manifest_path, "mo.toml is not valid UTF-8", None);
-            return None;
-        }
-        let Ok(text) = std::str::from_utf8(raw) else {
-            self.manifest_error(manifest_path, "mo.toml is not valid UTF-8", None);
-            return None;
-        };
-
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Section {
-            None,
-            Package,
-            Deps,
-        }
-
-        let mut section = Section::None;
-        let mut seen_pkg = false;
-        let mut pkg_name: Option<String> = None;
-        let mut pkg_version: Option<String> = None;
-        let mut bundle_prefix = None;
-        let mut bundle_allow = None;
-        let mut seen_deps = false;
-        let mut deps: Vec<ParsedDep> = Vec::new();
-
-        for raw_line in text.split('\n') {
-            let line_full = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            let lb = line_full.as_bytes();
-
-            let mut in_quotes = false;
-            let mut clean_end = lb.len();
-            let mut i = 0usize;
-            while i < lb.len() {
-                let c = lb[i];
-                if !in_quotes && c == b'#' {
-                    clean_end = i;
-                    break;
-                }
-                if (c < 0x20 && c != b'\t') || c == 0x7f {
-                    self.manifest_error(
-                        manifest_path,
-                        "mo.toml contains an invalid control byte",
-                        None,
-                    );
-                    return None;
-                }
-                if c == b'"' {
-                    in_quotes = !in_quotes;
-                } else if in_quotes && c == b'\\' && i + 1 < lb.len() {
-                    i += 1;
-                }
-                i += 1;
+        let doc = match parse_toml_bytes(raw) {
+            Ok(doc) => doc,
+            Err(TomlError::NulByte) => {
+                self.manifest_error(manifest_path, "mo.toml contains a NUL byte", None);
+                return None;
             }
-            if in_quotes {
+            Err(TomlError::InvalidUtf8) => {
+                self.manifest_error(manifest_path, "mo.toml is not valid UTF-8", None);
+                return None;
+            }
+            Err(TomlError::ControlByte) => {
+                self.manifest_error(
+                    manifest_path,
+                    "mo.toml contains an invalid control byte",
+                    None,
+                );
+                return None;
+            }
+            Err(TomlError::UnterminatedString) => {
                 self.manifest_error(manifest_path, "unterminated string in mo.toml", None);
                 return None;
             }
-
-            let trimmed = line_full[..clean_end].trim_matches([' ', '\t']);
-            if trimmed.is_empty() {
-                continue;
+            Err(TomlError::MalformedSection) => {
+                self.manifest_error(
+                    manifest_path,
+                    "malformed section header in mo.toml",
+                    Some("Write [package] or [dependencies] on its own line."),
+                );
+                return None;
             }
-            let bytes = trimmed.as_bytes();
-            if bytes[0] == b'[' {
-                if *bytes.last().unwrap_or(&0) != b']' {
-                    self.manifest_error(
-                        manifest_path,
-                        "malformed section header in mo.toml",
-                        Some("Write [package] or [dependencies] on its own line."),
-                    );
-                    return None;
-                }
-                let sec_name = trimmed[1..trimmed.len() - 1].trim_matches([' ', '\t']);
-                match sec_name {
-                    "package" => {
-                        if seen_pkg {
-                            self.manifest_error(
-                                manifest_path,
-                                "duplicate [package] section in mo.toml",
-                                None,
-                            );
-                            return None;
-                        }
-                        seen_pkg = true;
-                        section = Section::Package;
-                    }
-                    "dependencies" => {
-                        if seen_deps {
-                            self.manifest_error(
-                                manifest_path,
-                                "duplicate [dependencies] section in mo.toml",
-                                None,
-                            );
-                            return None;
-                        }
-                        seen_deps = true;
-                        section = Section::Deps;
-                    }
-                    _ if Self::is_forbidden_exec_key(sec_name) => {
-                        self.manifest_error(
-                            manifest_path,
-                            "build scripts, hooks, and macros are forbidden in mo.toml",
-                            Some(
-                                "Mo permits zero build-time code execution (Layer 0); only [package] and [dependencies] are allowed.",
-                            ),
-                        );
-                        return None;
-                    }
-                    _ => {
-                        self.manifest_error(
-                            manifest_path,
-                            "unknown section in mo.toml",
-                            Some("Only [package] and [dependencies] are supported in mo.toml."),
-                        );
-                        return None;
-                    }
-                }
-                continue;
+            Err(TomlError::DuplicateSection(sec)) => {
+                let msg = match sec.as_str() {
+                    "package" => "duplicate [package] section in mo.toml",
+                    "dependencies" => "duplicate [dependencies] section in mo.toml",
+                    _ => "duplicate section in mo.toml",
+                };
+                self.manifest_error(manifest_path, msg, None);
+                return None;
             }
-
-            if section == Section::None {
+            Err(TomlError::KeyOutsideSection) => {
                 self.manifest_error(
                     manifest_path,
                     "keys in mo.toml must appear under [package] or [dependencies]",
@@ -1327,383 +1234,349 @@ impl<'s, 'd> Loader<'s, 'd> {
                 );
                 return None;
             }
-
-            let mut p = 0usize;
-            let Some(key) = toml_parse_bare_key(trimmed, &mut p) else {
+            Err(TomlError::InvalidKey) => {
                 self.manifest_error(manifest_path, "invalid key in mo.toml", None);
                 return None;
-            };
-            toml_skip_ws(bytes, &mut p);
-            if p >= bytes.len() || bytes[p] != b'=' {
+            }
+            Err(TomlError::MissingEquals) => {
                 self.manifest_error(manifest_path, "expected '=' after key in mo.toml", None);
                 return None;
             }
-            p += 1;
-            toml_skip_ws(bytes, &mut p);
+            Err(TomlError::ForbiddenExecKey(_)) => {
+                self.manifest_error(
+                    manifest_path,
+                    "build scripts, hooks, and macros are forbidden in mo.toml",
+                    Some(
+                        "Mo permits zero build-time code execution (Layer 0); only [package] and [dependencies] are allowed.",
+                    ),
+                );
+                return None;
+            }
+            Err(TomlError::TrailingComma) => {
+                self.manifest_error(
+                    manifest_path,
+                    "trailing comma in dependency inline table in mo.toml",
+                    None,
+                );
+                return None;
+            }
+            Err(TomlError::TrailingTokens) => {
+                self.manifest_error(manifest_path, "unexpected trailing tokens in mo.toml", None);
+                return None;
+            }
+            Err(TomlError::DuplicateKey {
+                section,
+                key,
+                in_table,
+            }) => {
+                let msg = if in_table {
+                    format!("duplicate {key} key in dependency table")
+                } else if section == "package" && key == "name" {
+                    "duplicate package name in mo.toml".to_string()
+                } else if section == "package" && key == "version" {
+                    "duplicate package version in mo.toml".to_string()
+                } else if section == "dependencies" {
+                    "duplicate dependency key in mo.toml".to_string()
+                } else {
+                    format!("duplicate {key} key in mo.toml")
+                };
+                self.manifest_error(manifest_path, &msg, None);
+                return None;
+            }
+            Err(TomlError::InvalidValue {
+                section,
+                key,
+                in_table,
+            }) => {
+                let msg = if in_table && key == "allow" {
+                    "allow in mo.toml must be a list of capability names"
+                } else if in_table {
+                    "dependency fields in mo.toml must be strings"
+                } else if section == "package" {
+                    "package fields in mo.toml must be strings"
+                } else if section == "dependencies" {
+                    "a dependency in mo.toml must be an inline table { path = \"...\" }"
+                } else {
+                    "invalid value in mo.toml"
+                };
+                self.manifest_error(manifest_path, msg, None);
+                return None;
+            }
+        };
 
-            match section {
-                Section::None => unreachable!(),
-                Section::Package => {
-                    if Self::is_forbidden_exec_key(key) {
-                        self.manifest_error(
-                            manifest_path,
-                            "build scripts, hooks, and macros are forbidden in mo.toml",
-                            Some(
-                                "Mo permits zero build-time code execution (Layer 0); supported [package] keys are name and version.",
-                            ),
-                        );
-                        return None;
+        let mut seen_pkg = false;
+        let mut pkg_name: Option<String> = None;
+        let mut pkg_version: Option<String> = None;
+        let mut bundle_prefix = None;
+        let mut bundle_allow = None;
+        let mut deps: Vec<ParsedDep> = Vec::new();
+
+        for section in &doc.sections {
+            match section.name.as_str() {
+                "package" => {
+                    seen_pkg = true;
+                    for (key, val) in &section.entries {
+                        let Some(val) = val.as_str() else {
+                            self.manifest_error(
+                                manifest_path,
+                                "package fields in mo.toml must be strings",
+                                None,
+                            );
+                            return None;
+                        };
+                        if key == "name" {
+                            if val.is_empty() {
+                                self.manifest_error(
+                                    manifest_path,
+                                    "package name in mo.toml cannot be empty",
+                                    None,
+                                );
+                                return None;
+                            }
+                            pkg_name = Some(val.to_string());
+                        } else if key == "version" {
+                            if val.is_empty() {
+                                self.manifest_error(
+                                    manifest_path,
+                                    "package version in mo.toml cannot be empty",
+                                    None,
+                                );
+                                return None;
+                            }
+                            pkg_version = Some(val.to_string());
+                        } else if self.virtual_bundle && key == "bundle-prefix" {
+                            if !val.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+                                || !val.bytes().all(|b| b.is_ascii_alphanumeric())
+                                || val == "UpgradeOld"
+                            {
+                                self.manifest_error(
+                                    manifest_path,
+                                    "invalid bundled package prefix",
+                                    None,
+                                );
+                                return None;
+                            }
+                            bundle_prefix = Some(val.to_string());
+                        } else if self.virtual_bundle && key == "bundle-allow" {
+                            let names: Vec<String> = if val.is_empty() {
+                                Vec::new()
+                            } else {
+                                val.split(',').map(str::to_string).collect()
+                            };
+                            if !names.iter().all(|n| is_capability_name(n)) {
+                                self.manifest_error(
+                                    manifest_path,
+                                    "invalid bundled capability ceiling",
+                                    None,
+                                );
+                                return None;
+                            }
+                            bundle_allow = Some(names);
+                        } else {
+                            self.manifest_error(
+                                manifest_path,
+                                "unknown key under [package] in mo.toml",
+                                Some("Supported [package] keys are name and version."),
+                            );
+                            return None;
+                        }
                     }
-                    let Some(val) = toml_parse_string(trimmed, &mut p) else {
-                        self.manifest_error(
-                            manifest_path,
-                            "package fields in mo.toml must be strings",
-                            None,
-                        );
-                        return None;
-                    };
-                    toml_skip_ws(bytes, &mut p);
-                    if p != bytes.len() {
-                        self.manifest_error(
-                            manifest_path,
-                            "unexpected trailing tokens in mo.toml",
-                            None,
-                        );
-                        return None;
-                    }
-                    if key == "name" {
-                        if pkg_name.is_some() {
-                            self.manifest_error(
-                                manifest_path,
-                                "duplicate package name in mo.toml",
-                                None,
-                            );
-                            return None;
-                        }
-                        if val.is_empty() {
-                            self.manifest_error(
-                                manifest_path,
-                                "package name in mo.toml cannot be empty",
-                                None,
-                            );
-                            return None;
-                        }
-                        pkg_name = Some(val);
-                    } else if key == "version" {
-                        if pkg_version.is_some() {
-                            self.manifest_error(
-                                manifest_path,
-                                "duplicate package version in mo.toml",
-                                None,
-                            );
-                            return None;
-                        }
-                        if val.is_empty() {
-                            self.manifest_error(
-                                manifest_path,
-                                "package version in mo.toml cannot be empty",
-                                None,
-                            );
-                            return None;
-                        }
-                        pkg_version = Some(val);
-                    } else if self.virtual_bundle && key == "bundle-prefix" {
-                        if bundle_prefix.is_some()
-                            || !val.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
-                            || !val.bytes().all(|b| b.is_ascii_alphanumeric())
-                            || val == "UpgradeOld"
+                }
+                "dependencies" => {
+                    for (key, val) in &section.entries {
+                        let norm_key = normalize_dep_key(key);
+                        if deps
+                            .iter()
+                            .any(|prev| normalize_dep_key(&prev.key) == norm_key)
                         {
                             self.manifest_error(
                                 manifest_path,
-                                "invalid bundled package prefix",
+                                "duplicate dependency key in mo.toml",
                                 None,
                             );
                             return None;
                         }
-                        bundle_prefix = Some(val);
-                    } else if self.virtual_bundle && key == "bundle-allow" {
-                        let names: Vec<String> = if val.is_empty() {
-                            Vec::new()
-                        } else {
-                            val.split(',').map(str::to_string).collect()
-                        };
-                        if bundle_allow.is_some() || !names.iter().all(|n| is_capability_name(n)) {
+                        if (deps.len() as u64) >= MO_LIMIT_DEPENDENCIES {
                             self.manifest_error(
                                 manifest_path,
-                                "invalid bundled capability ceiling",
+                                "too many dependencies in mo.toml",
                                 None,
                             );
                             return None;
                         }
-                        bundle_allow = Some(names);
-                    } else {
-                        self.manifest_error(
-                            manifest_path,
-                            "unknown key under [package] in mo.toml",
-                            Some("Supported [package] keys are name and version."),
-                        );
-                        return None;
-                    }
-                }
-                Section::Deps => {
-                    let norm_key = normalize_dep_key(key);
-                    if deps
-                        .iter()
-                        .any(|prev| normalize_dep_key(&prev.key) == norm_key)
-                    {
-                        self.manifest_error(
-                            manifest_path,
-                            "duplicate dependency key in mo.toml",
-                            None,
-                        );
-                        return None;
-                    }
-                    if (deps.len() as u64) >= MO_LIMIT_DEPENDENCIES {
-                        self.manifest_error(
-                            manifest_path,
-                            "too many dependencies in mo.toml",
-                            None,
-                        );
-                        return None;
-                    }
-                    if p >= bytes.len() || bytes[p] != b'{' || *bytes.last().unwrap_or(&0) != b'}' {
-                        self.manifest_error(
-                            manifest_path,
-                            "a dependency in mo.toml must be an inline table { path = \"...\" }",
-                            None,
-                        );
-                        return None;
-                    }
-                    let inner = &trimmed[p + 1..trimmed.len() - 1];
-                    let ib = inner.as_bytes();
-                    let mut ip = 0usize;
-                    toml_skip_ws(ib, &mut ip);
-                    if ip == ib.len() {
-                        self.manifest_error(
-                            manifest_path,
-                            "a dependency table in mo.toml requires path = \"...\"",
-                            None,
-                        );
-                        return None;
-                    }
-                    let mut dep_path: Option<String> = None;
-                    let mut dep_src: Option<String> = None;
-                    let mut dep_allow: Option<Vec<String>> = None;
-                    let mut dep_git: Option<String> = None;
-                    let mut dep_rev: Option<String> = None;
-                    let mut dep_version: Option<SemVer> = None;
-                    let mut dep_subdir: Option<String> = None;
-                    loop {
-                        let Some(tkey) = toml_parse_bare_key(inner, &mut ip) else {
+                        let Some(table) = val.as_inline_table() else {
                             self.manifest_error(
                                 manifest_path,
-                                "invalid inline table key in mo.toml",
+                                "a dependency in mo.toml must be an inline table { path = \"...\" }",
                                 None,
                             );
                             return None;
                         };
-                        toml_skip_ws(ib, &mut ip);
-                        if ip >= ib.len() || ib[ip] != b'=' {
+                        if table.is_empty() {
                             self.manifest_error(
                                 manifest_path,
-                                "expected '=' in dependency inline table in mo.toml",
+                                "a dependency table in mo.toml requires path = \"...\"",
                                 None,
                             );
                             return None;
                         }
-                        ip += 1;
-                        toml_skip_ws(ib, &mut ip);
-                        if Self::is_forbidden_exec_key(tkey) {
-                            self.manifest_error(
-                                manifest_path,
-                                "build scripts, hooks, and macros are forbidden in mo.toml",
-                                Some(
-                                    "Mo permits zero build-time code execution (Layer 0); supported dependency keys are path, git, rev, version, subdir, src and allow.",
-                                ),
-                            );
-                            return None;
-                        }
-                        if tkey == "allow" {
-                            let Some(names) = toml_parse_string_array(inner, &mut ip) else {
-                                self.manifest_error(
-                                    manifest_path,
-                                    "allow in mo.toml must be a list of capability names",
-                                    Some("Write allow = [\"Files\", \"Clock\"], or allow = [] for none."),
-                                );
-                                return None;
-                            };
-                            if dep_allow.is_some() {
-                                self.manifest_error(
-                                    manifest_path,
-                                    "duplicate allow key in dependency table",
-                                    None,
-                                );
-                                return None;
-                            }
-                            if names.iter().any(|name| !is_capability_name(name)) {
-                                self.manifest_error(
-                                    manifest_path,
-                                    "allow in mo.toml names something that is not a capability",
-                                    Some("Capabilities are types such as Files, Network, Clock and Console (reference 11)."),
-                                );
-                                return None;
-                            }
-                            dep_allow = Some(names);
-                        } else {
-                            let Some(tval) = toml_parse_string(inner, &mut ip) else {
-                                self.manifest_error(
-                                    manifest_path,
-                                    "dependency fields in mo.toml must be strings",
-                                    None,
-                                );
-                                return None;
-                            };
-                            match tkey {
-                                "path" => {
-                                    if dep_path.is_some() {
-                                        self.manifest_error(
-                                            manifest_path,
-                                            "duplicate path key in dependency table",
-                                            None,
-                                        );
-                                        return None;
-                                    }
-                                    if tval.is_empty() {
-                                        self.manifest_error(
-                                            manifest_path,
-                                            "dependency path in mo.toml cannot be empty",
-                                            None,
-                                        );
-                                        return None;
-                                    }
-                                    dep_path = Some(tval);
-                                }
-                                "src" => {
-                                    if dep_src.is_some() {
-                                        self.manifest_error(
-                                            manifest_path,
-                                            "duplicate src key in dependency table",
-                                            None,
-                                        );
-                                        return None;
-                                    }
-                                    if tval.is_empty() {
-                                        self.manifest_error(
-                                            manifest_path,
-                                            "dependency src in mo.toml cannot be empty",
-                                            None,
-                                        );
-                                        return None;
-                                    }
-                                    dep_src = Some(tval);
-                                }
-                                "git" => {
-                                    if dep_git.is_some() || !git_url_allowed(&tval) {
-                                        self.manifest_error(
-                                            manifest_path,
-                                            "git in mo.toml must be one https://, ssh:// or file:// address",
-                                            None,
-                                        );
-                                        return None;
-                                    }
-                                    dep_git = Some(tval);
-                                }
-                                "rev" => {
-                                    if dep_rev.is_some() || !git_rev_allowed(&tval) {
-                                        self.manifest_error(
-                                            manifest_path,
-                                            "rev in mo.toml must be one tag name or commit id",
-                                            None,
-                                        );
-                                        return None;
-                                    }
-                                    dep_rev = Some(tval);
-                                }
-                                "version" => {
-                                    let parsed_ver = SemVer::parse(&tval);
-                                    if dep_version.is_some() || parsed_ver.is_none() {
-                                        self.manifest_error(
-                                            manifest_path,
-                                            "version in mo.toml must be strict X.Y.Z semantic version",
-                                            Some("Write e.g. version = \"1.2.3\" without leading v."),
-                                        );
-                                        return None;
-                                    }
-                                    dep_version = parsed_ver;
-                                }
-                                "subdir" => {
-                                    if dep_subdir.is_some() || !git_subdir_allowed(&tval) {
-                                        self.manifest_error(
-                                            manifest_path,
-                                            "subdir in mo.toml must be a safe relative folder path",
-                                            None,
-                                        );
-                                        return None;
-                                    }
-                                    dep_subdir = Some(tval);
-                                }
-                                _ => {
+                        let mut dep_path: Option<String> = None;
+                        let mut dep_src: Option<String> = None;
+                        let mut dep_allow: Option<Vec<String>> = None;
+                        let mut dep_git: Option<String> = None;
+                        let mut dep_rev: Option<String> = None;
+                        let mut dep_version: Option<SemVer> = None;
+                        let mut dep_subdir: Option<String> = None;
+                        for (tkey, tval) in table {
+                            if tkey == "allow" {
+                                let Some(names) = tval.as_array() else {
                                     self.manifest_error(
                                         manifest_path,
-                                        "unknown key in dependency inline table in mo.toml",
+                                        "allow in mo.toml must be a list of capability names",
                                         Some(
-                                            "Supported dependency keys are path, git, rev, version, subdir, src and allow.",
+                                            "Write allow = [\"Files\", \"Clock\"], or allow = [] for none.",
+                                        ),
+                                    );
+                                    return None;
+                                };
+                                if names.iter().any(|name| !is_capability_name(name)) {
+                                    self.manifest_error(
+                                        manifest_path,
+                                        "allow in mo.toml names something that is not a capability",
+                                        Some(
+                                            "Capabilities are types such as Files, Network, Clock and Console (reference 11).",
                                         ),
                                     );
                                     return None;
                                 }
+                                dep_allow = Some(names.to_vec());
+                            } else {
+                                let Some(tval) = tval.as_str() else {
+                                    self.manifest_error(
+                                        manifest_path,
+                                        "dependency fields in mo.toml must be strings",
+                                        None,
+                                    );
+                                    return None;
+                                };
+                                match tkey.as_str() {
+                                    "path" => {
+                                        if tval.is_empty() {
+                                            self.manifest_error(
+                                                manifest_path,
+                                                "dependency path in mo.toml cannot be empty",
+                                                None,
+                                            );
+                                            return None;
+                                        }
+                                        dep_path = Some(tval.to_string());
+                                    }
+                                    "src" => {
+                                        if tval.is_empty() {
+                                            self.manifest_error(
+                                                manifest_path,
+                                                "dependency src in mo.toml cannot be empty",
+                                                None,
+                                            );
+                                            return None;
+                                        }
+                                        dep_src = Some(tval.to_string());
+                                    }
+                                    "git" => {
+                                        if !git_url_allowed(tval) {
+                                            self.manifest_error(
+                                                manifest_path,
+                                                "git in mo.toml must be one https://, ssh:// or file:// address",
+                                                None,
+                                            );
+                                            return None;
+                                        }
+                                        dep_git = Some(tval.to_string());
+                                    }
+                                    "rev" => {
+                                        if !git_rev_allowed(tval) {
+                                            self.manifest_error(
+                                                manifest_path,
+                                                "rev in mo.toml must be one tag name or commit id",
+                                                None,
+                                            );
+                                            return None;
+                                        }
+                                        dep_rev = Some(tval.to_string());
+                                    }
+                                    "version" => {
+                                        let Some(parsed_ver) = SemVer::parse(tval) else {
+                                            self.manifest_error(
+                                                manifest_path,
+                                                "version in mo.toml must be strict X.Y.Z semantic version",
+                                                Some(
+                                                    "Write e.g. version = \"1.2.3\" without leading v.",
+                                                ),
+                                            );
+                                            return None;
+                                        };
+                                        dep_version = Some(parsed_ver);
+                                    }
+                                    "subdir" => {
+                                        if !git_subdir_allowed(tval) {
+                                            self.manifest_error(
+                                                manifest_path,
+                                                "subdir in mo.toml must be a safe relative folder path",
+                                                None,
+                                            );
+                                            return None;
+                                        }
+                                        dep_subdir = Some(tval.to_string());
+                                    }
+                                    _ => {
+                                        self.manifest_error(
+                                            manifest_path,
+                                            "unknown key in dependency inline table in mo.toml",
+                                            Some(
+                                                "Supported dependency keys are path, git, rev, version, subdir, src and allow.",
+                                            ),
+                                        );
+                                        return None;
+                                    }
+                                }
                             }
                         }
-                        toml_skip_ws(ib, &mut ip);
-                        if ip == ib.len() {
-                            break;
-                        }
-                        if ib[ip] != b',' {
-                            self.manifest_error(
-                                manifest_path,
-                                "expected ',' or '}' in dependency inline table",
-                                None,
-                            );
-                            return None;
-                        }
-                        ip += 1;
-                        toml_skip_ws(ib, &mut ip);
-                        if ip == ib.len() {
-                            self.manifest_error(
-                                manifest_path,
-                                "trailing comma in dependency inline table in mo.toml",
-                                None,
-                            );
-                            return None;
-                        }
+                        let source = match (dep_path, dep_git, dep_rev, dep_version, dep_subdir) {
+                            (Some(path), None, None, None, None) => DepSource::Path(path),
+                            (None, Some(git), Some(rev), None, subdir) => DepSource::Git {
+                                git,
+                                subdir,
+                                selector: GitSelector::Rev(rev),
+                            },
+                            (None, Some(git), None, Some(ver), subdir) => DepSource::Git {
+                                git,
+                                subdir,
+                                selector: GitSelector::Version(ver),
+                            },
+                            _ => {
+                                self.manifest_error(
+                                    manifest_path,
+                                    "a dependency table in mo.toml requires path = \"...\", or git = \"...\" with version = \"...\" or rev = \"...\"",
+                                    None,
+                                );
+                                return None;
+                            }
+                        };
+                        deps.push(ParsedDep {
+                            key: key.clone(),
+                            source,
+                            src: dep_src,
+                            allow: dep_allow,
+                        });
                     }
-                    let source = match (dep_path, dep_git, dep_rev, dep_version, dep_subdir) {
-                        (Some(path), None, None, None, None) => DepSource::Path(path),
-                        (None, Some(git), Some(rev), None, subdir) => DepSource::Git {
-                            git,
-                            subdir,
-                            selector: GitSelector::Rev(rev),
-                        },
-                        (None, Some(git), None, Some(ver), subdir) => DepSource::Git {
-                            git,
-                            subdir,
-                            selector: GitSelector::Version(ver),
-                        },
-                        _ => {
-                            self.manifest_error(
-                                manifest_path,
-                                "a dependency table in mo.toml requires path = \"...\", or git = \"...\" with version = \"...\" or rev = \"...\"",
-                                None,
-                            );
-                            return None;
-                        }
-                    };
-                    deps.push(ParsedDep {
-                        key: key.to_string(),
-                        source,
-                        src: dep_src,
-                        allow: dep_allow,
-                    });
+                }
+                _ => {
+                    self.manifest_error(
+                        manifest_path,
+                        "unknown section in mo.toml",
+                        Some("Only [package] and [dependencies] are supported in mo.toml."),
+                    );
+                    return None;
                 }
             }
         }
@@ -4454,88 +4327,4 @@ fn read_regular_file_into_sources(
     path_bytes: &[u8],
 ) -> Result<u32, SourceError> {
     sources.add_file(&bytes_to_path(path_bytes))
-}
-
-fn toml_skip_ws(s: &[u8], pos: &mut usize) {
-    while *pos < s.len() && (s[*pos] == b' ' || s[*pos] == b'\t') {
-        *pos += 1;
-    }
-}
-
-fn toml_is_bare_char(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
-}
-
-fn toml_parse_bare_key<'a>(s: &'a str, pos: &mut usize) -> Option<&'a str> {
-    let bytes = s.as_bytes();
-    let start = *pos;
-    while *pos < bytes.len() && toml_is_bare_char(bytes[*pos]) {
-        *pos += 1;
-    }
-    if *pos == start {
-        None
-    } else {
-        Some(&s[start..*pos])
-    }
-}
-
-fn toml_parse_string_array(s: &str, pos: &mut usize) -> Option<Vec<String>> {
-    let bytes = s.as_bytes();
-    if bytes.get(*pos) != Some(&b'[') {
-        return None;
-    }
-    *pos += 1;
-    let mut out = Vec::new();
-    loop {
-        toml_skip_ws(bytes, pos);
-        if bytes.get(*pos) == Some(&b']') {
-            *pos += 1;
-            return Some(out);
-        }
-        if !out.is_empty() {
-            if bytes.get(*pos) != Some(&b',') {
-                return None;
-            }
-            *pos += 1;
-            toml_skip_ws(bytes, pos);
-        }
-        out.push(toml_parse_string(s, pos)?);
-    }
-}
-
-fn toml_parse_string(s: &str, pos: &mut usize) -> Option<String> {
-    let bytes = s.as_bytes();
-    if *pos >= bytes.len() || bytes[*pos] != b'"' {
-        return None;
-    }
-    *pos += 1;
-    let mut out = Vec::with_capacity(bytes.len().saturating_sub(*pos));
-    while *pos < bytes.len() {
-        let c = bytes[*pos];
-        *pos += 1;
-        if c == b'"' {
-            return String::from_utf8(out).ok();
-        }
-        if c < 0x20 || c == 0x7f {
-            return None;
-        }
-        if c == b'\\' {
-            if *pos >= bytes.len() {
-                return None;
-            }
-            let esc = bytes[*pos];
-            *pos += 1;
-            match esc {
-                b'"' => out.push(b'"'),
-                b'\\' => out.push(b'\\'),
-                b'n' => out.push(b'\n'),
-                b'r' => out.push(b'\r'),
-                b't' => out.push(b'\t'),
-                _ => return None,
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    None
 }

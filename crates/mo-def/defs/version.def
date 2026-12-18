@@ -1,3 +1,7 @@
 #ifndef MO_VERSION
 #define MO_VERSION "0.9.5"
 #endif
+
+#ifndef MO_CORE_TEXT_VERSION
+#define MO_CORE_TEXT_VERSION "0.13"
+#endif

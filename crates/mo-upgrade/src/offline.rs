@@ -13,7 +13,6 @@ use mo_check::{
     find_durable_actor, load_bundle_with_library, load_program_bytes,
 };
 use mo_codegen::compile_services;
-use mo_core::check_program_services;
 use mo_def::ErrorCode;
 use mo_def::limits::{
     MO_CLI_CHECK_SIZE, MO_LIMIT_EXPORT_BYTES, MO_LIMIT_FAILURE_KIND_BYTES,
@@ -1011,9 +1010,6 @@ fn compile_revision(
             return None;
         }
         let svcs = (!lowered.services.items.is_empty()).then_some(&lowered.services);
-        if !check_program_services(&lowered.arena, &lowered.program, svcs, &mut diags) {
-            return None;
-        }
         let wire = compile_services(&lowered.arena, &lowered.program, svcs, &mut diags)?;
         (!diags.has_any()).then_some((wire, svc_idx))
     })();
@@ -1218,18 +1214,6 @@ pub fn run_replay(opts: &ReplayOptions<'_>, output: &mut dyn Write, errors: &mut
         );
     };
     let svcs = (!lowered.services.items.is_empty()).then_some(&lowered.services);
-    if !check_program_services(&lowered.arena, &lowered.program, svcs, &mut diags) {
-        return emit_diags_and_finish(
-            &sources,
-            &mut diags,
-            opts.json,
-            false,
-            opts.version,
-            "replay",
-            output,
-            errors,
-        );
-    }
     let Some(wire) = compile_services(&lowered.arena, &lowered.program, svcs, &mut diags)
         .filter(|_| !diags.has_any())
     else {
@@ -1752,18 +1736,6 @@ pub fn run_query(opts: &QueryOptions<'_>, output: &mut dyn Write, errors: &mut d
         );
     };
     let svcs = (!lowered.services.items.is_empty()).then_some(&lowered.services);
-    if !check_program_services(&lowered.arena, &lowered.program, svcs, &mut diags) {
-        return emit_diags_and_finish(
-            &sources,
-            &mut diags,
-            opts.json,
-            false,
-            opts.version,
-            "query",
-            output,
-            errors,
-        );
-    }
     let Some(wire) = compile_services(&lowered.arena, &lowered.program, svcs, &mut diags)
         .filter(|_| !diags.has_any())
     else {
@@ -2000,12 +1972,6 @@ mod tests {
         .expect("load");
         let checked = check_program(Some(&sources), modules, &mut diags).expect("check");
         let lowered = lower_services(&checked, Some(&sources), &mut diags).expect("lower");
-        assert!(check_program_services(
-            &lowered.arena,
-            &lowered.program,
-            Some(&lowered.services),
-            &mut diags
-        ));
         let wire = compile_services(
             &lowered.arena,
             &lowered.program,

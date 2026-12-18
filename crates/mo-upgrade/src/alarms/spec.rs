@@ -7,7 +7,6 @@ use mo_check::{
     ModuleId, check_program, load_bundle_with_template,
 };
 use mo_codegen::compile_services;
-use mo_core::check_program_services;
 use mo_def::ErrorCode;
 use mo_def::limits::{MO_CLI_ANCHOR_INSTRUCTIONS, MO_CLI_CHECK_SIZE};
 use mo_lower::lower_test_services;
@@ -227,11 +226,6 @@ fn test_old_forbids_against_new_promise(
             continue;
         };
         let svcs = (!lowered.services.items.is_empty()).then_some(&lowered.services);
-        if !check_program_services(&lowered.arena, &lowered.program, svcs, &mut synth_diags)
-            || synth_diags.has_any()
-        {
-            continue;
-        }
         let Some(wire) = compile_services(&lowered.arena, &lowered.program, svcs, &mut synth_diags)
             .filter(|_| !synth_diags.has_any())
         else {

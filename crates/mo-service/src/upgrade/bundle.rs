@@ -8,7 +8,6 @@ use mo_check::{
     load_program_bytes,
 };
 use mo_codegen::compile_services;
-use mo_core::check_program_services;
 use mo_def::ErrorCode;
 use mo_def::limits::{
     MO_CLI_CHECK_SIZE, MO_LIMIT_UPGRADE_RESTART_HEAP, MO_LIMIT_UPGRADE_RESTART_WORK,
@@ -677,9 +676,6 @@ pub fn compile_bundle_for(
         return None;
     }
     let services_opt = (!lowered.services.items.is_empty()).then_some(&lowered.services);
-    if !check_program_services(&lowered.arena, &lowered.program, services_opt, diags) {
-        return None;
-    }
     let wire = compile_services(&lowered.arena, &lowered.program, services_opt, diags)?;
     if diags.has_any() {
         return None;

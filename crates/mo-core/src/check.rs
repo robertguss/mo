@@ -2,13 +2,11 @@ use std::collections::BTreeMap;
 
 use mo_base::{DiagBag, Diagnostic, ErrorCode, Span};
 use mo_def::core_ops::{
-    CoreBase, CoreBigOp, CoreByteOp, CoreBytesOp, CoreCharOp, CoreCompressOp, CoreCryptoOp,
-    CoreDecOp, CoreFloatOp, CoreIntOp, CoreIoNullaryOp, CoreJsonOp, CoreListNullaryOp,
-    CoreMapNullaryOp, CoreRangeOp, CoreRegexOp, CoreSetOp, CoreTextOp, CoreTimeOp, CoreTzOp,
-    CoreUnicodeOp,
+    CoreBase, CoreDecOp, CoreFloatOp, CoreIntOp, CoreListNullaryOp, CoreRangeOp, CoreTimeOp,
 };
 use mo_def::limits::{MO_LIMIT_CORE_CHECK_SCRATCH_SIZE, MO_LIMIT_CORE_DEPTH, MO_LIMIT_CORE_NODES};
 use mo_def::stdlib_types::{StdlibFieldType, StdlibTypeId};
+use mo_def::{HostOpId, PrimId, SigDesc, SigType};
 
 use crate::ir::{
     Cap, CoreArena, Expr, ExprId, FnKind, IoOp, ListOp, Lit, MapOp, Metadata, Param, Prim, Program,
@@ -897,10 +895,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn sig0(&mut self, ret: InternTyId) -> Signature {
-        Signature::fixed(ret, 0, [ret, ret, ret, ret])
-    }
-
     fn sig1(&mut self, ret: InternTyId, a: InternTyId) -> Signature {
         Signature::fixed(ret, 1, [a, a, a, a])
     }
@@ -909,467 +903,243 @@ impl<'a> Checker<'a> {
         Signature::fixed(ret, 2, [a, b, a, a])
     }
 
-    fn sig3(&mut self, ret: InternTyId, a: InternTyId, b: InternTyId, c: InternTyId) -> Signature {
-        Signature::fixed(ret, 3, [a, b, c, a])
+    fn intern_sig_type(
+        &mut self,
+        ty: &SigType,
+        vars: &[Option<InternTyId>; 4],
+    ) -> Option<InternTyId> {
+        Some(match ty {
+            SigType::Unit => self.scalar(TyTag::Unit),
+            SigType::Bool => self.scalar(TyTag::Bool),
+            SigType::Byte => self.scalar(TyTag::Byte),
+            SigType::Int => self.scalar(TyTag::Int),
+            SigType::Float => self.scalar(TyTag::Float),
+            SigType::Char => self.scalar(TyTag::Char),
+            SigType::Time => self.scalar(TyTag::Time),
+            SigType::Duration => self.scalar(TyTag::Duration),
+            SigType::Decimal => self.scalar(TyTag::Decimal),
+            SigType::Range => self.scalar(TyTag::Range),
+            SigType::Text => self.scalar(TyTag::Text),
+            SigType::Bytes => self.scalar(TyTag::Bytes),
+            SigType::BigInt => self.scalar(TyTag::BigInt),
+            SigType::Ordering => self.scalar(TyTag::Ordering),
+            SigType::Entry => self.scalar(TyTag::Entry),
+            SigType::FileError => self.scalar(TyTag::FileError),
+            SigType::NetworkError => self.scalar(TyTag::NetworkError),
+            SigType::SqliteValue => self.scalar(TyTag::SqliteValue),
+            SigType::SqliteRows => self.scalar(TyTag::SqliteRows),
+            SigType::SqliteError => self.scalar(TyTag::SqliteError),
+            SigType::SpawnOptions => self.scalar(TyTag::SpawnOptions),
+            SigType::SpawnError => self.scalar(TyTag::SpawnError),
+            SigType::ProcessError => self.scalar(TyTag::ProcessError),
+            SigType::SendError => self.scalar(TyTag::SendError),
+            SigType::ReceiveError => self.scalar(TyTag::ReceiveError),
+            SigType::SwapError => self.scalar(TyTag::SwapError),
+            SigType::ExitReason => self.scalar(TyTag::ExitReason),
+            SigType::HttpServerError => self.scalar(TyTag::HttpServerError),
+            SigType::HttpWsMessage => self.scalar(TyTag::HttpWsMessage),
+            SigType::Cap(cap) => self.cap_ty(*cap),
+            SigType::Stdlib(id) => self.scalar(TyTag::Stdlib(*id)),
+            SigType::Param(slot) => vars[usize::from(*slot)]?,
+            SigType::Option(inner) => {
+                let t = self.intern_sig_type(inner, vars)?;
+                self.unary(TyTag::Option, t)
+            }
+            SigType::List(inner) => {
+                let t = self.intern_sig_type(inner, vars)?;
+                self.unary(TyTag::List, t)
+            }
+            SigType::Set(inner) => {
+                let t = self.intern_sig_type(inner, vars)?;
+                self.unary(TyTag::Set, t)
+            }
+            SigType::Pid(inner) => {
+                let t = self.intern_sig_type(inner, vars)?;
+                self.unary(TyTag::Pid, t)
+            }
+            SigType::Mailbox(inner) => {
+                let t = self.intern_sig_type(inner, vars)?;
+                self.unary(TyTag::Mailbox, t)
+            }
+            SigType::InboxItem(inner) => {
+                let t = self.intern_sig_type(inner, vars)?;
+                self.unary(TyTag::InboxItem, t)
+            }
+            SigType::Result(ok, err) => {
+                let a = self.intern_sig_type(ok, vars)?;
+                let b = self.intern_sig_type(err, vars)?;
+                self.binary(TyTag::Result, a, b)
+            }
+            SigType::Map(k, v) => {
+                let a = self.intern_sig_type(k, vars)?;
+                let b = self.intern_sig_type(v, vars)?;
+                self.binary(TyTag::Map, a, b)
+            }
+            SigType::Tuple(items) => {
+                let mut parts = Vec::with_capacity(items.len());
+                for item in *items {
+                    parts.push(self.intern_sig_type(item, vars)?);
+                }
+                self.intern(TyTag::Tuple, parts, "", Cap::Console)
+            }
+            SigType::Fn(params, ret) => {
+                let mut parts = Vec::with_capacity(params.len() + 1);
+                for p in *params {
+                    parts.push(self.intern_sig_type(p, vars)?);
+                }
+                parts.push(self.intern_sig_type(ret, vars)?);
+                self.intern(TyTag::Fn, parts, "", Cap::Console)
+            }
+        })
     }
 
-    fn sig4(
+    fn sig_from_desc(
         &mut self,
-        ret: InternTyId,
-        a: InternTyId,
-        b: InternTyId,
-        c: InternTyId,
-        d: InternTyId,
-    ) -> Signature {
-        Signature::fixed(ret, 4, [a, b, c, d])
+        desc: &SigDesc,
+        vars: [Option<InternTyId>; 4],
+        spec: bool,
+    ) -> Option<Signature> {
+        let ret = self.intern_sig_type(&desc.ret, &vars)?;
+        let count = desc.params.len();
+        let args = if count <= 4 {
+            let mut fixed = [ret; 4];
+            for (i, p) in desc.params.iter().enumerate() {
+                fixed[i] = self.intern_sig_type(p, &vars)?;
+            }
+            SigArgs::Fixed(fixed)
+        } else {
+            let mut selected = Vec::with_capacity(count);
+            for p in desc.params {
+                selected.push(self.intern_sig_type(p, &vars)?);
+            }
+            SigArgs::Selected(selected)
+        };
+        Some(Signature {
+            ret,
+            args,
+            count,
+            spec,
+        })
     }
 
     fn primitive_sig(&mut self, prim: &Prim, argc: usize) -> Option<Signature> {
-        let s_int = self.scalar(TyTag::Int);
-        let s_big = self.scalar(TyTag::BigInt);
-        let s_byte = self.scalar(TyTag::Byte);
-        let s_dec = self.scalar(TyTag::Decimal);
-        let s_float = self.scalar(TyTag::Float);
-        let s_bool = self.scalar(TyTag::Bool);
-        let s_char = self.scalar(TyTag::Char);
-        let s_text = self.scalar(TyTag::Text);
-        let s_bytes = self.scalar(TyTag::Bytes);
-        let s_range = self.scalar(TyTag::Range);
-        let s_time = self.scalar(TyTag::Time);
-        let s_dur = self.scalar(TyTag::Duration);
-
         let sig = match prim {
             Prim::Sim(op) => return self.simulation_sig(op),
-            Prim::Int(op) => match op {
-                CoreIntOp::Add
-                | CoreIntOp::Sub
-                | CoreIntOp::Mul
-                | CoreIntOp::Div
-                | CoreIntOp::Rem
-                | CoreIntOp::Min
-                | CoreIntOp::Max
-                | CoreIntOp::Pow
-                | CoreIntOp::FloorDiv
-                | CoreIntOp::FloorMod
-                | CoreIntOp::WrappingAdd
-                | CoreIntOp::WrappingSub
-                | CoreIntOp::WrappingMul
-                | CoreIntOp::SaturatingAdd
-                | CoreIntOp::SaturatingSub
-                | CoreIntOp::SaturatingMul
-                | CoreIntOp::BitAnd
-                | CoreIntOp::BitOr
-                | CoreIntOp::BitXor
-                | CoreIntOp::Shl
-                | CoreIntOp::Shr
-                | CoreIntOp::Ushr => self.sig2(s_int, s_int, s_int),
-                CoreIntOp::Neg | CoreIntOp::Abs | CoreIntOp::BitNot => self.sig1(s_int, s_int),
-                CoreIntOp::CheckedAdd | CoreIntOp::CheckedSub | CoreIntOp::CheckedMul => {
-                    let opt = self.unary(TyTag::Option, s_int);
-                    self.sig2(opt, s_int, s_int)
+            Prim::Int(op) => match op.prim_id() {
+                Some(id) => self.sig_from_desc(&id.info().sig, [None; 4], false)?,
+                None => {
+                    let s_int = self.scalar(TyTag::Int);
+                    match op {
+                        CoreIntOp::Add
+                        | CoreIntOp::Sub
+                        | CoreIntOp::Mul
+                        | CoreIntOp::Div
+                        | CoreIntOp::Rem => self.sig2(s_int, s_int, s_int),
+                        CoreIntOp::Neg => self.sig1(s_int, s_int),
+                        _ => return None,
+                    }
                 }
-                CoreIntOp::ToText => self.sig1(s_text, s_int),
-                CoreIntOp::ToDecimal => self.sig1(s_dec, s_int),
-                CoreIntOp::ToBig => self.sig1(s_big, s_int),
-                CoreIntOp::ToFloat => self.sig1(s_float, s_int),
-                CoreIntOp::ToChar => {
-                    let opt = self.unary(TyTag::Option, s_char);
-                    self.sig1(opt, s_int)
-                }
-                CoreIntOp::ToByte => {
-                    let opt = self.unary(TyTag::Option, s_byte);
-                    self.sig1(opt, s_int)
-                }
-                CoreIntOp::Seconds
-                | CoreIntOp::Milliseconds
-                | CoreIntOp::Microseconds
-                | CoreIntOp::Minutes
-                | CoreIntOp::Hours
-                | CoreIntOp::Days => self.sig1(s_dur, s_int),
             },
-            Prim::Big(op) => match op {
-                CoreBigOp::Add
-                | CoreBigOp::Sub
-                | CoreBigOp::Mul
-                | CoreBigOp::Div
-                | CoreBigOp::Rem
-                | CoreBigOp::Min
-                | CoreBigOp::Max
-                | CoreBigOp::FloorDiv
-                | CoreBigOp::FloorMod => self.sig2(s_big, s_big, s_big),
-                CoreBigOp::Pow => self.sig2(s_big, s_big, s_int),
-                CoreBigOp::Neg | CoreBigOp::Abs => self.sig1(s_big, s_big),
-                CoreBigOp::ToInt => {
-                    let opt = self.unary(TyTag::Option, s_int);
-                    self.sig1(opt, s_big)
+            Prim::Big(op) => self.sig_from_desc(&op.prim_id().info().sig, [None; 4], false)?,
+            Prim::Byte(op) => self.sig_from_desc(&op.prim_id().info().sig, [None; 4], false)?,
+            Prim::Dec(op) => match op.prim_id() {
+                Some(id) => self.sig_from_desc(&id.info().sig, [None; 4], false)?,
+                None => {
+                    let s_dec = self.scalar(TyTag::Decimal);
+                    match op {
+                        CoreDecOp::Add
+                        | CoreDecOp::Sub
+                        | CoreDecOp::Mul
+                        | CoreDecOp::Div
+                        | CoreDecOp::Rem => self.sig2(s_dec, s_dec, s_dec),
+                        CoreDecOp::Neg => self.sig1(s_dec, s_dec),
+                        _ => return None,
+                    }
                 }
-                CoreBigOp::ToText => self.sig1(s_text, s_big),
             },
-            Prim::Byte(op) => match op {
-                CoreByteOp::ToInt => self.sig1(s_int, s_byte),
-                CoreByteOp::ToText => self.sig1(s_text, s_byte),
+            Prim::Float(op) => match op.prim_id() {
+                Some(id) => self.sig_from_desc(&id.info().sig, [None; 4], false)?,
+                None => {
+                    let s_float = self.scalar(TyTag::Float);
+                    match op {
+                        CoreFloatOp::Add
+                        | CoreFloatOp::Sub
+                        | CoreFloatOp::Mul
+                        | CoreFloatOp::Div
+                        | CoreFloatOp::Rem => self.sig2(s_float, s_float, s_float),
+                        CoreFloatOp::Neg => self.sig1(s_float, s_float),
+                        _ => return None,
+                    }
+                }
             },
-            Prim::Dec(op) => match op {
-                CoreDecOp::Add
-                | CoreDecOp::Sub
-                | CoreDecOp::Mul
-                | CoreDecOp::Div
-                | CoreDecOp::Rem
-                | CoreDecOp::Min
-                | CoreDecOp::Max => self.sig2(s_dec, s_dec, s_dec),
-                CoreDecOp::Neg | CoreDecOp::Abs | CoreDecOp::Floor | CoreDecOp::Ceil => {
-                    self.sig1(s_dec, s_dec)
-                }
-                CoreDecOp::Round => self.sig2(s_dec, s_dec, s_int),
-                CoreDecOp::ToInt => {
-                    let opt = self.unary(TyTag::Option, s_int);
-                    self.sig1(opt, s_dec)
-                }
-                CoreDecOp::ToText => self.sig1(s_text, s_dec),
-                CoreDecOp::ToFixed => self.sig2(s_text, s_dec, s_int),
-                CoreDecOp::ToFloat => self.sig1(s_float, s_dec),
-            },
-            Prim::Float(op) => match op {
-                CoreFloatOp::Add
-                | CoreFloatOp::Sub
-                | CoreFloatOp::Mul
-                | CoreFloatOp::Div
-                | CoreFloatOp::Rem => self.sig2(s_float, s_float, s_float),
-                CoreFloatOp::Neg
-                | CoreFloatOp::Abs
-                | CoreFloatOp::Sqrt
-                | CoreFloatOp::Floor
-                | CoreFloatOp::Ceil
-                | CoreFloatOp::Round
-                | CoreFloatOp::Sin
-                | CoreFloatOp::Cos
-                | CoreFloatOp::Tan
-                | CoreFloatOp::Asin
-                | CoreFloatOp::Acos
-                | CoreFloatOp::Exp
-                | CoreFloatOp::Ln
-                | CoreFloatOp::Log10 => self.sig1(s_float, s_float),
-                CoreFloatOp::Atan2 | CoreFloatOp::Pow | CoreFloatOp::Min | CoreFloatOp::Max => {
-                    self.sig2(s_float, s_float, s_float)
-                }
-                CoreFloatOp::IsNan | CoreFloatOp::IsInfinite => self.sig1(s_bool, s_float),
-                CoreFloatOp::ToInt => {
-                    let opt = self.unary(TyTag::Option, s_int);
-                    self.sig1(opt, s_float)
-                }
-                CoreFloatOp::ToDecimal => {
-                    let opt = self.unary(TyTag::Option, s_dec);
-                    self.sig1(opt, s_float)
-                }
-                CoreFloatOp::ToText => self.sig1(s_text, s_float),
-            },
-            Prim::Not => self.sig1(s_bool, s_bool),
+            Prim::Not => {
+                let s_bool = self.scalar(TyTag::Bool);
+                self.sig1(s_bool, s_bool)
+            }
             Prim::Cmp { base, .. } => {
-                let t = match base {
-                    CoreBase::Int => s_int,
-                    CoreBase::BigInt => s_big,
-                    CoreBase::Byte => s_byte,
-                    CoreBase::Decimal => s_dec,
-                    CoreBase::Float => s_float,
-                    CoreBase::Bool => s_bool,
-                    CoreBase::Char => s_char,
-                    CoreBase::Text => s_text,
-                    CoreBase::Bytes => s_bytes,
-                    CoreBase::Time => s_time,
-                    CoreBase::Duration => s_dur,
+                let s_bool = self.scalar(TyTag::Bool);
+                let tag = match base {
+                    CoreBase::Int => TyTag::Int,
+                    CoreBase::BigInt => TyTag::BigInt,
+                    CoreBase::Byte => TyTag::Byte,
+                    CoreBase::Decimal => TyTag::Decimal,
+                    CoreBase::Float => TyTag::Float,
+                    CoreBase::Bool => TyTag::Bool,
+                    CoreBase::Char => TyTag::Char,
+                    CoreBase::Text => TyTag::Text,
+                    CoreBase::Bytes => TyTag::Bytes,
+                    CoreBase::Time => TyTag::Time,
+                    CoreBase::Duration => TyTag::Duration,
                 };
+                let t = self.scalar(tag);
                 self.sig2(s_bool, t, t)
             }
-            Prim::Char(op) => match op {
-                CoreCharOp::Code => self.sig1(s_int, s_char),
-                CoreCharOp::IsDigit | CoreCharOp::IsLetter | CoreCharOp::IsWhiteSpace => {
-                    self.sig1(s_bool, s_char)
-                }
-                CoreCharOp::Lower | CoreCharOp::Upper => self.sig1(s_char, s_char),
-                CoreCharOp::ToText | CoreCharOp::Quoted => self.sig1(s_text, s_char),
-            },
-            Prim::Text(op) => match op {
-                CoreTextOp::Concat => self.sig2(s_text, s_text, s_text),
-                CoreTextOp::ByteCount | CoreTextOp::CharCount => self.sig1(s_int, s_text),
-                CoreTextOp::IsEmpty => self.sig1(s_bool, s_text),
-                CoreTextOp::Chars => {
-                    let lc = self.unary(TyTag::List, s_char);
-                    self.sig1(lc, s_text)
-                }
-                CoreTextOp::FromChars => {
-                    let lc = self.unary(TyTag::List, s_char);
-                    self.sig1(s_text, lc)
-                }
-                CoreTextOp::Lines | CoreTextOp::Words => {
-                    let lt = self.unary(TyTag::List, s_text);
-                    self.sig1(lt, s_text)
-                }
-                CoreTextOp::Split => {
-                    let lt = self.unary(TyTag::List, s_text);
-                    self.sig2(lt, s_text, s_text)
-                }
-                CoreTextOp::Trim
-                | CoreTextOp::TrimStart
-                | CoreTextOp::TrimEnd
-                | CoreTextOp::Lower
-                | CoreTextOp::Upper => self.sig1(s_text, s_text),
-                CoreTextOp::StartsWith | CoreTextOp::EndsWith | CoreTextOp::Contains => {
-                    self.sig2(s_bool, s_text, s_text)
-                }
-                CoreTextOp::DropPrefix | CoreTextOp::DropSuffix => {
-                    let ot = self.unary(TyTag::Option, s_text);
-                    self.sig2(ot, s_text, s_text)
-                }
-                CoreTextOp::Replace => self.sig3(s_text, s_text, s_text, s_text),
-                CoreTextOp::Repeat | CoreTextOp::PadLeft | CoreTextOp::PadRight => {
-                    self.sig2(s_text, s_text, s_int)
-                }
-                CoreTextOp::ToInt => {
-                    let o = self.unary(TyTag::Option, s_int);
-                    self.sig1(o, s_text)
-                }
-                CoreTextOp::ToBig => {
-                    let o = self.unary(TyTag::Option, s_big);
-                    self.sig1(o, s_text)
-                }
-                CoreTextOp::ToDecimal => {
-                    let o = self.unary(TyTag::Option, s_dec);
-                    self.sig1(o, s_text)
-                }
-                CoreTextOp::ToFloat => {
-                    let o = self.unary(TyTag::Option, s_float);
-                    self.sig1(o, s_text)
-                }
-                CoreTextOp::Find | CoreTextOp::Rfind => {
-                    let oi = self.unary(TyTag::Option, s_int);
-                    self.sig2(oi, s_text, s_text)
-                }
-                CoreTextOp::SplitOnce | CoreTextOp::RsplitOnce => {
-                    let pair = self.binary(TyTag::Tuple, s_text, s_text);
-                    let opair = self.unary(TyTag::Option, pair);
-                    self.sig2(opair, s_text, s_text)
-                }
-                CoreTextOp::Slice => self.sig3(s_text, s_text, s_int, s_int),
-                CoreTextOp::Join => {
-                    let lt = self.unary(TyTag::List, s_text);
-                    self.sig2(s_text, lt, s_text)
-                }
-                CoreTextOp::Bytes => self.sig1(s_bytes, s_text),
-                CoreTextOp::Quoted => self.sig1(s_text, s_text),
-            },
-            Prim::Bytes(op) => match op {
-                CoreBytesOp::Size => self.sig1(s_int, s_bytes),
-                CoreBytesOp::Get => {
-                    let ob = self.unary(TyTag::Option, s_byte);
-                    self.sig2(ob, s_bytes, s_int)
-                }
-                CoreBytesOp::DecodeUtf8 => {
-                    let ot = self.unary(TyTag::Option, s_text);
-                    self.sig1(ot, s_bytes)
-                }
-                CoreBytesOp::Slice => self.sig3(s_bytes, s_bytes, s_int, s_int),
-                CoreBytesOp::Push => self.sig2(s_bytes, s_bytes, s_byte),
-                CoreBytesOp::Concat => self.sig2(s_bytes, s_bytes, s_bytes),
-                CoreBytesOp::Find => {
-                    let oi = self.unary(TyTag::Option, s_int);
-                    self.sig3(oi, s_bytes, s_bytes, s_int)
-                }
-                CoreBytesOp::Join => {
-                    let lb = self.unary(TyTag::List, s_bytes);
-                    self.sig1(s_bytes, lb)
-                }
-                CoreBytesOp::ToHex | CoreBytesOp::ToBase64url => self.sig1(s_text, s_bytes),
-                CoreBytesOp::FromHex | CoreBytesOp::FromBase64url => {
-                    let ob = self.unary(TyTag::Option, s_bytes);
-                    self.sig1(ob, s_text)
-                }
-                CoreBytesOp::Empty => self.sig0(s_bytes),
-                CoreBytesOp::Zeroed
-                | CoreBytesOp::FromU16Be
-                | CoreBytesOp::FromU32Be
-                | CoreBytesOp::FromI64Be
-                | CoreBytesOp::FromU16Le
-                | CoreBytesOp::FromU32Le
-                | CoreBytesOp::FromI64Le => self.sig1(s_bytes, s_int),
-                CoreBytesOp::FromF32Be
-                | CoreBytesOp::FromF32Le
-                | CoreBytesOp::FromF64Be
-                | CoreBytesOp::FromF64Le => self.sig1(s_bytes, s_float),
-                CoreBytesOp::FromList => {
-                    let lb = self.unary(TyTag::List, s_byte);
-                    self.sig1(s_bytes, lb)
-                }
-                CoreBytesOp::ToList => {
-                    let lb = self.unary(TyTag::List, s_byte);
-                    self.sig1(lb, s_bytes)
-                }
-                CoreBytesOp::U16BeAt
-                | CoreBytesOp::U32BeAt
-                | CoreBytesOp::I64BeAt
-                | CoreBytesOp::U16LeAt
-                | CoreBytesOp::U32LeAt
-                | CoreBytesOp::I64LeAt => {
-                    let oi = self.unary(TyTag::Option, s_int);
-                    self.sig2(oi, s_bytes, s_int)
-                }
-                CoreBytesOp::F32BeAt
-                | CoreBytesOp::F32LeAt
-                | CoreBytesOp::F64BeAt
-                | CoreBytesOp::F64LeAt => {
-                    let of = self.unary(TyTag::Option, s_float);
-                    self.sig2(of, s_bytes, s_int)
-                }
-                CoreBytesOp::IsEmpty => self.sig1(s_bool, s_bytes),
-                CoreBytesOp::CompareSliceAt => {
-                    let ord = self.scalar(TyTag::Ordering);
-                    let oord = self.unary(TyTag::Option, ord);
-                    self.sig4(oord, s_bytes, s_int, s_int, s_bytes)
-                }
-            },
-            Prim::Unicode16(op) => match op {
-                CoreUnicodeOp::Graphemes => {
-                    let lt = self.unary(TyTag::List, s_text);
-                    self.sig1(lt, s_text)
-                }
-                CoreUnicodeOp::DisplayWidth => self.sig1(s_int, s_text),
-                CoreUnicodeOp::NormalizeNfc
-                | CoreUnicodeOp::Lowercase
-                | CoreUnicodeOp::Uppercase => self.sig1(s_text, s_text),
-                CoreUnicodeOp::Letter | CoreUnicodeOp::Digit => self.sig1(s_bool, s_char),
-            },
-            Prim::Crypto(op) => {
-                let s_cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CryptoError));
-                match op {
-                    CoreCryptoOp::Sha512 => self.sig1(s_bytes, s_bytes),
-                    CoreCryptoOp::HmacSha512 => self.sig2(s_bytes, s_bytes, s_bytes),
-                    CoreCryptoOp::Blake3 => self.sig1(s_bytes, s_bytes),
-                    CoreCryptoOp::Ed25519PublicKey | CoreCryptoOp::P256PublicKey => {
-                        let res = self.binary(TyTag::Result, s_bytes, s_cerr);
-                        self.sig1(res, s_bytes)
-                    }
-                    CoreCryptoOp::Ed25519Sign | CoreCryptoOp::P256Sign => {
-                        let res = self.binary(TyTag::Result, s_bytes, s_cerr);
-                        self.sig2(res, s_bytes, s_bytes)
-                    }
-                    CoreCryptoOp::Sha256 => self.sig1(s_bytes, s_bytes),
-                    CoreCryptoOp::HmacSha256 => self.sig2(s_bytes, s_bytes, s_bytes),
-                    CoreCryptoOp::ConstantTimeEq => self.sig2(s_bool, s_bytes, s_bytes),
-                    CoreCryptoOp::Seal | CoreCryptoOp::Open => {
-                        let res = self.binary(TyTag::Result, s_bytes, s_cerr);
-                        self.sig4(res, s_bytes, s_bytes, s_bytes, s_bytes)
-                    }
-                    CoreCryptoOp::HashPassword => {
-                        let res = self.binary(TyTag::Result, s_text, s_cerr);
-                        self.sig2(res, s_text, s_bytes)
-                    }
-                    CoreCryptoOp::VerifyPassword => self.sig2(s_bool, s_text, s_text),
-                    CoreCryptoOp::HmacSha1 => self.sig2(s_bytes, s_bytes, s_bytes),
-                    CoreCryptoOp::VerifySignature => {
-                        let s_alg = self.scalar(TyTag::Stdlib(StdlibTypeId::SignatureAlg));
-                        let res = self.binary(TyTag::Result, s_bool, s_cerr);
-                        self.sig4(res, s_alg, s_bytes, s_bytes, s_bytes)
-                    }
-                }
+            Prim::Char(op) => self.sig_from_desc(&op.prim_id().info().sig, [None; 4], false)?,
+            Prim::Text(op) => self.sig_from_desc(&op.prim_id().info().sig, [None; 4], false)?,
+            Prim::Bytes(op) => self.sig_from_desc(&op.prim_id().info().sig, [None; 4], false)?,
+            Prim::Unicode16(op) => {
+                self.sig_from_desc(&op.prim_id().info().sig, [None; 4], false)?
             }
-            Prim::Regex(op) => {
-                let s_rerr = self.scalar(TyTag::Stdlib(StdlibTypeId::RegexError));
-                match op {
-                    CoreRegexOp::ValidatePattern => {
-                        let s_unit = self.scalar(TyTag::Unit);
-                        let res = self.binary(TyTag::Result, s_unit, s_rerr);
-                        self.sig1(res, s_text)
+            Prim::Crypto(op) => self.sig_from_desc(&op.prim_id().info().sig, [None; 4], false)?,
+            Prim::Regex(op) => self.sig_from_desc(&op.prim_id().info().sig, [None; 4], false)?,
+            Prim::Compress(op) => self.sig_from_desc(&op.prim_id().info().sig, [None; 4], false)?,
+            Prim::Tz(op) => self.sig_from_desc(&op.prim_id().info().sig, [None; 4], false)?,
+            Prim::Json(op) => self.sig_from_desc(&op.prim_id().info().sig, [None; 4], false)?,
+            Prim::Range(op) => match op.prim_id() {
+                Some(id) => self.sig_from_desc(&id.info().sig, [None; 4], false)?,
+                None => {
+                    let s_range = self.scalar(TyTag::Range);
+                    let s_int = self.scalar(TyTag::Int);
+                    let s_text = self.scalar(TyTag::Text);
+                    match op {
+                        CoreRangeOp::Make => self.sig2(s_range, s_int, s_int),
+                        CoreRangeOp::Start | CoreRangeOp::End => self.sig1(s_int, s_range),
+                        CoreRangeOp::ToText => self.sig1(s_text, s_range),
+                        _ => return None,
                     }
-                    CoreRegexOp::MatchCaptures => {
-                        let s_match = self.scalar(TyTag::Stdlib(StdlibTypeId::RegexMatch));
-                        let t1 = self.unary(TyTag::Option, s_match);
-                        let t2 = self.unary(TyTag::List, t1);
-                        let t3 = self.unary(TyTag::List, t2);
-                        self.sig3(t3, s_text, s_text, s_int)
-                    }
-                    CoreRegexOp::ReplacePattern => {
-                        let t0 = self.binary(TyTag::Result, s_text, s_rerr);
-                        self.sig4(t0, s_text, s_text, s_text, s_int)
-                    }
-                    CoreRegexOp::SplitPattern => {
-                        let t0 = self.unary(TyTag::List, s_text);
-                        self.sig2(t0, s_text, s_text)
-                    }
-                }
-            }
-            Prim::Compress(op) => {
-                let s_cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CompressError));
-                let res = self.binary(TyTag::Result, s_bytes, s_cerr);
-                match op {
-                    CoreCompressOp::Gzip
-                    | CoreCompressOp::Deflate
-                    | CoreCompressOp::ZstdCompress => self.sig1(res, s_bytes),
-                    CoreCompressOp::Gunzip
-                    | CoreCompressOp::Inflate
-                    | CoreCompressOp::ZstdDecompress => self.sig2(res, s_bytes, s_int),
-                }
-            }
-            Prim::Tz(op) => match op {
-                CoreTzOp::AtZone => {
-                    let s_zt = self.scalar(TyTag::Stdlib(StdlibTypeId::TzZonedTime));
-                    let t1 = self.unary(TyTag::Option, s_zt);
-                    self.sig2(t1, s_text, s_time)
-                }
-                CoreTzOp::ResolveLocalZone => {
-                    let s_lr = self.scalar(TyTag::Stdlib(StdlibTypeId::TzLocalResolution));
-                    let t1 = self.unary(TyTag::Option, s_lr);
-                    self.sig2(t1, s_text, s_time)
                 }
             },
-            Prim::Json(op) => match op {
-                CoreJsonOp::EscapeText => self.sig1(s_text, s_text),
-                CoreJsonOp::Tokenize => {
-                    let s_tok = self.scalar(TyTag::Stdlib(StdlibTypeId::JsonToken));
-                    let s_jerr = self.scalar(TyTag::Stdlib(StdlibTypeId::JsonError));
-                    let lt = self.unary(TyTag::List, s_tok);
-                    let res = self.binary(TyTag::Result, lt, s_jerr);
-                    self.sig1(res, s_text)
+            Prim::Time(op) => match op.prim_id() {
+                Some(id) => self.sig_from_desc(&id.info().sig, [None; 4], false)?,
+                None => {
+                    let s_time = self.scalar(TyTag::Time);
+                    let s_dur = self.scalar(TyTag::Duration);
+                    let s_int = self.scalar(TyTag::Int);
+                    match op {
+                        CoreTimeOp::Sub => self.sig2(s_dur, s_time, s_time),
+                        CoreTimeOp::Add | CoreTimeOp::SubDur => self.sig2(s_time, s_time, s_dur),
+                        CoreTimeOp::DurAdd | CoreTimeOp::DurSub => self.sig2(s_dur, s_dur, s_dur),
+                        CoreTimeOp::DurMul => self.sig2(s_dur, s_dur, s_int),
+                        CoreTimeOp::DurNeg => self.sig1(s_dur, s_dur),
+                        _ => return None,
+                    }
                 }
-            },
-            Prim::Range(op) => match op {
-                CoreRangeOp::Make => self.sig2(s_range, s_int, s_int),
-                CoreRangeOp::Start | CoreRangeOp::End => self.sig1(s_int, s_range),
-                CoreRangeOp::ToList => {
-                    let li = self.unary(TyTag::List, s_int);
-                    self.sig1(li, s_range)
-                }
-                CoreRangeOp::Contains => self.sig2(s_bool, s_range, s_int),
-                CoreRangeOp::ToText => self.sig1(s_text, s_range),
-            },
-            Prim::Time(op) => match op {
-                CoreTimeOp::Sub => self.sig2(s_dur, s_time, s_time),
-                CoreTimeOp::Add | CoreTimeOp::SubDur => self.sig2(s_time, s_time, s_dur),
-                CoreTimeOp::CheckedAdd => {
-                    let ot = self.unary(TyTag::Option, s_time);
-                    self.sig2(ot, s_time, s_dur)
-                }
-                CoreTimeOp::ToText => self.sig1(s_text, s_time),
-                CoreTimeOp::Parse => {
-                    let ot = self.unary(TyTag::Option, s_time);
-                    self.sig1(ot, s_text)
-                }
-                CoreTimeOp::DurAdd | CoreTimeOp::DurSub => self.sig2(s_dur, s_dur, s_dur),
-                CoreTimeOp::DurMul => self.sig2(s_dur, s_dur, s_int),
-                CoreTimeOp::DurNeg => self.sig1(s_dur, s_dur),
-                CoreTimeOp::InMicroseconds => self.sig1(s_int, s_dur),
-                CoreTimeOp::UnixMicros => self.sig1(s_int, s_time),
-                CoreTimeOp::FromUnixMicros => {
-                    let t0 = self.unary(TyTag::Option, s_time);
-                    self.sig1(t0, s_int)
-                }
-                CoreTimeOp::InMilliseconds => self.sig1(s_int, s_dur),
-                CoreTimeOp::InSeconds => self.sig1(s_dec, s_dur),
-                CoreTimeOp::DurToText => self.sig1(s_text, s_dur),
             },
             Prim::List { ty, op } => {
                 let t = self.annotation(*ty)?;
-                let col = self.unary(TyTag::List, t);
                 match op {
                     ListOp::Lit(n) => {
+                        let col = self.unary(TyTag::List, t);
                         let count = if n.to_usize_bounded(argc) == Some(argc) {
                             argc
                         } else {
@@ -1384,60 +1154,34 @@ impl<'a> Checker<'a> {
                     }
                     ListOp::Zip(other) => {
                         let v = self.annotation(*other)?;
-                        let pair = self.binary(TyTag::Tuple, t, v);
-                        let ret = self.unary(TyTag::List, pair);
-                        let lv = self.unary(TyTag::List, v);
-                        self.sig2(ret, col, lv)
+                        self.sig_from_desc(
+                            &PrimId::ListZip.info().sig,
+                            [Some(t), Some(v), None, None],
+                            false,
+                        )?
                     }
-                    ListOp::Nullary(nop) => match nop {
-                        CoreListNullaryOp::Size => self.sig1(s_int, col),
-                        CoreListNullaryOp::IsEmpty => self.sig1(s_bool, col),
-                        CoreListNullaryOp::Get => {
-                            let ot = self.unary(TyTag::Option, t);
-                            self.sig2(ot, col, s_int)
+                    ListOp::Nullary(nop) => match nop.prim_id() {
+                        Some(id) => {
+                            self.sig_from_desc(&id.info().sig, [Some(t), None, None, None], false)?
                         }
-                        CoreListNullaryOp::First | CoreListNullaryOp::Last => {
-                            let ot = self.unary(TyTag::Option, t);
-                            self.sig1(ot, col)
-                        }
-                        CoreListNullaryOp::Append | CoreListNullaryOp::Prepend => {
-                            self.sig2(col, col, t)
-                        }
-                        CoreListNullaryOp::Concat => self.sig2(col, col, col),
-                        CoreListNullaryOp::Reverse | CoreListNullaryOp::Unique => {
-                            self.sig1(col, col)
-                        }
-                        CoreListNullaryOp::Take | CoreListNullaryOp::Drop => {
-                            self.sig2(col, col, s_int)
-                        }
-                        CoreListNullaryOp::Set => {
-                            let ocol = self.unary(TyTag::Option, col);
-                            self.sig3(ocol, col, s_int, t)
-                        }
-                        CoreListNullaryOp::RemoveAt => {
-                            let ocol = self.unary(TyTag::Option, col);
-                            self.sig2(ocol, col, s_int)
-                        }
-                        CoreListNullaryOp::Uncons => {
-                            let pair = self.binary(TyTag::Tuple, t, col);
-                            let opair = self.unary(TyTag::Option, pair);
-                            self.sig1(opair, col)
-                        }
-                        CoreListNullaryOp::Enumerate => {
-                            let pair = self.binary(TyTag::Tuple, s_int, t);
-                            let ret = self.unary(TyTag::List, pair);
-                            self.sig1(ret, col)
-                        }
-                        CoreListNullaryOp::Contains => self.sig2(s_bool, col, t),
+                        None => match nop {
+                            CoreListNullaryOp::Uncons => {
+                                let col = self.unary(TyTag::List, t);
+                                let pair = self.binary(TyTag::Tuple, t, col);
+                                let opair = self.unary(TyTag::Option, pair);
+                                self.sig1(opair, col)
+                            }
+                            _ => return None,
+                        },
                     },
                 }
             }
             Prim::Map { key, value, op } => {
                 let k = self.annotation(*key)?;
                 let v = self.annotation(*value)?;
-                let col = self.binary(TyTag::Map, k, v);
                 match op {
                     MapOp::Lit(n) => {
+                        let col = self.binary(TyTag::Map, k, v);
                         let count = if argc.is_multiple_of(2)
                             && n.to_usize_bounded(argc / 2) == Some(argc / 2)
                         {
@@ -1452,70 +1196,24 @@ impl<'a> Checker<'a> {
                             spec: false,
                         }
                     }
-                    MapOp::Nullary(nop) => match nop {
-                        CoreMapNullaryOp::Empty => self.sig0(col),
-                        CoreMapNullaryOp::Size => self.sig1(s_int, col),
-                        CoreMapNullaryOp::IsEmpty => self.sig1(s_bool, col),
-                        CoreMapNullaryOp::Get => {
-                            let ov = self.unary(TyTag::Option, v);
-                            self.sig2(ov, col, k)
-                        }
-                        CoreMapNullaryOp::Has => self.sig2(s_bool, col, k),
-                        CoreMapNullaryOp::Set => self.sig3(col, col, k, v),
-                        CoreMapNullaryOp::Take => {
-                            let ov = self.unary(TyTag::Option, v);
-                            let pair = self.binary(TyTag::Tuple, ov, col);
-                            self.sig2(pair, col, k)
-                        }
-                        CoreMapNullaryOp::Remove => self.sig2(col, col, k),
-                        CoreMapNullaryOp::Keys => {
-                            let lk = self.unary(TyTag::List, k);
-                            self.sig1(lk, col)
-                        }
-                        CoreMapNullaryOp::Values => {
-                            let lv = self.unary(TyTag::List, v);
-                            self.sig1(lv, col)
-                        }
-                        CoreMapNullaryOp::Entries => {
-                            let pair = self.binary(TyTag::Tuple, k, v);
-                            let lp = self.unary(TyTag::List, pair);
-                            self.sig1(lp, col)
-                        }
-                        CoreMapNullaryOp::OfList => {
-                            let pair = self.binary(TyTag::Tuple, k, v);
-                            let lp = self.unary(TyTag::List, pair);
-                            self.sig1(col, lp)
-                        }
-                    },
+                    MapOp::Nullary(nop) => self.sig_from_desc(
+                        &nop.prim_id().info().sig,
+                        [None, None, Some(k), Some(v)],
+                        false,
+                    )?,
                 }
             }
             Prim::Set { ty, op } => {
                 let t = self.annotation(*ty)?;
-                let col = self.unary(TyTag::Set, t);
-                match op {
-                    CoreSetOp::Empty => self.sig0(col),
-                    CoreSetOp::Size => self.sig1(s_int, col),
-                    CoreSetOp::IsEmpty => self.sig1(s_bool, col),
-                    CoreSetOp::Has => self.sig2(s_bool, col, t),
-                    CoreSetOp::Add | CoreSetOp::Remove => self.sig2(col, col, t),
-                    CoreSetOp::Union | CoreSetOp::Intersection | CoreSetOp::Difference => {
-                        self.sig2(col, col, col)
-                    }
-                    CoreSetOp::ToList => {
-                        let lt = self.unary(TyTag::List, t);
-                        self.sig1(lt, col)
-                    }
-                    CoreSetOp::OfList => {
-                        let lt = self.unary(TyTag::List, t);
-                        self.sig1(col, lt)
-                    }
-                }
+                self.sig_from_desc(&op.prim_id().info().sig, [Some(t), None, None, None], false)?
             }
             Prim::Eq(ty) => {
+                let s_bool = self.scalar(TyTag::Bool);
                 let t = self.annotation(*ty)?;
                 self.sig2(s_bool, t, t)
             }
             Prim::Structural(ty) => {
+                let s_text = self.scalar(TyTag::Text);
                 let t = self.annotation(*ty)?;
                 self.sig1(s_text, t)
             }
@@ -1525,817 +1223,68 @@ impl<'a> Checker<'a> {
     }
 
     fn io_sig(&mut self, op: IoOp) -> Option<Signature> {
-        let s_int = self.scalar(TyTag::Int);
-        let s_bool = self.scalar(TyTag::Bool);
-        let s_text = self.scalar(TyTag::Text);
-        let s_bytes = self.scalar(TyTag::Bytes);
-        let s_unit = self.scalar(TyTag::Unit);
-        let s_time = self.scalar(TyTag::Time);
-        let s_dur = self.scalar(TyTag::Duration);
-        let s_ferr = self.scalar(TyTag::FileError);
-        let s_entry = self.scalar(TyTag::Entry);
-        let s_nerr = self.scalar(TyTag::NetworkError);
-        let s_sval = self.scalar(TyTag::SqliteValue);
-        let s_srows = self.scalar(TyTag::SqliteRows);
-        let s_serr = self.scalar(TyTag::SqliteError);
-
-        let files_cap =
-            |this: &mut Self, ro: bool| this.cap_ty(if ro { Cap::ReadFiles } else { Cap::Files });
-
-        let mut spec = false;
-        let mut s = match op {
+        let (host_id, vars) = match op {
             IoOp::Process(op, ty) => {
-                use mo_def::core_ops::CoreProcessOp as Op;
                 let msg = self.annotation(ty)?;
-                let pid = self.unary(TyTag::Pid, msg);
-                let inbox = self.unary(TyTag::Mailbox, msg);
-                let processes = self.cap_ty(Cap::Processes);
-                match op {
-                    Op::ProcessesSpawn | Op::ProcessesSpawnLinked => {
-                        let opts = self.scalar(TyTag::SpawnOptions);
-                        let worker = self.binary(TyTag::Fn, inbox, s_unit);
-                        let err = self.scalar(TyTag::SpawnError);
-                        let ret = self.binary(TyTag::Result, pid, err);
-                        self.sig3(ret, processes, opts, worker)
-                    }
-                    Op::ProcessesOpenMailbox => {
-                        let pair = self.binary(TyTag::Tuple, pid, inbox);
-                        let err = self.scalar(TyTag::SpawnError);
-                        let ret = self.binary(TyTag::Result, pair, err);
-                        self.sig2(ret, processes, s_int)
-                    }
-                    Op::ProcessesMonitor => {
-                        let id = self.cap_ty(Cap::ProcessId);
-                        let monitor = self.cap_ty(Cap::MonitorRef);
-                        let err = self.scalar(TyTag::ProcessError);
-                        let ret = self.binary(TyTag::Result, monitor, err);
-                        self.sig3(ret, processes, inbox, id)
-                    }
-                    Op::PidSend | Op::PidSendWait => {
-                        let err = self.scalar(TyTag::SendError);
-                        let ret = self.binary(TyTag::Result, s_unit, err);
-                        if op == Op::PidSend {
-                            self.sig2(ret, pid, msg)
-                        } else {
-                            self.sig3(ret, pid, msg, s_dur)
-                        }
-                    }
-                    Op::PidAlive => self.sig1(s_bool, pid),
-                    Op::PidId => {
-                        let id = self.cap_ty(Cap::ProcessId);
-                        self.sig1(id, pid)
-                    }
-                    Op::MailboxReceive | Op::MailboxReceiveSignal => {
-                        let item = if op == Op::MailboxReceive {
-                            msg
-                        } else {
-                            self.unary(TyTag::InboxItem, msg)
-                        };
-                        let err = self.scalar(TyTag::ReceiveError);
-                        let ret = self.binary(TyTag::Result, item, err);
-                        self.sig2(ret, inbox, s_dur)
-                    }
-                    Op::MailboxTrapExits => {
-                        let err = self.scalar(TyTag::ProcessError);
-                        let ret = self.binary(TyTag::Result, s_unit, err);
-                        self.sig2(ret, inbox, s_bool)
-                    }
-                    Op::MailboxLen => self.sig1(s_int, inbox),
-                    Op::MailboxClose => self.sig1(s_unit, inbox),
-                }
+                (op.host_op_id(), [Some(msg), None, None, None])
             }
             IoOp::ProcessSwap(msg_ty, state_ty) => {
                 let msg = self.annotation(msg_ty)?;
                 let state = self.annotation(state_ty)?;
-                let inbox = self.unary(TyTag::Mailbox, msg);
-                let entry_fn = self.intern(TyTag::Fn, vec![inbox, state, s_unit], "", Cap::Console);
-                let err = self.scalar(TyTag::SwapError);
-                let ret = self.binary(TyTag::Result, s_unit, err);
-                self.sig3(ret, inbox, entry_fn, state)
+                (HostOpId::ProcessSwap, [Some(msg), Some(state), None, None])
             }
-            IoOp::ReadText { ro } => {
-                let fc = files_cap(self, ro);
-                let res = self.binary(TyTag::Result, s_text, s_ferr);
-                self.sig2(res, fc, s_text)
-            }
-            IoOp::ReadBytes { ro } => {
-                let fc = files_cap(self, ro);
-                let res = self.binary(TyTag::Result, s_bytes, s_ferr);
-                self.sig2(res, fc, s_text)
-            }
-            IoOp::List { ro } => {
-                let fc = files_cap(self, ro);
-                let lt = self.unary(TyTag::List, s_text);
-                let res = self.binary(TyTag::Result, lt, s_ferr);
-                self.sig2(res, fc, s_text)
-            }
-            IoOp::Entries { ro } => {
-                let fc = files_cap(self, ro);
-                let le = self.unary(TyTag::List, s_entry);
-                let res = self.binary(TyTag::Result, le, s_ferr);
-                self.sig2(res, fc, s_text)
-            }
-            IoOp::Exists { ro } => {
-                let fc = files_cap(self, ro);
-                self.sig2(s_bool, fc, s_text)
-            }
-            IoOp::Within { ro } => {
-                let fc = files_cap(self, ro);
-                self.sig2(fc, fc, s_text)
-            }
-            IoOp::Nullary(nop) => match nop {
-                CoreIoNullaryOp::ProcessesMaxChildren => {
-                    let p = self.cap_ty(Cap::Processes);
-                    let err = self.scalar(TyTag::SpawnError);
-                    let ret = self.binary(TyTag::Result, p, err);
-                    self.sig2(ret, p, s_int)
-                }
-                CoreIoNullaryOp::ProcessesDemonitor => {
-                    let p = self.cap_ty(Cap::Processes);
-                    let m = self.cap_ty(Cap::MonitorRef);
-                    self.sig2(s_unit, p, m)
-                }
-                CoreIoNullaryOp::ProcessesLink | CoreIoNullaryOp::ProcessesStop => {
-                    let p = self.cap_ty(Cap::Processes);
-                    let id = self.cap_ty(Cap::ProcessId);
-                    let err = self.scalar(TyTag::ProcessError);
-                    let ret = self.binary(TyTag::Result, s_unit, err);
-                    if nop == CoreIoNullaryOp::ProcessesLink {
-                        self.sig2(ret, p, id)
-                    } else {
-                        self.sig3(ret, p, id, s_dur)
-                    }
-                }
-                CoreIoNullaryOp::ProcessesUnlink | CoreIoNullaryOp::ProcessesAlive => {
-                    let p = self.cap_ty(Cap::Processes);
-                    let id = self.cap_ty(Cap::ProcessId);
-                    self.sig2(
-                        if nop == CoreIoNullaryOp::ProcessesAlive {
-                            s_bool
-                        } else {
-                            s_unit
-                        },
-                        p,
-                        id,
-                    )
-                }
-                CoreIoNullaryOp::ProcessesSelfId => {
-                    let p = self.cap_ty(Cap::Processes);
-                    let id = self.cap_ty(Cap::ProcessId);
-                    self.sig1(id, p)
-                }
-                CoreIoNullaryOp::ProcessesSimulated => {
-                    spec = true;
-                    let p = self.cap_ty(Cap::Processes);
-                    self.sig1(p, s_int)
-                }
-                CoreIoNullaryOp::ProcessesCodeUpgraded => {
-                    let p = self.cap_ty(Cap::Processes);
-                    self.sig1(s_bool, p)
-                }
-                CoreIoNullaryOp::HttpServerAllowBind => {
-                    let s = self.cap_ty(Cap::HttpServer);
-                    self.sig3(s, s, s_text, s_int)
-                }
-                CoreIoNullaryOp::HttpServerListen => {
-                    let s = self.cap_ty(Cap::HttpServer);
-                    let lis = self.cap_ty(Cap::HttpListener);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let tls_pair =
-                        self.intern(TyTag::Tuple, vec![s_bytes, s_bytes], "", Cap::Console);
-                    let opt_tls = self.unary(TyTag::Option, tls_pair);
-                    let ret = self.binary(TyTag::Result, lis, err);
-                    Signature {
-                        ret,
-                        args: SigArgs::Selected(vec![s, s_text, s_int, opt_tls, s_int, s_dur]),
-                        count: 6,
-                        spec: false,
-                    }
-                }
-                CoreIoNullaryOp::HttpServerFake => {
-                    spec = true;
-                    let s = self.cap_ty(Cap::HttpServer);
-                    self.sig0(s)
-                }
-                CoreIoNullaryOp::HttpServerFakeOpen | CoreIoNullaryOp::HttpServerFakeWs => {
-                    spec = true;
-                    let s = self.cap_ty(Cap::HttpServer);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let kv = self.intern(TyTag::Tuple, vec![s_text, s_text], "", Cap::Console);
-                    let kvs = self.unary(TyTag::List, kv);
-                    let ok_ty = if nop == CoreIoNullaryOp::HttpServerFakeOpen {
-                        let br = self.cap_ty(Cap::HttpBodyReader);
-                        self.intern(TyTag::Tuple, vec![s_int, kvs, br], "", Cap::Console)
-                    } else {
-                        self.cap_ty(Cap::HttpWebSocket)
-                    };
-                    let ret = self.binary(TyTag::Result, ok_ty, err);
-                    Signature {
-                        ret,
-                        args: SigArgs::Selected(vec![
-                            s, s_int, s_text, s_text, kvs, kvs, s_bytes, s_dur,
-                        ]),
-                        count: 8,
-                        spec: true,
-                    }
-                }
-                CoreIoNullaryOp::HttpListenerPort => {
-                    let lis = self.cap_ty(Cap::HttpListener);
-                    self.sig1(s_int, lis)
-                }
-                CoreIoNullaryOp::HttpListenerAcceptSpawn => {
-                    let lis = self.cap_ty(Cap::HttpListener);
-                    let procs = self.cap_ty(Cap::Processes);
-                    let ex = self.cap_ty(Cap::HttpExchange);
-                    let handler = self.intern(TyTag::Fn, vec![ex, s_unit], "", Cap::Console);
-                    let pid = self.cap_ty(Cap::ProcessId);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let ret = self.binary(TyTag::Result, pid, err);
-                    self.sig4(ret, lis, procs, s_dur, handler)
-                }
-                CoreIoNullaryOp::HttpListenerClose => {
-                    let lis = self.cap_ty(Cap::HttpListener);
-                    self.sig1(s_unit, lis)
-                }
-                CoreIoNullaryOp::HttpExchangeRequest => {
-                    let ex = self.cap_ty(Cap::HttpExchange);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let kv = self.intern(TyTag::Tuple, vec![s_text, s_text], "", Cap::Console);
-                    let kvs = self.unary(TyTag::List, kv);
-                    let tup = self.intern(
-                        TyTag::Tuple,
-                        vec![s_text, s_text, kvs, kvs, s_bytes, s_text],
-                        "",
-                        Cap::Console,
-                    );
-                    let ret = self.binary(TyTag::Result, tup, err);
-                    self.sig1(ret, ex)
-                }
-                CoreIoNullaryOp::HttpExchangeBodyReader => {
-                    let ex = self.cap_ty(Cap::HttpExchange);
-                    let br = self.cap_ty(Cap::HttpBodyReader);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let ret = self.binary(TyTag::Result, br, err);
-                    self.sig1(ret, ex)
-                }
-                CoreIoNullaryOp::HttpExchangeRespond => {
-                    let ex = self.cap_ty(Cap::HttpExchange);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let kv = self.intern(TyTag::Tuple, vec![s_text, s_text], "", Cap::Console);
-                    let kvs = self.unary(TyTag::List, kv);
-                    let ret = self.binary(TyTag::Result, s_unit, err);
-                    self.sig4(ret, ex, s_int, kvs, s_bytes)
-                }
-                CoreIoNullaryOp::HttpExchangeStartStream => {
-                    let ex = self.cap_ty(Cap::HttpExchange);
-                    let bw = self.cap_ty(Cap::HttpBodyWriter);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let kv = self.intern(TyTag::Tuple, vec![s_text, s_text], "", Cap::Console);
-                    let kvs = self.unary(TyTag::List, kv);
-                    let ret = self.binary(TyTag::Result, bw, err);
-                    self.sig3(ret, ex, s_int, kvs)
-                }
-                CoreIoNullaryOp::HttpExchangeStartSse => {
-                    let ex = self.cap_ty(Cap::HttpExchange);
-                    let sse = self.cap_ty(Cap::HttpSseStream);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let kv = self.intern(TyTag::Tuple, vec![s_text, s_text], "", Cap::Console);
-                    let kvs = self.unary(TyTag::List, kv);
-                    let ret = self.binary(TyTag::Result, sse, err);
-                    self.sig2(ret, ex, kvs)
-                }
-                CoreIoNullaryOp::HttpExchangeUpgradeWs => {
-                    let ex = self.cap_ty(Cap::HttpExchange);
-                    let ws = self.cap_ty(Cap::HttpWebSocket);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let ret = self.binary(TyTag::Result, ws, err);
-                    self.sig1(ret, ex)
-                }
-                CoreIoNullaryOp::HttpBodyReaderNext => {
-                    let br = self.cap_ty(Cap::HttpBodyReader);
-                    let ob = self.unary(TyTag::Option, s_bytes);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let ret = self.binary(TyTag::Result, ob, err);
-                    self.sig3(ret, br, s_int, s_dur)
-                }
-                CoreIoNullaryOp::HttpBodyWriterWrite => {
-                    let bw = self.cap_ty(Cap::HttpBodyWriter);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let ret = self.binary(TyTag::Result, s_unit, err);
-                    self.sig2(ret, bw, s_bytes)
-                }
-                CoreIoNullaryOp::HttpBodyWriterFinish => {
-                    let bw = self.cap_ty(Cap::HttpBodyWriter);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let ret = self.binary(TyTag::Result, s_unit, err);
-                    self.sig1(ret, bw)
-                }
-                CoreIoNullaryOp::HttpSseSend => {
-                    let sse = self.cap_ty(Cap::HttpSseStream);
-                    let ot = self.unary(TyTag::Option, s_text);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let ret = self.binary(TyTag::Result, s_unit, err);
-                    self.sig4(ret, sse, ot, ot, s_text)
-                }
-                CoreIoNullaryOp::HttpSsePing => {
-                    let sse = self.cap_ty(Cap::HttpSseStream);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let ret = self.binary(TyTag::Result, s_unit, err);
-                    self.sig1(ret, sse)
-                }
-                CoreIoNullaryOp::HttpSseClose => {
-                    let sse = self.cap_ty(Cap::HttpSseStream);
-                    self.sig1(s_unit, sse)
-                }
-                CoreIoNullaryOp::HttpWsReceive => {
-                    let ws = self.cap_ty(Cap::HttpWebSocket);
-                    let msg = self.scalar(TyTag::HttpWsMessage);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let ret = self.binary(TyTag::Result, msg, err);
-                    self.sig2(ret, ws, s_dur)
-                }
-                CoreIoNullaryOp::HttpWsSendText => {
-                    let ws = self.cap_ty(Cap::HttpWebSocket);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let ret = self.binary(TyTag::Result, s_unit, err);
-                    self.sig2(ret, ws, s_text)
-                }
-                CoreIoNullaryOp::HttpWsSendBytes | CoreIoNullaryOp::HttpWsPing => {
-                    let ws = self.cap_ty(Cap::HttpWebSocket);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let ret = self.binary(TyTag::Result, s_unit, err);
-                    self.sig2(ret, ws, s_bytes)
-                }
-                CoreIoNullaryOp::HttpWsClose => {
-                    let ws = self.cap_ty(Cap::HttpWebSocket);
-                    let err = self.scalar(TyTag::HttpServerError);
-                    let ret = self.binary(TyTag::Result, s_unit, err);
-                    self.sig3(ret, ws, s_int, s_text)
-                }
-                CoreIoNullaryOp::ArgsList => {
-                    let lt = self.unary(TyTag::List, s_text);
-                    let c = self.cap_ty(Cap::Args);
-                    self.sig1(lt, c)
-                }
-                CoreIoNullaryOp::EnvGet => {
-                    let ot = self.unary(TyTag::Option, s_text);
-                    let c = self.cap_ty(Cap::Env);
-                    self.sig2(ot, c, s_text)
-                }
-                CoreIoNullaryOp::Print | CoreIoNullaryOp::PrintError => {
-                    let c = self.cap_ty(Cap::Console);
-                    self.sig2(s_unit, c, s_text)
-                }
-                CoreIoNullaryOp::ReadLine => {
-                    let ot = self.unary(TyTag::Option, s_text);
-                    let c = self.cap_ty(Cap::Console);
-                    self.sig1(ot, c)
-                }
-                CoreIoNullaryOp::Printed | CoreIoNullaryOp::PrintedErrors => {
-                    spec = true;
-                    let lt = self.unary(TyTag::List, s_text);
-                    let c = self.cap_ty(Cap::Console);
-                    self.sig1(lt, c)
-                }
-                CoreIoNullaryOp::WriteText | CoreIoNullaryOp::AppendText => {
-                    let c = self.cap_ty(Cap::Files);
-                    let res = self.binary(TyTag::Result, s_unit, s_ferr);
-                    self.sig3(res, c, s_text, s_text)
-                }
-                CoreIoNullaryOp::Remove | CoreIoNullaryOp::MakeFolder => {
-                    let c = self.cap_ty(Cap::Files);
-                    let res = self.binary(TyTag::Result, s_unit, s_ferr);
-                    self.sig2(res, c, s_text)
-                }
-                CoreIoNullaryOp::ReadOnly => {
-                    let rf = self.cap_ty(Cap::ReadFiles);
-                    let f = self.cap_ty(Cap::Files);
-                    self.sig1(rf, f)
-                }
-                CoreIoNullaryOp::Now => {
-                    let c = self.cap_ty(Cap::Clock);
-                    self.sig1(s_time, c)
-                }
-                CoreIoNullaryOp::Sleep => {
-                    let c = self.cap_ty(Cap::Clock);
-                    self.sig2(s_unit, c, s_dur)
-                }
-                CoreIoNullaryOp::RandomInt => {
-                    let c = self.cap_ty(Cap::Random);
-                    self.sig3(s_int, c, s_int, s_int)
-                }
-                CoreIoNullaryOp::ConsoleFake => {
-                    spec = true;
-                    let c = self.cap_ty(Cap::Console);
-                    self.sig0(c)
-                }
-                CoreIoNullaryOp::ConsoleFakeInput => {
-                    spec = true;
-                    let c = self.cap_ty(Cap::Console);
-                    let lt = self.unary(TyTag::List, s_text);
-                    self.sig1(c, lt)
-                }
-                CoreIoNullaryOp::EnvToMap => {
-                    let env = self.cap_ty(Cap::Env);
-                    let map_1 = self.binary(TyTag::Map, s_text, s_text);
-                    self.sig1(map_1, env)
-                }
-                CoreIoNullaryOp::ConsoleWrite => {
-                    let console = self.cap_ty(Cap::Console);
-                    self.sig2(s_unit, console, s_text)
-                }
-                CoreIoNullaryOp::ConsoleWriteError => {
-                    let console = self.cap_ty(Cap::Console);
-                    self.sig2(s_unit, console, s_text)
-                }
-                CoreIoNullaryOp::ConsoleFlush => {
-                    let console = self.cap_ty(Cap::Console);
-                    self.sig1(s_unit, console)
-                }
-                CoreIoNullaryOp::ConsoleReadBytes => {
-                    let console = self.cap_ty(Cap::Console);
-                    self.sig2(s_bytes, console, s_int)
-                }
-                CoreIoNullaryOp::ConsoleWriteBytes => {
-                    let console = self.cap_ty(Cap::Console);
-                    self.sig2(s_unit, console, s_bytes)
-                }
-                CoreIoNullaryOp::ConsoleIsatty => {
-                    let console = self.cap_ty(Cap::Console);
-                    self.sig1(s_bool, console)
-                }
-                CoreIoNullaryOp::ConsoleFakeBytes => {
-                    spec = true;
-                    let console = self.cap_ty(Cap::Console);
-                    self.sig1(console, s_bytes)
-                }
-                CoreIoNullaryOp::ConsoleWrittenBytes => {
-                    spec = true;
-                    let console = self.cap_ty(Cap::Console);
-                    self.sig1(s_bytes, console)
-                }
-                CoreIoNullaryOp::ConnectionSetTimeouts => {
-                    let connection = self.cap_ty(Cap::Connection);
-                    let option_1 = self.unary(TyTag::Option, s_dur);
-                    let result_2 = self.binary(TyTag::Result, s_unit, s_nerr);
-                    self.sig3(result_2, connection, s_dur, option_1)
-                }
-                CoreIoNullaryOp::ConnectionRecycle => {
-                    let connection = self.cap_ty(Cap::Connection);
-                    self.sig1(s_unit, connection)
-                }
-                CoreIoNullaryOp::NetworkConnectUnix => {
-                    let network = self.cap_ty(Cap::Network);
-                    let files = self.cap_ty(Cap::Files);
-                    let connection = self.cap_ty(Cap::Connection);
-                    let result_3 = self.binary(TyTag::Result, connection, s_nerr);
-                    self.sig4(result_3, network, files, s_text, s_dur)
-                }
-                CoreIoNullaryOp::ConnectionWsHandshakeKey => {
-                    let connection = self.cap_ty(Cap::Connection);
-                    let key_ty = self.scalar(TyTag::Stdlib(StdlibTypeId::ConnectionWsKey));
-                    self.sig1(key_ty, connection)
-                }
-                CoreIoNullaryOp::ConnectionWsEncodeFrame => {
-                    let connection = self.cap_ty(Cap::Connection);
-                    let frame_ty = self.scalar(TyTag::Stdlib(StdlibTypeId::ConnectionWsFrame));
-                    let err_ty = self.scalar(TyTag::Stdlib(StdlibTypeId::ConnectionWsError));
-                    let res_ty = self.binary(TyTag::Result, s_bytes, err_ty);
-                    self.sig2(res_ty, connection, frame_ty)
-                }
-                CoreIoNullaryOp::ConnectionWsDecodeFrame => {
-                    let connection = self.cap_ty(Cap::Connection);
-                    let frame_ty = self.scalar(TyTag::Stdlib(StdlibTypeId::ConnectionWsFrame));
-                    let opt_ty = self.unary(TyTag::Option, frame_ty);
-                    self.sig2(opt_ty, connection, s_bytes)
-                }
-                CoreIoNullaryOp::CommandWithEnv => {
-                    let command = self.cap_ty(Cap::Command);
-                    let map_1 = self.binary(TyTag::Map, s_text, s_text);
-                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
-                    let result_2 = self.binary(TyTag::Result, command, cerr);
-                    self.sig2(result_2, command, map_1)
-                }
-                CoreIoNullaryOp::CommandAllowWorkspacePaths => {
-                    let command = self.cap_ty(Cap::Command);
-                    let list_1 = self.unary(TyTag::List, s_text);
-                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
-                    let result_2 = self.binary(TyTag::Result, command, cerr);
-                    self.sig2(result_2, command, list_1)
-                }
-                CoreIoNullaryOp::CommandAllowReadPath => {
-                    let command = self.cap_ty(Cap::Command);
-                    let read_files = self.cap_ty(Cap::ReadFiles);
-                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
-                    let result_2 = self.binary(TyTag::Result, command, cerr);
-                    self.sig3(result_2, command, read_files, s_text)
-                }
-                CoreIoNullaryOp::CommandProcessWriteStdin => {
-                    let process = self.cap_ty(Cap::Process);
-                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
-                    let result_1 = self.binary(TyTag::Result, s_int, cerr);
-                    self.sig3(result_1, process, s_bytes, s_dur)
-                }
-                CoreIoNullaryOp::CommandProcessCloseStdin => {
-                    let process = self.cap_ty(Cap::Process);
-                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
-                    let result_1 = self.binary(TyTag::Result, s_unit, cerr);
-                    self.sig1(result_1, process)
-                }
-                CoreIoNullaryOp::ClockMonotonic => {
-                    let clock = self.cap_ty(Cap::Clock);
-                    self.sig1(s_dur, clock)
-                }
-                CoreIoNullaryOp::FilesInMemoryBytes => {
-                    spec = true;
-                    let files = self.cap_ty(Cap::Files);
-                    let entries = self.binary(TyTag::Map, s_text, s_bytes);
-                    self.sig1(files, entries)
-                }
-                CoreIoNullaryOp::FilesStat | CoreIoNullaryOp::ReadfilesStat => {
-                    let folder = files_cap(self, nop == CoreIoNullaryOp::ReadfilesStat);
-                    let stat = self.scalar(TyTag::Stdlib(StdlibTypeId::FilesFileStat));
-                    let result = self.binary(TyTag::Result, stat, s_ferr);
-                    self.sig2(result, folder, s_text)
-                }
-                CoreIoNullaryOp::FilesRemoveFolder | CoreIoNullaryOp::FilesRemoveAll => {
-                    let folder = self.cap_ty(Cap::Files);
-                    let result = self.binary(TyTag::Result, s_unit, s_ferr);
-                    self.sig2(result, folder, s_text)
-                }
-                CoreIoNullaryOp::FilesTempFolder => {
-                    let folder = self.cap_ty(Cap::Files);
-                    let result = self.binary(TyTag::Result, s_text, s_ferr);
-                    self.sig2(result, folder, s_text)
-                }
-                CoreIoNullaryOp::FilesInMemory => {
-                    spec = true;
-                    let c = self.cap_ty(Cap::Files);
-                    let m = self.binary(TyTag::Map, s_text, s_text);
-                    self.sig1(c, m)
-                }
-                CoreIoNullaryOp::FilesCrash => {
-                    spec = true;
-                    let c = self.cap_ty(Cap::Files);
-                    self.sig2(c, c, s_int)
-                }
-                CoreIoNullaryOp::ClockFixed => {
-                    spec = true;
-                    let c = self.cap_ty(Cap::Clock);
-                    self.sig1(c, s_time)
-                }
-                CoreIoNullaryOp::ClockWithJitter => {
-                    spec = true;
-                    let c = self.cap_ty(Cap::Clock);
-                    self.sig3(c, c, s_int, s_dur)
-                }
-                CoreIoNullaryOp::RandomSeeded => {
-                    spec = true;
-                    let c = self.cap_ty(Cap::Random);
-                    self.sig1(c, s_int)
-                }
-                CoreIoNullaryOp::ArgsOf => {
-                    spec = true;
-                    let c = self.cap_ty(Cap::Args);
-                    let lt = self.unary(TyTag::List, s_text);
-                    self.sig1(c, lt)
-                }
-                CoreIoNullaryOp::EnvOf => {
-                    spec = true;
-                    let c = self.cap_ty(Cap::Env);
-                    let m = self.binary(TyTag::Map, s_text, s_text);
-                    self.sig1(c, m)
-                }
-                CoreIoNullaryOp::Connect | CoreIoNullaryOp::ConnectSecure => {
-                    let net = self.cap_ty(Cap::Network);
-                    let conn = self.cap_ty(Cap::Connection);
-                    let res = self.binary(TyTag::Result, conn, s_nerr);
-                    self.sig4(res, net, s_text, s_int, s_dur)
-                }
-                CoreIoNullaryOp::Send => {
-                    let conn = self.cap_ty(Cap::Connection);
-                    let res = self.binary(TyTag::Result, s_unit, s_nerr);
-                    self.sig2(res, conn, s_bytes)
-                }
-                CoreIoNullaryOp::Receive => {
-                    let conn = self.cap_ty(Cap::Connection);
-                    let res = self.binary(TyTag::Result, s_bytes, s_nerr);
-                    self.sig2(res, conn, s_int)
-                }
-                CoreIoNullaryOp::NetworkFake => {
-                    spec = true;
-                    let net = self.cap_ty(Cap::Network);
-                    let inner = self.binary(TyTag::Map, s_bytes, s_bytes);
-                    let outer = self.binary(TyTag::Map, s_text, inner);
-                    self.sig1(net, outer)
-                }
-                CoreIoNullaryOp::NetworkWithChaos => {
-                    spec = true;
-                    let net = self.cap_ty(Cap::Network);
-                    self.sig3(net, net, s_int, s_int)
-                }
-                CoreIoNullaryOp::NetworkFakeScripted => {
-                    spec = true;
-                    let net = self.cap_ty(Cap::Network);
-                    let exch = self.scalar(TyTag::Stdlib(StdlibTypeId::NetworkScriptedExchange));
-                    let scripts_list = self.unary(TyTag::List, exch);
-                    self.sig1(net, scripts_list)
-                }
-                CoreIoNullaryOp::NetworkRecordedCalls => {
-                    spec = true;
-                    let net = self.cap_ty(Cap::Network);
-                    let rec = self.scalar(TyTag::Stdlib(StdlibTypeId::NetworkRecordedCall));
-                    let rec_list = self.unary(TyTag::List, rec);
-                    self.sig1(rec_list, net)
-                }
-                CoreIoNullaryOp::AllowHosts => {
-                    let net = self.cap_ty(Cap::Network);
-                    let lt = self.unary(TyTag::List, s_text);
-                    self.sig2(net, net, lt)
-                }
-                CoreIoNullaryOp::SqliteOpen => {
-                    let sq = self.cap_ty(Cap::Sqlite);
-                    let db = self.cap_ty(Cap::Database);
-                    let res = self.binary(TyTag::Result, db, s_serr);
-                    self.sig2(res, sq, s_text)
-                }
-                CoreIoNullaryOp::SqliteFake => {
-                    spec = true;
-                    let sq = self.cap_ty(Cap::Sqlite);
-                    self.sig0(sq)
-                }
-                CoreIoNullaryOp::SqliteWithChaos => {
-                    spec = true;
-                    let sq = self.cap_ty(Cap::Sqlite);
-                    self.sig3(sq, sq, s_int, s_int)
-                }
-                CoreIoNullaryOp::SqliteRun => {
-                    let db = self.cap_ty(Cap::Database);
-                    let lv = self.unary(TyTag::List, s_sval);
-                    let res = self.binary(TyTag::Result, s_unit, s_serr);
-                    self.sig3(res, db, s_text, lv)
-                }
-                CoreIoNullaryOp::SqliteQuery => {
-                    let db = self.cap_ty(Cap::Database);
-                    let lv = self.unary(TyTag::List, s_sval);
-                    let res = self.binary(TyTag::Result, s_srows, s_serr);
-                    self.sig3(res, db, s_text, lv)
-                }
-                CoreIoNullaryOp::SqliteExecute => {
-                    let db = self.cap_ty(Cap::Database);
-                    let lv = self.unary(TyTag::List, s_sval);
-                    let exec_res = self.scalar(TyTag::Stdlib(StdlibTypeId::SqliteExecResult));
-                    let res = self.binary(TyTag::Result, exec_res, s_serr);
-                    self.sig3(res, db, s_text, lv)
-                }
-                CoreIoNullaryOp::SqliteExecBatch => {
-                    let db = self.cap_ty(Cap::Database);
-                    let res = self.binary(TyTag::Result, s_unit, s_serr);
-                    self.sig2(res, db, s_text)
-                }
-                CoreIoNullaryOp::SqliteStats => {
-                    let db = self.cap_ty(Cap::Database);
-                    let stats = self.scalar(TyTag::Stdlib(StdlibTypeId::SqliteQueryStats));
-                    self.sig1(stats, db)
-                }
-                CoreIoNullaryOp::SqliteResetStats => {
-                    let db = self.cap_ty(Cap::Database);
-                    self.sig1(s_unit, db)
-                }
-                CoreIoNullaryOp::CommandRunExec => {
-                    let cmd = self.cap_ty(Cap::Command);
-                    let lt = self.unary(TyTag::List, s_text);
-                    let opt_bytes = self.unary(TyTag::Option, s_bytes);
-                    let out = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandOutput));
-                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
-                    let res = self.binary(TyTag::Result, out, cerr);
-                    Signature {
-                        ret: res,
-                        args: SigArgs::Selected(vec![cmd, s_text, lt, opt_bytes, s_dur]),
-                        count: 5,
-                        spec: false,
-                    }
-                }
-                CoreIoNullaryOp::CommandWithin => {
-                    let cmd = self.cap_ty(Cap::Command);
-                    self.sig2(cmd, cmd, s_text)
-                }
-                CoreIoNullaryOp::CommandAllowPrograms => {
-                    let cmd = self.cap_ty(Cap::Command);
-                    let lt = self.unary(TyTag::List, s_text);
-                    self.sig2(cmd, cmd, lt)
-                }
-                CoreIoNullaryOp::CommandFake => {
-                    spec = true;
-                    let cmd = self.cap_ty(Cap::Command);
-                    let m = self.binary(TyTag::Map, s_bytes, s_bytes);
-                    self.sig1(cmd, m)
-                }
-                CoreIoNullaryOp::CommandAllowLoopback => {
-                    let cmd = self.cap_ty(Cap::Command);
-                    let net = self.cap_ty(Cap::Network);
-                    self.sig2(cmd, cmd, net)
-                }
-                CoreIoNullaryOp::CommandSpawnExec => {
-                    let cmd = self.cap_ty(Cap::Command);
-                    let proc = self.cap_ty(Cap::Process);
-                    let lt = self.unary(TyTag::List, s_text);
-                    let opt_bytes = self.unary(TyTag::Option, s_bytes);
-                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
-                    let res = self.binary(TyTag::Result, proc, cerr);
-                    self.sig4(res, cmd, s_text, lt, opt_bytes)
-                }
-                CoreIoNullaryOp::CommandProcessPid => {
-                    let proc = self.cap_ty(Cap::Process);
-                    self.sig1(s_int, proc)
-                }
-                CoreIoNullaryOp::CommandProcessAlive => {
-                    let proc = self.cap_ty(Cap::Process);
-                    self.sig1(s_bool, proc)
-                }
-                CoreIoNullaryOp::CommandProcessKill => {
-                    let proc = self.cap_ty(Cap::Process);
-                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
-                    let res = self.binary(TyTag::Result, s_unit, cerr);
-                    self.sig1(res, proc)
-                }
-                CoreIoNullaryOp::CommandProcessWait => {
-                    let proc = self.cap_ty(Cap::Process);
-                    let out = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandOutput));
-                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
-                    let res = self.binary(TyTag::Result, out, cerr);
-                    self.sig2(res, proc, s_dur)
-                }
-                CoreIoNullaryOp::CommandProcessPoll => {
-                    let proc = self.cap_ty(Cap::Process);
-                    let chunk = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandChunk));
-                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
-                    let res = self.binary(TyTag::Result, chunk, cerr);
-                    self.sig2(res, proc, s_int)
-                }
-                CoreIoNullaryOp::SecureRandomBytes => {
-                    let sr = self.cap_ty(Cap::SecureRandom);
-                    self.sig2(s_bytes, sr, s_int)
-                }
-                CoreIoNullaryOp::SecureRandomSeeded => {
-                    spec = true;
-                    let sr = self.cap_ty(Cap::SecureRandom);
-                    self.sig1(sr, s_int)
-                }
-                CoreIoNullaryOp::WriteBytes => {
-                    let f = self.cap_ty(Cap::Files);
-                    let res = self.binary(TyTag::Result, s_unit, s_ferr);
-                    self.sig3(res, f, s_text, s_bytes)
-                }
-                CoreIoNullaryOp::Rename => {
-                    let f = self.cap_ty(Cap::Files);
-                    let res = self.binary(TyTag::Result, s_unit, s_ferr);
-                    self.sig3(res, f, s_text, s_text)
-                }
-                CoreIoNullaryOp::FileOpen => {
-                    let f = self.cap_ty(Cap::Files);
-                    let fh = self.cap_ty(Cap::File);
-                    let res = self.binary(TyTag::Result, fh, s_ferr);
-                    self.sig2(res, f, s_text)
-                }
-                CoreIoNullaryOp::FileReadAt => {
-                    let fh = self.cap_ty(Cap::File);
-                    let res = self.binary(TyTag::Result, s_bytes, s_ferr);
-                    self.sig3(res, fh, s_int, s_int)
-                }
-                CoreIoNullaryOp::FileWriteAt => {
-                    let fh = self.cap_ty(Cap::File);
-                    let res = self.binary(TyTag::Result, s_unit, s_ferr);
-                    self.sig3(res, fh, s_int, s_bytes)
-                }
-                CoreIoNullaryOp::FileSize => {
-                    let fh = self.cap_ty(Cap::File);
-                    let res = self.binary(TyTag::Result, s_int, s_ferr);
-                    self.sig1(res, fh)
-                }
-                CoreIoNullaryOp::FileTruncate => {
-                    let fh = self.cap_ty(Cap::File);
-                    let res = self.binary(TyTag::Result, s_unit, s_ferr);
-                    self.sig2(res, fh, s_int)
-                }
-                CoreIoNullaryOp::FileSync
-                | CoreIoNullaryOp::FileLockShared
-                | CoreIoNullaryOp::FileLockExclusive
-                | CoreIoNullaryOp::FileUnlock => {
-                    let fh = self.cap_ty(Cap::File);
-                    let res = self.binary(TyTag::Result, s_unit, s_ferr);
-                    self.sig1(res, fh)
-                }
-                CoreIoNullaryOp::ReadFileOpen => {
-                    let rf = self.cap_ty(Cap::ReadFiles);
-                    let fh = self.cap_ty(Cap::File);
-                    let res = self.binary(TyTag::Result, fh, s_ferr);
-                    self.sig2(res, rf, s_text)
-                }
-            },
+            IoOp::Nullary(nop) => (nop.host_op_id(), [None; 4]),
+            IoOp::ReadText { ro } => (
+                if ro {
+                    HostOpId::ReadfilesReadText
+                } else {
+                    HostOpId::FilesReadText
+                },
+                [None; 4],
+            ),
+            IoOp::ReadBytes { ro } => (
+                if ro {
+                    HostOpId::ReadfilesReadBytes
+                } else {
+                    HostOpId::FilesReadBytes
+                },
+                [None; 4],
+            ),
+            IoOp::List { ro } => (
+                if ro {
+                    HostOpId::ReadfilesList
+                } else {
+                    HostOpId::FilesList
+                },
+                [None; 4],
+            ),
+            IoOp::Entries { ro } => (
+                if ro {
+                    HostOpId::ReadfilesEntries
+                } else {
+                    HostOpId::FilesEntries
+                },
+                [None; 4],
+            ),
+            IoOp::Exists { ro } => (
+                if ro {
+                    HostOpId::ReadfilesExists
+                } else {
+                    HostOpId::FilesExists
+                },
+                [None; 4],
+            ),
+            IoOp::Within { ro } => (
+                if ro {
+                    HostOpId::ReadfilesWithin
+                } else {
+                    HostOpId::FilesWithin
+                },
+                [None; 4],
+            ),
         };
-        s.spec = spec;
-        Some(s)
+        let info = host_id.info();
+        self.sig_from_desc(&info.sig, vars, info.spec_only)
     }
 
     fn constructors(&mut self, ty_id: InternTyId) -> Option<usize> {
@@ -4385,6 +3334,43 @@ fn report(
     .with_primary_text(label_text);
     let _ = diags.push(diag);
     false
+}
+
+#[derive(Clone, Copy)]
+pub struct VerifiedCore<'a> {
+    arena: &'a CoreArena,
+    program: &'a Program,
+    services: Option<&'a Services>,
+}
+
+impl<'a> VerifiedCore<'a> {
+    #[must_use]
+    pub const fn arena(&self) -> &'a CoreArena {
+        self.arena
+    }
+
+    #[must_use]
+    pub const fn program(&self) -> &'a Program {
+        self.program
+    }
+
+    #[must_use]
+    pub const fn services(&self) -> Option<&'a Services> {
+        self.services
+    }
+}
+
+pub fn verify_program_services<'a>(
+    arena: &'a CoreArena,
+    program: &'a Program,
+    services: Option<&'a Services>,
+    diags: &mut DiagBag,
+) -> Option<VerifiedCore<'a>> {
+    check_program_services(arena, program, services, diags).then_some(VerifiedCore {
+        arena,
+        program,
+        services,
+    })
 }
 
 pub fn check_program_services(

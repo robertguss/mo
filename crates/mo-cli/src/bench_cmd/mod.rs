@@ -10,8 +10,8 @@ use mo_check::{
     LibraryMode, LoadOptions, ModuleId, check_program, default_embedded_library,
     default_library_root, load_program_bytes,
 };
-use mo_codegen::compile_services;
-use mo_core::check_program_services;
+use mo_codegen::compile_verified_services;
+use mo_core::verify_program_services;
 use mo_def::limits::{
     MO_CLI_CHECK_SIZE, MO_LIMIT_BENCH_MAX_TRIALS, MO_LIMIT_BENCH_MIN_TRIALS, MO_LIMIT_BENCH_WARMUP,
 };
@@ -180,9 +180,19 @@ fn compile_bench_file(
         ));
     }
     let svcs = (!lowered.services.items.is_empty()).then_some(&lowered.services);
-    if !check_program_services(&lowered.arena, &lowered.program, svcs, &mut diags)
-        || diags.has_any()
-    {
+    let Some(verified) =
+        verify_program_services(&lowered.arena, &lowered.program, svcs, &mut diags)
+    else {
+        return Err(emit_compile_diags(
+            cli,
+            version_written,
+            output,
+            errors,
+            &sources,
+            &mut diags,
+        ));
+    };
+    if diags.has_any() {
         return Err(emit_compile_diags(
             cli,
             version_written,
@@ -192,7 +202,7 @@ fn compile_bench_file(
             &mut diags,
         ));
     }
-    let Some(wire) = compile_services(&lowered.arena, &lowered.program, svcs, &mut diags) else {
+    let Some(wire) = compile_verified_services(verified, &mut diags) else {
         return Err(emit_compile_diags(
             cli,
             version_written,
@@ -241,7 +251,7 @@ fn compile_bench_file(
 }
 
 fn parse_compare_flag(cli: &Cli) -> Result<Option<(String, String)>, String> {
-    let Some(cmp_raw) = cli.compare.as_deref() else {
+    let Some(cmp_raw) = cli.bench.compare.as_deref() else {
         return Ok(None);
     };
     let Ok(cmp_str) = std::str::from_utf8(cmp_raw) else {
@@ -258,7 +268,7 @@ fn parse_compare_flag(cli: &Cli) -> Result<Option<(String, String)>, String> {
 
 pub fn run_bench(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     #[cfg(debug_assertions)]
-    if !cli.allow_debug {
+    if !cli.bench.allow_debug {
         let _ = writeln!(
             errors,
             "mo bench refuses to run in debug builds; build release binary (`cargo build --release --bin mo`)"
@@ -267,7 +277,7 @@ pub fn run_bench(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i
         return 2;
     }
 
-    let trials = cli.trials.unwrap_or(DEFAULT_BENCH_TRIALS);
+    let trials = cli.bench.trials.unwrap_or(DEFAULT_BENCH_TRIALS);
     if u64::from(trials) < MO_LIMIT_BENCH_MIN_TRIALS
         || u64::from(trials) > MO_LIMIT_BENCH_MAX_TRIALS
     {
@@ -278,7 +288,7 @@ pub fn run_bench(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i
         let _ = errors.flush();
         return 2;
     }
-    let warmup = cli.warmup.unwrap_or(MO_LIMIT_BENCH_WARMUP as u32);
+    let warmup = cli.bench.warmup.unwrap_or(MO_LIMIT_BENCH_WARMUP as u32);
     if u64::from(warmup) > MO_LIMIT_BENCH_MAX_TRIALS {
         let _ = writeln!(
             errors,

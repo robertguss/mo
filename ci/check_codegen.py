@@ -286,7 +286,7 @@ def main():
     rust = sys.argv[1:2] == ["--mo-fe"]
     drivers = sys.argv[2 if rust else 1:]
     assert drivers, "a built test_codegen driver or --mo-fe executable is required"
-    version = re.search(r'#define MO_CORE_TEXT_VERSION "([^"]+)"', pathlib.Path("crates/mo-def/defs/core.h").read_text())[1]
+    version = re.search(r'#define MO_CORE_TEXT_VERSION "([^"]+)"', pathlib.Path("crates/mo-def/defs/version.def").read_text())[1]
     paths = []
     for root in [pathlib.Path("tests/core"), *[pathlib.Path(base) / name
                  for base in ["fuzz/corpus", "build/fuzz/corpus"]

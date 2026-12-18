@@ -23,7 +23,6 @@ fn run() -> BuildResult<()> {
     let prims_path = defs_dir.join("prims.def");
     let hostops_path = defs_dir.join("hostops.def");
     let codes_path = defs_dir.join("codes.h");
-    let core_h_path = defs_dir.join("core.h");
     let core_ops_path = defs_dir.join("ops.def");
     let version_path = defs_dir.join("version.def");
 
@@ -33,7 +32,6 @@ fn run() -> BuildResult<()> {
         &prims_path,
         &hostops_path,
         &codes_path,
-        &core_h_path,
         &core_ops_path,
         &version_path,
     ] {
@@ -45,7 +43,6 @@ fn run() -> BuildResult<()> {
     let prims_src = read_file(&prims_path)?;
     let hostops_src = read_file(&hostops_path)?;
     let codes_src = read_file(&codes_path)?;
-    let core_h_src = read_file(&core_h_path)?;
     let core_ops_src = read_file(&core_ops_path)?;
     let version_src = read_file(&version_path)?;
 
@@ -54,7 +51,7 @@ fn run() -> BuildResult<()> {
     let prims = parse_prims(&prims_src)?;
     let (hostops, simops) = parse_hostops(&hostops_src)?;
     let error_codes = parse_error_codes(&codes_src)?;
-    let core_text_version = parse_core_text_version(&core_h_src)?;
+    let core_text_version = parse_core_text_version(&version_src)?;
     let (typed_ops, core_op_families) = parse_core_ops(&core_ops_src)?;
     let mo_version = parse_mo_version(&version_src)?;
 
@@ -73,7 +70,14 @@ fn run() -> BuildResult<()> {
     emit_hostops(&mut out, &hostops)?;
     emit_simops(&mut out, &simops)?;
     emit_error_codes(&mut out, &error_codes)?;
-    emit_core_defs(&mut out, &core_text_version, &typed_ops, &core_op_families)?;
+    emit_core_defs(
+        &mut out,
+        &core_text_version,
+        &typed_ops,
+        &core_op_families,
+        &prims,
+        &hostops,
+    )?;
 
     fs::write(out_dir.join("generated.rs"), out).map_err(|e| format!("write generated.rs: {e}"))?;
     Ok(())
@@ -1034,12 +1038,15 @@ fn emit_prims(out: &mut String, prims: &[PrimEntry]) -> BuildResult<()> {
 
     writeln!(out, "pub static PRIMS: [PrimInfo; PRIM_COUNT] = [").map_err(fmt_err)?;
     for p in prims {
+        let sig_expr = emit_sig_desc_expr(&p.signature)
+            .map_err(|e| format!("PRIM {} signature {:?}: {e}", p.id, p.signature))?;
         writeln!(out, "    PrimInfo {{").map_err(fmt_err)?;
         writeln!(out, "        prim: PrimId::{},", p.variant).map_err(fmt_err)?;
         writeln!(out, "        id: {:?},", p.id).map_err(fmt_err)?;
         writeln!(out, "        module: {:?},", p.module).map_err(fmt_err)?;
         writeln!(out, "        name: {:?},", p.name).map_err(fmt_err)?;
         writeln!(out, "        signature: {:?},", p.signature).map_err(fmt_err)?;
+        writeln!(out, "        sig: {sig_expr},").map_err(fmt_err)?;
         writeln!(out, "        params: {:?},", p.params).map_err(fmt_err)?;
         writeln!(out, "        bugs: {:?},", p.bugs).map_err(fmt_err)?;
         writeln!(out, "    }},").map_err(fmt_err)?;
@@ -1086,12 +1093,15 @@ fn emit_hostops(out: &mut String, hostops: &[HostOpEntry]) -> BuildResult<()> {
 
     writeln!(out, "pub static HOSTOPS: [HostOpInfo; HOSTOP_COUNT] = [").map_err(fmt_err)?;
     for h in hostops {
+        let sig_expr = emit_sig_desc_expr(&h.signature)
+            .map_err(|e| format!("HOSTOP {} signature {:?}: {e}", h.id, h.signature))?;
         writeln!(out, "    HostOpInfo {{").map_err(fmt_err)?;
         writeln!(out, "        op: HostOpId::{},", h.variant).map_err(fmt_err)?;
         writeln!(out, "        id: {:?},", h.id).map_err(fmt_err)?;
         writeln!(out, "        module: {:?},", h.module).map_err(fmt_err)?;
         writeln!(out, "        name: {:?},", h.name).map_err(fmt_err)?;
         writeln!(out, "        signature: {:?},", h.signature).map_err(fmt_err)?;
+        writeln!(out, "        sig: {sig_expr},").map_err(fmt_err)?;
         writeln!(out, "        params: {:?},", h.params).map_err(fmt_err)?;
         writeln!(out, "        bugs: {:?},", h.bugs).map_err(fmt_err)?;
         writeln!(out, "        spec_only: {},", h.spec_only).map_err(fmt_err)?;
@@ -1294,22 +1304,615 @@ fn emit_core_op_enum(
     Ok(())
 }
 
+fn take_sig_char(cursor: &mut &str, ch: char) -> bool {
+    *cursor = cursor.trim_start_matches(' ');
+    if let Some(rest) = cursor.strip_prefix(ch) {
+        *cursor = rest;
+        true
+    } else {
+        false
+    }
+}
+
+fn parse_sig_type_expr(cursor: &mut &str) -> BuildResult<String> {
+    if take_sig_char(cursor, '(') {
+        let mut items = Vec::new();
+        loop {
+            items.push(parse_sig_type_expr(cursor)?);
+            if !take_sig_char(cursor, ',') {
+                break;
+            }
+        }
+        if !take_sig_char(cursor, ')') {
+            return Err(format!("expected ')' in tuple type near {:?}", *cursor));
+        }
+        return Ok(format!("SigType::Tuple(&[{}])", items.join(", ")));
+    }
+
+    *cursor = cursor.trim_start_matches(' ');
+    let start = *cursor;
+    let end = start
+        .find(|c: char| !(c.is_ascii_alphabetic() || c == '.'))
+        .unwrap_or(start.len());
+    let name = &start[..end];
+    *cursor = &start[end..];
+
+    let direct = match name {
+        "T" => Some("SigType::Param(0)"),
+        "U" => Some("SigType::Param(1)"),
+        "K" => Some("SigType::Param(2)"),
+        "V" => Some("SigType::Param(3)"),
+        "Unit" => Some("SigType::Unit"),
+        "Bool" => Some("SigType::Bool"),
+        "Byte" => Some("SigType::Byte"),
+        "Int" => Some("SigType::Int"),
+        "Float" => Some("SigType::Float"),
+        "Char" => Some("SigType::Char"),
+        "Time" => Some("SigType::Time"),
+        "Duration" => Some("SigType::Duration"),
+        "Decimal" => Some("SigType::Decimal"),
+        "Range" => Some("SigType::Range"),
+        "Text" => Some("SigType::Text"),
+        "Bytes" => Some("SigType::Bytes"),
+        "BigInt" => Some("SigType::BigInt"),
+        "Ordering" => Some("SigType::Ordering"),
+        "Entry" => Some("SigType::Entry"),
+        "FileError" => Some("SigType::FileError"),
+        "NetworkError" => Some("SigType::NetworkError"),
+        "Sqlite.Value" => Some("SigType::SqliteValue"),
+        "Sqlite.Rows" => Some("SigType::SqliteRows"),
+        "SqliteError" => Some("SigType::SqliteError"),
+        "Process.SpawnOptions" => Some("SigType::SpawnOptions"),
+        "Process.SpawnError" => Some("SigType::SpawnError"),
+        "Process.ProcessError" => Some("SigType::ProcessError"),
+        "Process.SendError" => Some("SigType::SendError"),
+        "Process.ReceiveError" => Some("SigType::ReceiveError"),
+        "Process.SwapError" => Some("SigType::SwapError"),
+        "Process.ExitReason" => Some("SigType::ExitReason"),
+        "HttpServer.ServerError" => Some("SigType::HttpServerError"),
+        "HttpServer.WsMessage" => Some("SigType::HttpWsMessage"),
+        "Args" => Some("SigType::Cap(Capability::Args)"),
+        "Env" => Some("SigType::Cap(Capability::Env)"),
+        "Console" => Some("SigType::Cap(Capability::Console)"),
+        "Files" => Some("SigType::Cap(Capability::Files)"),
+        "ReadFiles" => Some("SigType::Cap(Capability::ReadFiles)"),
+        "Clock" => Some("SigType::Cap(Capability::Clock)"),
+        "Random" => Some("SigType::Cap(Capability::Random)"),
+        "Simulation" => Some("SigType::Cap(Capability::Simulation)"),
+        "Network" => Some("SigType::Cap(Capability::Network)"),
+        "Connection" => Some("SigType::Cap(Capability::Connection)"),
+        "Sqlite" => Some("SigType::Cap(Capability::Sqlite)"),
+        "Sqlite.Database" => Some("SigType::Cap(Capability::Database)"),
+        "Command" => Some("SigType::Cap(Capability::Command)"),
+        "SecureRandom" => Some("SigType::Cap(Capability::SecureRandom)"),
+        "Files.File" => Some("SigType::Cap(Capability::File)"),
+        "Command.Process" => Some("SigType::Cap(Capability::Process)"),
+        "Processes" => Some("SigType::Cap(Capability::Processes)"),
+        "MonitorRef" => Some("SigType::Cap(Capability::MonitorRef)"),
+        "ProcessId" => Some("SigType::Cap(Capability::ProcessId)"),
+        "HttpServer" => Some("SigType::Cap(Capability::HttpServer)"),
+        "HttpServer.Listener" => Some("SigType::Cap(Capability::HttpListener)"),
+        "HttpServer.Exchange" => Some("SigType::Cap(Capability::HttpExchange)"),
+        "HttpServer.BodyReader" => Some("SigType::Cap(Capability::HttpBodyReader)"),
+        "HttpServer.BodyWriter" => Some("SigType::Cap(Capability::HttpBodyWriter)"),
+        "HttpServer.SseStream" => Some("SigType::Cap(Capability::HttpSseStream)"),
+        "HttpServer.WebSocket" => Some("SigType::Cap(Capability::HttpWebSocket)"),
+        "Crypto.CryptoError" => Some("SigType::Stdlib(stdlib_types::StdlibTypeId::CryptoError)"),
+        "Crypto.SignatureAlg" => Some("SigType::Stdlib(stdlib_types::StdlibTypeId::SignatureAlg)"),
+        "Compress.CompressError" => {
+            Some("SigType::Stdlib(stdlib_types::StdlibTypeId::CompressError)")
+        }
+        "Regex.RegexError" => Some("SigType::Stdlib(stdlib_types::StdlibTypeId::RegexError)"),
+        "Regex.Match" => Some("SigType::Stdlib(stdlib_types::StdlibTypeId::RegexMatch)"),
+        "Json.JsonProblem" => Some("SigType::Stdlib(stdlib_types::StdlibTypeId::JsonProblem)"),
+        "Json.JsonError" => Some("SigType::Stdlib(stdlib_types::StdlibTypeId::JsonError)"),
+        "Json.Token" => Some("SigType::Stdlib(stdlib_types::StdlibTypeId::JsonToken)"),
+        "Tz.ZonedTime" => Some("SigType::Stdlib(stdlib_types::StdlibTypeId::TzZonedTime)"),
+        "Tz.LocalResolution" => {
+            Some("SigType::Stdlib(stdlib_types::StdlibTypeId::TzLocalResolution)")
+        }
+        "Command.CommandError" => Some("SigType::Stdlib(stdlib_types::StdlibTypeId::CommandError)"),
+        "Command.Output" => Some("SigType::Stdlib(stdlib_types::StdlibTypeId::CommandOutput)"),
+        "Command.Chunk" => Some("SigType::Stdlib(stdlib_types::StdlibTypeId::CommandChunk)"),
+        "Sqlite.ExecResult" => {
+            Some("SigType::Stdlib(stdlib_types::StdlibTypeId::SqliteExecResult)")
+        }
+        "Sqlite.QueryStats" => {
+            Some("SigType::Stdlib(stdlib_types::StdlibTypeId::SqliteQueryStats)")
+        }
+        "Files.FileStat" => Some("SigType::Stdlib(stdlib_types::StdlibTypeId::FilesFileStat)"),
+        "Connection.WsKey" => Some("SigType::Stdlib(stdlib_types::StdlibTypeId::ConnectionWsKey)"),
+        "Connection.WsError" => {
+            Some("SigType::Stdlib(stdlib_types::StdlibTypeId::ConnectionWsError)")
+        }
+        "Connection.WsFrame" => {
+            Some("SigType::Stdlib(stdlib_types::StdlibTypeId::ConnectionWsFrame)")
+        }
+        "Network.ScriptedReply" => {
+            Some("SigType::Stdlib(stdlib_types::StdlibTypeId::NetworkScriptedReply)")
+        }
+        "Network.ScriptedExchange" => {
+            Some("SigType::Stdlib(stdlib_types::StdlibTypeId::NetworkScriptedExchange)")
+        }
+        "Network.RecordedCall" => {
+            Some("SigType::Stdlib(stdlib_types::StdlibTypeId::NetworkRecordedCall)")
+        }
+        _ => None,
+    };
+    if let Some(expr) = direct {
+        return Ok(expr.to_string());
+    }
+
+    if !matches!(
+        name,
+        "Option"
+            | "List"
+            | "Set"
+            | "Map"
+            | "Result"
+            | "Pid"
+            | "Mailbox"
+            | "Process.InboxItem"
+            | "fn"
+    ) {
+        return Err(format!("unknown signature type name {name:?}"));
+    }
+
+    if !take_sig_char(cursor, '(') {
+        return Err(format!("expected '(' after {name:?}"));
+    }
+    let mut args = Vec::new();
+    if !take_sig_char(cursor, ')') {
+        loop {
+            args.push(parse_sig_type_expr(cursor)?);
+            if !take_sig_char(cursor, ',') {
+                break;
+            }
+        }
+        if !take_sig_char(cursor, ')') {
+            return Err(format!("expected ')' closing {name:?} near {:?}", *cursor));
+        }
+    }
+
+    match (name, args.as_slice()) {
+        ("Option", [a]) => Ok(format!("SigType::Option(&({a}))")),
+        ("List", [a]) => Ok(format!("SigType::List(&({a}))")),
+        ("Set", [a]) => Ok(format!("SigType::Set(&({a}))")),
+        ("Pid", [a]) => Ok(format!("SigType::Pid(&({a}))")),
+        ("Mailbox", [a]) => Ok(format!("SigType::Mailbox(&({a}))")),
+        ("Process.InboxItem", [a]) => Ok(format!("SigType::InboxItem(&({a}))")),
+        ("Result", [a, b]) => Ok(format!("SigType::Result(&({a}), &({b}))")),
+        ("Map", [a, b]) => Ok(format!("SigType::Map(&({a}), &({b}))")),
+        ("fn", params) => {
+            let ret = if take_sig_char(cursor, ':') {
+                parse_sig_type_expr(cursor)?
+            } else {
+                "SigType::Unit".to_string()
+            };
+            Ok(format!("SigType::Fn(&[{}], &({ret}))", params.join(", ")))
+        }
+        _ => Err(format!(
+            "unexpected arity {} for signature type {name:?}",
+            args.len()
+        )),
+    }
+}
+
+fn emit_sig_desc_expr(sig: &str) -> BuildResult<String> {
+    let mut cursor = sig.trim();
+    let mut params = Vec::new();
+    let is_fn = if let Some(rest) = cursor.strip_prefix("fn(") {
+        cursor = rest;
+        if !take_sig_char(&mut cursor, ')') {
+            loop {
+                params.push(parse_sig_type_expr(&mut cursor)?);
+                if !take_sig_char(&mut cursor, ',') {
+                    break;
+                }
+            }
+            if !take_sig_char(&mut cursor, ')') {
+                return Err(format!("expected ')' in fn params near {cursor:?}"));
+            }
+        }
+        true
+    } else {
+        false
+    };
+
+    let ret = if !is_fn || take_sig_char(&mut cursor, ':') {
+        parse_sig_type_expr(&mut cursor)?
+    } else {
+        "SigType::Unit".to_string()
+    };
+
+    cursor = cursor.trim_start_matches(' ');
+    let constraint = if let Some(rest) = cursor.strip_prefix("where ") {
+        let mut chars = rest.chars();
+        let slot = match chars.next() {
+            Some('T') => 0u8,
+            Some('U') => 1u8,
+            Some('K') => 2u8,
+            Some('V') => 3u8,
+            other => return Err(format!("unknown constraint var {other:?}")),
+        };
+        let ability = match &rest[1..] {
+            ": Equal" => "SigAbility::Equal",
+            ": Hash" => "SigAbility::Hash",
+            ": Number" => "SigAbility::Number",
+            other => return Err(format!("unknown constraint ability {other:?}")),
+        };
+        cursor = "";
+        format!("Some(({slot}, {ability}))")
+    } else {
+        "None".to_string()
+    };
+
+    if !cursor.trim().is_empty() {
+        return Err(format!("trailing signature text {cursor:?}"));
+    }
+
+    Ok(format!(
+        "SigDesc {{ params: &[{}], ret: {ret}, constraint: {constraint} }}",
+        params.join(", ")
+    ))
+}
+
+fn resolve_core_prim_id(
+    enum_name: &str,
+    entry_id: &str,
+    prim_by_id: &HashMap<&str, &PrimEntry>,
+) -> BuildResult<Option<String>> {
+    let native_only = matches!(
+        (enum_name, entry_id),
+        (
+            "CoreIntOp" | "CoreDecOp" | "CoreFloatOp",
+            "ADD" | "SUB" | "MUL" | "DIV" | "REM" | "NEG",
+        ) | ("CoreRangeOp", "MAKE" | "START" | "END" | "TO_TEXT")
+            | (
+                "CoreTimeOp",
+                "SUB" | "ADD" | "SUB_DUR" | "DUR_ADD" | "DUR_SUB" | "DUR_MUL" | "DUR_NEG",
+            )
+            | ("CoreListNullaryOp", "UNCONS")
+    );
+    if native_only {
+        return Ok(None);
+    }
+
+    let explicit = match (enum_name, entry_id) {
+        ("CoreCharOp", "IS_DIGIT") => Some("CHAR_IS_ASCII_DIGIT"),
+        ("CoreCharOp", "IS_LETTER") => Some("CHAR_IS_ASCII_LETTER"),
+        ("CoreCharOp", "IS_WHITE_SPACE") => Some("CHAR_IS_ASCII_WHITE_SPACE"),
+        ("CoreCharOp", "LOWER") => Some("CHAR_ASCII_LOWERCASE"),
+        ("CoreCharOp", "UPPER") => Some("CHAR_ASCII_UPPERCASE"),
+        ("CoreTextOp", "LOWER") => Some("TEXT_ASCII_LOWERCASE"),
+        ("CoreTextOp", "UPPER") => Some("TEXT_ASCII_UPPERCASE"),
+        ("CoreTextOp", "JOIN") => Some("LIST_JOIN"),
+        ("CoreTimeOp", "IN_MILLISECONDS") => Some("DURATION_IN_MILLISECONDS"),
+        ("CoreTimeOp", "IN_MICROSECONDS") => Some("DURATION_IN_MICROSECONDS"),
+        ("CoreTimeOp", "IN_SECONDS") => Some("DURATION_IN_SECONDS"),
+        ("CoreTimeOp", "DUR_TO_TEXT") => Some("DURATION_TO_TEXT"),
+        ("CoreMapNullaryOp", "OF_LIST") => Some("LIST_TO_MAP"),
+        ("CoreSetOp", "OF_LIST") => Some("LIST_TO_SET"),
+        _ => None,
+    };
+
+    let candidate = if let Some(id) = explicit {
+        id.to_string()
+    } else {
+        let prefix = match enum_name {
+            "CoreIntOp" => "INT",
+            "CoreBigOp" => "BIGINT",
+            "CoreByteOp" => "BYTE",
+            "CoreDecOp" => "DECIMAL",
+            "CoreFloatOp" => "FLOAT",
+            "CoreCharOp" => "CHAR",
+            "CoreTextOp" => "TEXT",
+            "CoreBytesOp" => "BYTES",
+            "CoreUnicodeOp" => "UNICODE16",
+            "CoreCryptoOp" => "CRYPTO",
+            "CoreRegexOp" => "REGEX",
+            "CoreCompressOp" => "COMPRESS",
+            "CoreTzOp" => "TZ",
+            "CoreJsonOp" => "JSON",
+            "CoreRangeOp" => "RANGE",
+            "CoreTimeOp" => "TIME",
+            "CoreListNullaryOp" => "LIST",
+            "CoreMapNullaryOp" => "MAP",
+            "CoreSetOp" => "SET",
+            other => return Err(format!("unexpected prim family {other}")),
+        };
+        format!("{prefix}_{entry_id}")
+    };
+
+    let Some(entry) = prim_by_id.get(candidate.as_str()) else {
+        return Err(format!(
+            "{enum_name}::{entry_id} resolved to unknown PRIM {candidate}"
+        ));
+    };
+    Ok(Some(entry.variant.clone()))
+}
+
+fn resolve_core_host_id(
+    enum_name: &str,
+    entry_id: &str,
+    host_by_id: &HashMap<&str, &HostOpEntry>,
+) -> BuildResult<String> {
+    let candidate = match (enum_name, entry_id) {
+        ("CoreIoNullaryOp", "PRINT") => "CONSOLE_PRINT",
+        ("CoreIoNullaryOp", "PRINT_ERROR") => "CONSOLE_ERROR",
+        ("CoreIoNullaryOp", "READ_LINE") => "CONSOLE_READ_LINE",
+        ("CoreIoNullaryOp", "PRINTED") => "CONSOLE_PRINTED",
+        ("CoreIoNullaryOp", "PRINTED_ERRORS") => "CONSOLE_PRINTED_ERRORS",
+        ("CoreIoNullaryOp", "WRITE_TEXT") => "FILES_WRITE_TEXT",
+        ("CoreIoNullaryOp", "APPEND_TEXT") => "FILES_APPEND_TEXT",
+        ("CoreIoNullaryOp", "REMOVE") => "FILES_REMOVE",
+        ("CoreIoNullaryOp", "MAKE_FOLDER") => "FILES_MAKE_FOLDER",
+        ("CoreIoNullaryOp", "READ_ONLY") => "FILES_READ_ONLY",
+        ("CoreIoNullaryOp", "NOW") => "CLOCK_NOW",
+        ("CoreIoNullaryOp", "SLEEP") => "CLOCK_SLEEP",
+        ("CoreIoNullaryOp", "CONNECT") => "NETWORK_CONNECT",
+        ("CoreIoNullaryOp", "CONNECT_SECURE") => "NETWORK_CONNECT_SECURE",
+        ("CoreIoNullaryOp", "SEND") => "CONNECTION_SEND",
+        ("CoreIoNullaryOp", "RECEIVE") => "CONNECTION_RECEIVE",
+        ("CoreIoNullaryOp", "ALLOW_HOSTS") => "NETWORK_ALLOW_HOSTS",
+        ("CoreIoNullaryOp", "SECURE_RANDOM_BYTES") => "SECURERANDOM_BYTES",
+        ("CoreIoNullaryOp", "SECURE_RANDOM_SEEDED") => "SECURERANDOM_SEEDED",
+        ("CoreIoNullaryOp", "WRITE_BYTES") => "FILES_WRITE_BYTES",
+        ("CoreIoNullaryOp", "RENAME") => "FILES_RENAME",
+        ("CoreIoNullaryOp", "FILE_OPEN") => "FILES_OPEN",
+        ("CoreIoNullaryOp", "FILE_READ_AT") => "FILES_READ_AT",
+        ("CoreIoNullaryOp", "FILE_WRITE_AT") => "FILES_WRITE_AT",
+        ("CoreIoNullaryOp", "FILE_SIZE") => "FILES_SIZE",
+        ("CoreIoNullaryOp", "FILE_TRUNCATE") => "FILES_TRUNCATE",
+        ("CoreIoNullaryOp", "FILE_SYNC") => "FILES_SYNC",
+        ("CoreIoNullaryOp", "FILE_LOCK_SHARED") => "FILES_LOCK_SHARED",
+        ("CoreIoNullaryOp", "FILE_LOCK_EXCLUSIVE") => "FILES_LOCK_EXCLUSIVE",
+        ("CoreIoNullaryOp", "FILE_UNLOCK") => "FILES_UNLOCK",
+        ("CoreIoNullaryOp", "READ_FILE_OPEN") => "READFILES_OPEN",
+        ("CoreIoNullaryOp", "PROCESSES_CODE_UPGRADED") => "PROCESS_CODE_UPGRADED",
+        _ => entry_id,
+    };
+
+    let Some(entry) = host_by_id.get(candidate) else {
+        return Err(format!(
+            "{enum_name}::{entry_id} resolved to unknown HOSTOP {candidate}"
+        ));
+    };
+    Ok(entry.variant.clone())
+}
+
 fn emit_core_defs(
     out: &mut String,
     core_text_version: &str,
     typed_ops: &[CoreOpEntry],
     families: &[CoreOpFamily],
+    prims: &[PrimEntry],
+    hostops: &[HostOpEntry],
 ) -> BuildResult<()> {
+    let prim_by_id: HashMap<&str, &PrimEntry> = prims.iter().map(|p| (p.id.as_str(), p)).collect();
+    let prim_by_variant: HashMap<&str, &PrimEntry> =
+        prims.iter().map(|p| (p.variant.as_str(), p)).collect();
+    let host_by_id: HashMap<&str, &HostOpEntry> =
+        hostops.iter().map(|h| (h.id.as_str(), h)).collect();
+    let host_by_variant: HashMap<&str, &HostOpEntry> =
+        hostops.iter().map(|h| (h.variant.as_str(), h)).collect();
+
     writeln!(
         out,
         "pub const MO_CORE_TEXT_VERSION: &str = {core_text_version:?};\n"
     )
     .map_err(fmt_err)?;
     writeln!(out, "pub mod core_ops {{").map_err(fmt_err)?;
+    writeln!(out, "    use crate::{{HostOpId, PrimId}};\n").map_err(fmt_err)?;
     emit_core_op_enum(out, "CoreTypedOp", typed_ops)?;
+
+    let mut native_routes: Vec<(String, String)> = Vec::new();
+    let mut seen_natives: HashMap<String, String> = HashMap::new();
+
     for family in families {
         emit_core_op_enum(out, family.enum_name, &family.entries)?;
+        match family.enum_name {
+            "CoreBase" | "CoreCmpOp" => {}
+            "CoreProcessOp" | "CoreIoNullaryOp" => {
+                writeln!(out, "    impl {} {{", family.enum_name).map_err(fmt_err)?;
+                writeln!(out, "        pub const fn host_op_id(self) -> HostOpId {{")
+                    .map_err(fmt_err)?;
+                writeln!(out, "            match self {{").map_err(fmt_err)?;
+                for e in &family.entries {
+                    let hv = resolve_core_host_id(family.enum_name, &e.id, &host_by_id)?;
+                    writeln!(
+                        out,
+                        "                Self::{} => HostOpId::{hv},",
+                        e.variant
+                    )
+                    .map_err(fmt_err)?;
+                    let info = host_by_variant[hv.as_str()];
+                    let native = format!("{}.{}", info.module, info.name);
+                    let route = if family.enum_name == "CoreProcessOp" {
+                        format!("Self::Process(CoreProcessOp::{})", e.variant)
+                    } else {
+                        format!("Self::IoNullary(CoreIoNullaryOp::{})", e.variant)
+                    };
+                    if let Some(prev) = seen_natives.insert(native.clone(), route.clone()) {
+                        return Err(format!(
+                            "duplicate native route {native}: {prev} vs {route}"
+                        ));
+                    }
+                    native_routes.push((native, route));
+                }
+                writeln!(out, "            }}").map_err(fmt_err)?;
+                writeln!(out, "        }}").map_err(fmt_err)?;
+                writeln!(out, "    }}\n").map_err(fmt_err)?;
+            }
+            _ => {
+                let mut resolved = Vec::with_capacity(family.entries.len());
+                let mut all_some = true;
+                for e in &family.entries {
+                    let pv = resolve_core_prim_id(family.enum_name, &e.id, &prim_by_id)?;
+                    if pv.is_none() {
+                        all_some = false;
+                    }
+                    resolved.push((e, pv));
+                }
+                writeln!(out, "    impl {} {{", family.enum_name).map_err(fmt_err)?;
+                if all_some {
+                    writeln!(out, "        pub const fn prim_id(self) -> PrimId {{")
+                        .map_err(fmt_err)?;
+                    writeln!(out, "            match self {{").map_err(fmt_err)?;
+                    for (e, pv) in &resolved {
+                        let pv = pv.as_deref().unwrap_or("");
+                        writeln!(out, "                Self::{} => PrimId::{pv},", e.variant)
+                            .map_err(fmt_err)?;
+                    }
+                    writeln!(out, "            }}").map_err(fmt_err)?;
+                    writeln!(out, "        }}").map_err(fmt_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "        pub const fn prim_id(self) -> Option<PrimId> {{"
+                    )
+                    .map_err(fmt_err)?;
+                    writeln!(out, "            match self {{").map_err(fmt_err)?;
+                    for (e, pv) in &resolved {
+                        match pv {
+                            Some(pv) => writeln!(
+                                out,
+                                "                Self::{} => Some(PrimId::{pv}),",
+                                e.variant
+                            )
+                            .map_err(fmt_err)?,
+                            None => writeln!(out, "                Self::{} => None,", e.variant)
+                                .map_err(fmt_err)?,
+                        }
+                    }
+                    writeln!(out, "            }}").map_err(fmt_err)?;
+                    writeln!(out, "        }}").map_err(fmt_err)?;
+                }
+                writeln!(out, "    }}\n").map_err(fmt_err)?;
+
+                let route_variant = match family.enum_name {
+                    "CoreIntOp" => "Int",
+                    "CoreBigOp" => "Big",
+                    "CoreByteOp" => "Byte",
+                    "CoreDecOp" => "Dec",
+                    "CoreFloatOp" => "Float",
+                    "CoreCharOp" => "Char",
+                    "CoreTextOp" => "Text",
+                    "CoreBytesOp" => "Bytes",
+                    "CoreUnicodeOp" => "Unicode",
+                    "CoreCryptoOp" => "Crypto",
+                    "CoreRegexOp" => "Regex",
+                    "CoreCompressOp" => "Compress",
+                    "CoreTzOp" => "Tz",
+                    "CoreJsonOp" => "Json",
+                    "CoreRangeOp" => "Range",
+                    "CoreTimeOp" => "Time",
+                    "CoreListNullaryOp" => "List",
+                    "CoreMapNullaryOp" => "Map",
+                    "CoreSetOp" => "Set",
+                    other => return Err(format!("missing route variant for {other}")),
+                };
+
+                for (e, pv) in &resolved {
+                    let Some(pv) = pv.as_deref() else {
+                        continue;
+                    };
+                    let info = prim_by_variant[pv];
+                    if info.name.starts_with('%') {
+                        continue;
+                    }
+                    if matches!(
+                        (family.enum_name, e.id.as_str()),
+                        ("CoreMapNullaryOp", "OF_LIST") | ("CoreSetOp", "OF_LIST")
+                    ) {
+                        continue;
+                    }
+                    let native = format!("{}.{}", info.module, info.name);
+                    let route =
+                        format!("Self::{route_variant}({}::{})", family.enum_name, e.variant);
+                    if let Some(prev) = seen_natives.insert(native.clone(), route.clone()) {
+                        return Err(format!(
+                            "duplicate native route {native}: {prev} vs {route}"
+                        ));
+                    }
+                    native_routes.push((native, route));
+                }
+            }
+        }
     }
+
+    writeln!(
+        out,
+        "    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\n    pub enum CoreFilesOp {{\n        ReadText,\n        ReadBytes,\n        List,\n        Entries,\n        Exists,\n        Within,\n    }}\n"
+    )
+    .map_err(fmt_err)?;
+
+    for (name, variant) in [
+        ("read_text", "ReadText"),
+        ("read_bytes", "ReadBytes"),
+        ("list", "List"),
+        ("entries", "Entries"),
+        ("exists?", "Exists"),
+        ("within", "Within"),
+    ] {
+        native_routes.push((
+            format!("Files.{name}"),
+            format!("Self::IoFiles(CoreFilesOp::{variant}, false)"),
+        ));
+        native_routes.push((
+            format!("ReadFiles.{name}"),
+            format!("Self::IoFiles(CoreFilesOp::{variant}, true)"),
+        ));
+    }
+
+    writeln!(
+        out,
+        "    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\n    pub enum CoreNativeRoute {{"
+    )
+    .map_err(fmt_err)?;
+    for variant_decl in [
+        "Int(CoreIntOp)",
+        "Big(CoreBigOp)",
+        "Byte(CoreByteOp)",
+        "Dec(CoreDecOp)",
+        "Float(CoreFloatOp)",
+        "Char(CoreCharOp)",
+        "Text(CoreTextOp)",
+        "Bytes(CoreBytesOp)",
+        "Unicode(CoreUnicodeOp)",
+        "Crypto(CoreCryptoOp)",
+        "Regex(CoreRegexOp)",
+        "Compress(CoreCompressOp)",
+        "Tz(CoreTzOp)",
+        "Json(CoreJsonOp)",
+        "Range(CoreRangeOp)",
+        "Time(CoreTimeOp)",
+        "List(CoreListNullaryOp)",
+        "Map(CoreMapNullaryOp)",
+        "Set(CoreSetOp)",
+        "Process(CoreProcessOp)",
+        "IoNullary(CoreIoNullaryOp)",
+        "IoFiles(CoreFilesOp, bool)",
+    ] {
+        writeln!(out, "        {variant_decl},").map_err(fmt_err)?;
+    }
+    writeln!(out, "    }}\n").map_err(fmt_err)?;
+
+    writeln!(out, "    impl CoreNativeRoute {{").map_err(fmt_err)?;
+    writeln!(
+        out,
+        "        pub fn from_native(native: &str) -> Option<Self> {{"
+    )
+    .map_err(fmt_err)?;
+    writeln!(out, "            match native {{").map_err(fmt_err)?;
+    for (native, route) in &native_routes {
+        writeln!(out, "                {native:?} => Some({route}),").map_err(fmt_err)?;
+    }
+    writeln!(out, "                _ => None,").map_err(fmt_err)?;
+    writeln!(out, "            }}").map_err(fmt_err)?;
+    writeln!(out, "        }}").map_err(fmt_err)?;
+    writeln!(out, "    }}\n").map_err(fmt_err)?;
+
     writeln!(out, "}}\n").map_err(fmt_err)?;
     Ok(())
 }

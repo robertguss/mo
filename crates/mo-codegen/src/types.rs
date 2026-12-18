@@ -4,14 +4,13 @@ use mo_bytecode::{
     ABILITY_EQUAL, ABILITY_HASH, Capability, ConstantDef, ConstantValue, NO_INDEX, TypeCase,
     TypeDef, TypeField, TypeKind,
 };
-use mo_core::{Cap, CoreInteger, CoreNatural, Lit, SimOp, Ty, TyId};
+use mo_core::{CoreInteger, CoreNatural, Lit, SimOp, Ty, TyId};
 use mo_def::limits::{
-    MO_LIMIT_BYTECODE_PARAMETERS, MO_LIMIT_CONSTANTS, MO_LIMIT_CORE_DEPTH,
-    MO_LIMIT_DEF_SIGNATURE_DEPTH, MO_LIMIT_FIELDS, MO_LIMIT_PARAMETERS, MO_LIMIT_STRING_SIZE,
-    MO_LIMIT_TYPES,
+    MO_LIMIT_BYTECODE_PARAMETERS, MO_LIMIT_CONSTANTS, MO_LIMIT_CORE_DEPTH, MO_LIMIT_FIELDS,
+    MO_LIMIT_PARAMETERS, MO_LIMIT_STRING_SIZE, MO_LIMIT_TYPES,
 };
 use mo_def::stdlib_types::{STDLIB_TYPES, StdlibFieldType, StdlibTypeId};
-use mo_def::{ErrorCode, Opcode};
+use mo_def::{ErrorCode, Opcode, SigAbility, SigType};
 
 use crate::bigint::convert_bigint;
 use crate::compiler::{Compiler, ConstantKey};
@@ -53,221 +52,6 @@ pub(crate) fn bare_type(kind: TypeKind) -> TypeDef {
         cases: Vec::new(),
         is_reference: false,
         has_fields: false,
-    }
-}
-
-fn core_cap_to_bytecode(cap: Cap) -> Capability {
-    match cap {
-        Cap::Console => Capability::Console,
-        Cap::Files => Capability::Files,
-        Cap::ReadFiles => Capability::ReadFiles,
-        Cap::Clock => Capability::Clock,
-        Cap::Random => Capability::Random,
-        Cap::Args => Capability::Args,
-        Cap::Env => Capability::Env,
-        Cap::Network => Capability::Network,
-        Cap::Connection => Capability::Connection,
-        Cap::Sqlite => Capability::Sqlite,
-        Cap::Database => Capability::Database,
-        Cap::Command => Capability::Command,
-        Cap::SecureRandom => Capability::SecureRandom,
-        Cap::File => Capability::File,
-        Cap::Process => Capability::Process,
-        Cap::Processes => Capability::Processes,
-        Cap::MonitorRef => Capability::MonitorRef,
-        Cap::ProcessId => Capability::ProcessId,
-        Cap::HttpServer => Capability::HttpServer,
-        Cap::HttpListener => Capability::HttpListener,
-        Cap::HttpExchange => Capability::HttpExchange,
-        Cap::HttpBodyReader => Capability::HttpBodyReader,
-        Cap::HttpBodyWriter => Capability::HttpBodyWriter,
-        Cap::HttpSseStream => Capability::HttpSseStream,
-        Cap::HttpWebSocket => Capability::HttpWebSocket,
-    }
-}
-
-#[derive(Debug, Clone)]
-enum SigTy {
-    Resolved(u32),
-    Scalar(TypeKind),
-    Tuple(Vec<SigTy>),
-    List(Box<SigTy>),
-    Set(Box<SigTy>),
-    Map(Box<SigTy>, Box<SigTy>),
-    Option(Box<SigTy>),
-    Result(Box<SigTy>, Box<SigTy>),
-    Ordering,
-    Entry,
-    FileError,
-    NetworkError,
-    SqliteValue,
-    SqliteRows,
-    SqliteError,
-    Cap(Cap),
-    Choice(u8, Option<Box<SigTy>>),
-    SpawnOptions,
-    Stdlib(StdlibTypeId),
-    Handle(Capability, Box<SigTy>),
-    Function(Vec<SigTy>, Box<SigTy>),
-}
-
-fn take_char(cursor: &mut &str, ch: char) -> bool {
-    *cursor = cursor.trim_start_matches(' ');
-    if let Some(rest) = cursor.strip_prefix(ch) {
-        *cursor = rest;
-        true
-    } else {
-        false
-    }
-}
-
-fn parse_sig_type(cursor: &mut &str, vars: &[Option<u32>; 4], depth: u32) -> Option<SigTy> {
-    if depth >= MO_LIMIT_DEF_SIGNATURE_DEPTH as u32 {
-        return None;
-    }
-    if take_char(cursor, '(') {
-        let mut args = Vec::new();
-        loop {
-            args.push(parse_sig_type(cursor, vars, depth + 1)?);
-            if !take_char(cursor, ',') {
-                break;
-            }
-        }
-        if !take_char(cursor, ')') {
-            return None;
-        }
-        return Some(SigTy::Tuple(args));
-    }
-
-    *cursor = cursor.trim_start_matches(' ');
-    let start = *cursor;
-    let end = start
-        .find(|c: char| !(c.is_ascii_alphabetic() || c == '.'))
-        .unwrap_or(start.len());
-    let name = &start[..end];
-    *cursor = &start[end..];
-
-    if name.len() == 1 {
-        let slot = match name {
-            "T" => 0,
-            "U" => 1,
-            "K" => 2,
-            "V" => 3,
-            _ => return None,
-        };
-        return Some(SigTy::Resolved(vars[slot]?));
-    }
-
-    match name {
-        "Unit" => return Some(SigTy::Scalar(TypeKind::Unit)),
-        "Bool" => return Some(SigTy::Scalar(TypeKind::Bool)),
-        "Byte" => return Some(SigTy::Scalar(TypeKind::Byte)),
-        "Int" => return Some(SigTy::Scalar(TypeKind::Int)),
-        "Float" => return Some(SigTy::Scalar(TypeKind::Float)),
-        "Char" => return Some(SigTy::Scalar(TypeKind::Char)),
-        "Time" => return Some(SigTy::Scalar(TypeKind::Time)),
-        "Duration" => return Some(SigTy::Scalar(TypeKind::Duration)),
-        "Decimal" => return Some(SigTy::Scalar(TypeKind::Decimal)),
-        "Range" => return Some(SigTy::Scalar(TypeKind::Range)),
-        "Text" => return Some(SigTy::Scalar(TypeKind::Text)),
-        "Bytes" => return Some(SigTy::Scalar(TypeKind::Bytes)),
-        "BigInt" => return Some(SigTy::Scalar(TypeKind::BigInt)),
-        "Ordering" => return Some(SigTy::Ordering),
-        "Entry" => return Some(SigTy::Entry),
-        "FileError" => return Some(SigTy::FileError),
-        "NetworkError" => return Some(SigTy::NetworkError),
-        "Sqlite.Value" => return Some(SigTy::SqliteValue),
-        "Sqlite.Rows" => return Some(SigTy::SqliteRows),
-        "SqliteError" => return Some(SigTy::SqliteError),
-        "Console" => return Some(SigTy::Cap(Cap::Console)),
-        "Files" => return Some(SigTy::Cap(Cap::Files)),
-        "ReadFiles" => return Some(SigTy::Cap(Cap::ReadFiles)),
-        "Clock" => return Some(SigTy::Cap(Cap::Clock)),
-        "Random" => return Some(SigTy::Cap(Cap::Random)),
-        "Args" => return Some(SigTy::Cap(Cap::Args)),
-        "Env" => return Some(SigTy::Cap(Cap::Env)),
-        "Network" => return Some(SigTy::Cap(Cap::Network)),
-        "Connection" => return Some(SigTy::Cap(Cap::Connection)),
-        "Sqlite" => return Some(SigTy::Cap(Cap::Sqlite)),
-        "Sqlite.Database" => return Some(SigTy::Cap(Cap::Database)),
-        "Command" => return Some(SigTy::Cap(Cap::Command)),
-        "SecureRandom" => return Some(SigTy::Cap(Cap::SecureRandom)),
-        "Files.File" => return Some(SigTy::Cap(Cap::File)),
-        "Command.Process" => return Some(SigTy::Cap(Cap::Process)),
-        "Processes" => return Some(SigTy::Cap(Cap::Processes)),
-        "MonitorRef" => return Some(SigTy::Cap(Cap::MonitorRef)),
-        "ProcessId" => return Some(SigTy::Cap(Cap::ProcessId)),
-        "HttpServer" => return Some(SigTy::Cap(Cap::HttpServer)),
-        "HttpServer.Listener" => return Some(SigTy::Cap(Cap::HttpListener)),
-        "HttpServer.Exchange" => return Some(SigTy::Cap(Cap::HttpExchange)),
-        "HttpServer.BodyReader" => return Some(SigTy::Cap(Cap::HttpBodyReader)),
-        "HttpServer.BodyWriter" => return Some(SigTy::Cap(Cap::HttpBodyWriter)),
-        "HttpServer.SseStream" => return Some(SigTy::Cap(Cap::HttpSseStream)),
-        "HttpServer.WebSocket" => return Some(SigTy::Cap(Cap::HttpWebSocket)),
-        "HttpServer.ServerError" => return Some(SigTy::Choice(BUILTIN_HTTP_SERVER_ERROR, None)),
-        "HttpServer.WsMessage" => return Some(SigTy::Choice(BUILTIN_HTTP_WS_MESSAGE, None)),
-        "Process.SendError" => return Some(SigTy::Choice(BUILTIN_SEND_ERROR, None)),
-        "Process.ReceiveError" => return Some(SigTy::Choice(BUILTIN_RECEIVE_ERROR, None)),
-        "Process.SpawnError" => return Some(SigTy::Choice(BUILTIN_SPAWN_ERROR, None)),
-        "Process.ProcessError" => return Some(SigTy::Choice(BUILTIN_PROCESS_ERROR, None)),
-        "Process.SwapError" => return Some(SigTy::Choice(BUILTIN_SWAP_ERROR, None)),
-        "Process.ExitReason" => return Some(SigTy::Choice(BUILTIN_EXIT_REASON, None)),
-        "Process.SpawnOptions" => return Some(SigTy::SpawnOptions),
-        "Pid" | "Mailbox" | "Process.InboxItem" | "fn" => {}
-        "List" | "Set" | "Map" | "Option" | "Result" => {}
-        other => {
-            if let Some(spec) = StdlibTypeId::by_full_name(other) {
-                return Some(SigTy::Stdlib(spec.id));
-            }
-            return None;
-        }
-    }
-
-    if !take_char(cursor, '(') {
-        return None;
-    }
-    let mut args = Vec::new();
-    loop {
-        args.push(parse_sig_type(cursor, vars, depth + 1)?);
-        if !take_char(cursor, ',') {
-            break;
-        }
-    }
-    if !take_char(cursor, ')') {
-        return None;
-    }
-
-    match name {
-        "fn" if take_char(cursor, ':') => Some(SigTy::Function(
-            args,
-            Box::new(parse_sig_type(cursor, vars, depth + 1)?),
-        )),
-        "Pid" | "Mailbox" if args.len() == 1 => Some(SigTy::Handle(
-            if name == "Pid" {
-                Capability::Pid
-            } else {
-                Capability::Mailbox
-            },
-            Box::new(args.remove(0)),
-        )),
-        "Process.InboxItem" if args.len() == 1 => Some(SigTy::Choice(
-            BUILTIN_INBOX_ITEM,
-            Some(Box::new(args.remove(0))),
-        )),
-        "List" if args.len() == 1 => Some(SigTy::List(Box::new(args.remove(0)))),
-        "Set" if args.len() == 1 => Some(SigTy::Set(Box::new(args.remove(0)))),
-        "Option" if args.len() == 1 => Some(SigTy::Option(Box::new(args.remove(0)))),
-        "Map" if args.len() == 2 => {
-            let v = args.remove(1);
-            let k = args.remove(0);
-            Some(SigTy::Map(Box::new(k), Box::new(v)))
-        }
-        "Result" if args.len() == 2 => {
-            let e = args.remove(1);
-            let ok = args.remove(0);
-            Some(SigTy::Result(Box::new(ok), Box::new(e)))
-        }
-        _ => None,
     }
 }
 
@@ -1107,94 +891,126 @@ impl<'a> Compiler<'a> {
                 self.type_result(res)
             }
             Ty::Simulation => self.intern_capability(Capability::Simulation),
-            Ty::Cap(cap) => self.intern_capability(core_cap_to_bytecode(*cap)),
+            Ty::Cap(cap) => self.intern_capability(*cap),
         }
     }
 
-    fn lower_sig_type(&mut self, st: &SigTy) -> Option<u32> {
+    fn lower_sig_type(&mut self, st: &SigType, resolved: &[Option<u32>; 4]) -> Option<u32> {
         match st {
-            SigTy::Choice(tag, arg) => {
-                let msg = match arg {
-                    Some(t) => self.lower_sig_type(t)?,
-                    None => NO_INDEX,
-                };
-                self.builtin_choice_type(*tag, msg, NO_INDEX)
-            }
-            SigTy::SpawnOptions => self.spawn_options(),
-            SigTy::Stdlib(id) => self.stdlib_type(*id),
-            SigTy::Handle(cap, t) => {
-                let msg = self.lower_sig_type(t)?;
-                self.message_handle(*cap, msg)
-            }
-            SigTy::Function(params, ret) => {
-                let mut td = bare_type(TypeKind::Function);
-                for p in params {
-                    td.parameters.push(self.lower_sig_type(p)?);
-                }
-                td.result = self.lower_sig_type(ret)?;
-                self.intern_type(td)
-            }
-            SigTy::Resolved(id) => Some(*id),
-            SigTy::Scalar(TypeKind::Range) => {
+            SigType::Unit => self.scalar_type(TypeKind::Unit),
+            SigType::Bool => self.scalar_type(TypeKind::Bool),
+            SigType::Byte => self.scalar_type(TypeKind::Byte),
+            SigType::Int => self.scalar_type(TypeKind::Int),
+            SigType::Float => self.scalar_type(TypeKind::Float),
+            SigType::Char => self.scalar_type(TypeKind::Char),
+            SigType::Time => self.scalar_type(TypeKind::Time),
+            SigType::Duration => self.scalar_type(TypeKind::Duration),
+            SigType::Decimal => self.scalar_type(TypeKind::Decimal),
+            SigType::Range => {
                 self.range_int = self.scalar_type(TypeKind::Int)?;
                 self.scalar_type(TypeKind::Range)
             }
-            SigTy::Scalar(k) => self.scalar_type(*k),
-            SigTy::Tuple(items) => {
+            SigType::Text => self.scalar_type(TypeKind::Text),
+            SigType::Bytes => self.scalar_type(TypeKind::Bytes),
+            SigType::BigInt => self.scalar_type(TypeKind::BigInt),
+            SigType::Ordering => self.builtin_choice_type(BUILTIN_ORDERING, NO_INDEX, NO_INDEX),
+            SigType::Entry => self.builtin_entry_type(),
+            SigType::FileError => self.builtin_choice_type(BUILTIN_FILE_ERROR, NO_INDEX, NO_INDEX),
+            SigType::NetworkError => {
+                self.builtin_choice_type(BUILTIN_NETWORK_ERROR, NO_INDEX, NO_INDEX)
+            }
+            SigType::SqliteValue => {
+                self.builtin_choice_type(BUILTIN_SQLITE_VALUE, NO_INDEX, NO_INDEX)
+            }
+            SigType::SqliteRows => self.builtin_sqlite_rows_type(),
+            SigType::SqliteError => {
+                self.builtin_choice_type(BUILTIN_SQLITE_ERROR, NO_INDEX, NO_INDEX)
+            }
+            SigType::SpawnOptions => self.spawn_options(),
+            SigType::SpawnError => {
+                self.builtin_choice_type(BUILTIN_SPAWN_ERROR, NO_INDEX, NO_INDEX)
+            }
+            SigType::ProcessError => {
+                self.builtin_choice_type(BUILTIN_PROCESS_ERROR, NO_INDEX, NO_INDEX)
+            }
+            SigType::SendError => self.builtin_choice_type(BUILTIN_SEND_ERROR, NO_INDEX, NO_INDEX),
+            SigType::ReceiveError => {
+                self.builtin_choice_type(BUILTIN_RECEIVE_ERROR, NO_INDEX, NO_INDEX)
+            }
+            SigType::SwapError => self.builtin_choice_type(BUILTIN_SWAP_ERROR, NO_INDEX, NO_INDEX),
+            SigType::ExitReason => {
+                self.builtin_choice_type(BUILTIN_EXIT_REASON, NO_INDEX, NO_INDEX)
+            }
+            SigType::HttpServerError => {
+                self.builtin_choice_type(BUILTIN_HTTP_SERVER_ERROR, NO_INDEX, NO_INDEX)
+            }
+            SigType::HttpWsMessage => {
+                self.builtin_choice_type(BUILTIN_HTTP_WS_MESSAGE, NO_INDEX, NO_INDEX)
+            }
+            SigType::Cap(cap) => self.intern_capability(*cap),
+            SigType::Stdlib(id) => self.stdlib_type(*id),
+            SigType::Param(slot) => resolved[usize::from(*slot)],
+            SigType::Option(inner) => {
+                let a = self.lower_sig_type(inner, resolved)?;
+                self.builtin_choice_type(BUILTIN_OPTION, a, NO_INDEX)
+            }
+            SigType::List(inner) => {
+                let p = self.lower_sig_type(inner, resolved)?;
+                let mut td = bare_type(TypeKind::List);
+                td.parameters = vec![p];
+                let res = self.types.intern(td);
+                self.type_result(res)
+            }
+            SigType::Set(inner) => {
+                let p = self.lower_sig_type(inner, resolved)?;
+                let mut td = bare_type(TypeKind::Set);
+                td.parameters = vec![p];
+                let res = self.types.intern(td);
+                self.type_result(res)
+            }
+            SigType::Pid(inner) => {
+                let msg = self.lower_sig_type(inner, resolved)?;
+                self.message_handle(Capability::Pid, msg)
+            }
+            SigType::Mailbox(inner) => {
+                let msg = self.lower_sig_type(inner, resolved)?;
+                self.message_handle(Capability::Mailbox, msg)
+            }
+            SigType::InboxItem(inner) => {
+                let msg = self.lower_sig_type(inner, resolved)?;
+                self.builtin_choice_type(BUILTIN_INBOX_ITEM, msg, NO_INDEX)
+            }
+            SigType::Result(ok, err) => {
+                let a = self.lower_sig_type(ok, resolved)?;
+                let b = self.lower_sig_type(err, resolved)?;
+                self.builtin_choice_type(BUILTIN_RESULT, a, b)
+            }
+            SigType::Map(k, v) => {
+                let kt = self.lower_sig_type(k, resolved)?;
+                let vt = self.lower_sig_type(v, resolved)?;
+                let mut td = bare_type(TypeKind::Map);
+                td.parameters = vec![kt, vt];
+                let res = self.types.intern(td);
+                self.type_result(res)
+            }
+            SigType::Tuple(items) => {
                 let mut params = Vec::with_capacity(items.len());
-                for item in items {
-                    params.push(self.lower_sig_type(item)?);
+                for item in *items {
+                    params.push(self.lower_sig_type(item, resolved)?);
                 }
                 let mut td = bare_type(TypeKind::Tuple);
                 td.parameters = params;
                 let res = self.types.intern(td);
                 self.type_result(res)
             }
-            SigTy::List(inner) => {
-                let p = self.lower_sig_type(inner)?;
-                let mut td = bare_type(TypeKind::List);
-                td.parameters = vec![p];
-                let res = self.types.intern(td);
-                self.type_result(res)
+            SigType::Fn(params, ret) => {
+                let mut td = bare_type(TypeKind::Function);
+                for p in *params {
+                    td.parameters.push(self.lower_sig_type(p, resolved)?);
+                }
+                td.result = self.lower_sig_type(ret, resolved)?;
+                self.intern_type(td)
             }
-            SigTy::Set(inner) => {
-                let p = self.lower_sig_type(inner)?;
-                let mut td = bare_type(TypeKind::Set);
-                td.parameters = vec![p];
-                let res = self.types.intern(td);
-                self.type_result(res)
-            }
-            SigTy::Map(k, v) => {
-                let kt = self.lower_sig_type(k)?;
-                let vt = self.lower_sig_type(v)?;
-                let mut td = bare_type(TypeKind::Map);
-                td.parameters = vec![kt, vt];
-                let res = self.types.intern(td);
-                self.type_result(res)
-            }
-            SigTy::Option(inner) => {
-                let a = self.lower_sig_type(inner)?;
-                self.builtin_choice_type(BUILTIN_OPTION, a, NO_INDEX)
-            }
-            SigTy::Result(ok, err) => {
-                let a = self.lower_sig_type(ok)?;
-                let b = self.lower_sig_type(err)?;
-                self.builtin_choice_type(BUILTIN_RESULT, a, b)
-            }
-            SigTy::Ordering => self.builtin_choice_type(BUILTIN_ORDERING, NO_INDEX, NO_INDEX),
-            SigTy::Entry => self.builtin_entry_type(),
-            SigTy::FileError => self.builtin_choice_type(BUILTIN_FILE_ERROR, NO_INDEX, NO_INDEX),
-            SigTy::NetworkError => {
-                self.builtin_choice_type(BUILTIN_NETWORK_ERROR, NO_INDEX, NO_INDEX)
-            }
-            SigTy::SqliteValue => {
-                self.builtin_choice_type(BUILTIN_SQLITE_VALUE, NO_INDEX, NO_INDEX)
-            }
-            SigTy::SqliteRows => self.builtin_sqlite_rows_type(),
-            SigTy::SqliteError => {
-                self.builtin_choice_type(BUILTIN_SQLITE_ERROR, NO_INDEX, NO_INDEX)
-            }
-            SigTy::Cap(cap) => self.intern_capability(core_cap_to_bytecode(*cap)),
         }
     }
 
@@ -1269,33 +1085,11 @@ impl<'a> Compiler<'a> {
             return Some(old);
         }
 
-        let mut cursor = op.signature;
-        let mut params = Vec::new();
-        let is_fn = if let Some(rest) = cursor.strip_prefix("fn(") {
-            cursor = rest;
-            if !take_char(&mut cursor, ')') {
-                loop {
-                    let st = parse_sig_type(&mut cursor, &resolved, 0)?;
-                    params.push(self.lower_sig_type(&st)?);
-                    if !take_char(&mut cursor, ',') {
-                        break;
-                    }
-                }
-                if !take_char(&mut cursor, ')') {
-                    return None;
-                }
-            }
-            true
-        } else {
-            false
-        };
-
-        let result = if !is_fn || take_char(&mut cursor, ':') {
-            let st = parse_sig_type(&mut cursor, &resolved, 0)?;
-            self.lower_sig_type(&st)?
-        } else {
-            self.scalar_type(TypeKind::Unit)?
-        };
+        let mut params = Vec::with_capacity(op.sig.params.len());
+        for p in op.sig.params {
+            params.push(self.lower_sig_type(p, &resolved)?);
+        }
+        let result = self.lower_sig_type(&op.sig.ret, &resolved)?;
 
         let mut td = bare_type(TypeKind::Function);
         td.parameters = params;
@@ -1303,30 +1097,17 @@ impl<'a> Compiler<'a> {
         let id = self.intern_type(td)?;
         self.operation_index.insert(key, id);
 
-        cursor = cursor.trim_start_matches(' ');
         let mut constrained = NO_INDEX;
         let mut ability = 0u8;
         if op.opcode == Some(Opcode::Equal) {
             constrained = key[2];
             ability = ABILITY_EQUAL;
-        } else if let Some(rest) = cursor.strip_prefix("where ") {
-            let mut chars = rest.chars();
-            let slot = match chars.next() {
-                Some('T') => 0,
-                Some('U') => 1,
-                Some('K') => 2,
-                Some('V') => 3,
-                _ => {
-                    self.fail(ErrorCode::CodegenInvalid, "malformed signature constraint");
-                    return None;
-                }
-            };
-            constrained = key[2 + slot];
-            let tail = &rest[1..];
-            ability = match tail {
-                ": Equal" => ABILITY_EQUAL,
-                ": Hash" => ABILITY_HASH,
-                _ => {
+        } else if let Some((slot, sig_ability)) = op.sig.constraint {
+            constrained = key[2 + usize::from(slot)];
+            ability = match sig_ability {
+                SigAbility::Equal => ABILITY_EQUAL,
+                SigAbility::Hash => ABILITY_HASH,
+                SigAbility::Number => {
                     self.fail(ErrorCode::CodegenInvalid, "malformed signature constraint");
                     return None;
                 }

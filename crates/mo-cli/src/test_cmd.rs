@@ -16,52 +16,56 @@ use crate::fs_util::bytes_to_path;
 
 #[must_use]
 pub fn test_config_from_cli(cli: &Cli) -> TestConfig {
-    let jobs = if cli.jobs == 0 {
+    let jobs = if cli.test.jobs == 0 {
         std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(MO_LIMIT_TEST_JOBS as usize)
     } else {
-        cli.jobs as usize
+        cli.test.jobs as usize
     };
     TestConfig {
         json: cli.json,
-        only: cli.only.clone(),
-        module: cli.module.clone(),
-        calls: u64::from(cli.calls),
-        seconds: u64::from(cli.seconds),
-        sequences: u64::from(cli.sequences),
+        only: cli.test.only.clone(),
+        module: cli.test.module.clone(),
+        calls: u64::from(cli.test.calls),
+        seconds: u64::from(cli.test.seconds),
+        sequences: u64::from(cli.test.sequences),
         jobs,
         limits: cli.limits,
-        door_plan: cli.door_plan,
+        door_plan: cli.upgrade.door_plan,
         gated: false,
         first_failure: false,
-        chaos: cli.chaos,
-        chaos_seed: cli.seed.unwrap_or(1),
-        chaos_runs: cli
-            .chaos_runs
-            .map_or_else(|| if cli.seed.is_some() { 1 } else { 16 }, |n| n as usize),
-        sim: cli.sim
-            || cli.sim_runs.is_some()
-            || cli.sim_duplicates
-            || cli.sim_crashes
-            || cli.sim_code_swaps,
-        sim_seed: cli.seed.unwrap_or(1),
-        sim_runs: cli
-            .sim_runs
-            .map_or_else(|| if cli.seed.is_some() { 1 } else { 16 }, |n| n as usize),
-        sim_duplicates: cli.sim_duplicates,
-        sim_crashes: cli.sim_crashes,
-        sim_code_swaps: cli.sim_code_swaps,
+        chaos: cli.test.chaos,
+        chaos_seed: cli.test.seed.unwrap_or(1),
+        chaos_runs: cli.test.chaos_runs.map_or_else(
+            || if cli.test.seed.is_some() { 1 } else { 16 },
+            |n| n as usize,
+        ),
+        sim: cli.test.sim
+            || cli.test.sim_runs.is_some()
+            || cli.test.sim_duplicates
+            || cli.test.sim_crashes
+            || cli.test.sim_code_swaps,
+        sim_seed: cli.test.seed.unwrap_or(1),
+        sim_runs: cli.test.sim_runs.map_or_else(
+            || if cli.test.seed.is_some() { 1 } else { 16 },
+            |n| n as usize,
+        ),
+        sim_duplicates: cli.test.sim_duplicates,
+        sim_crashes: cli.test.sim_crashes,
+        sim_code_swaps: cli.test.sim_code_swaps,
         recording: None,
-        coverage: cli.coverage,
+        coverage: cli.test.coverage,
         lcov: cli
+            .test
             .lcov
             .as_deref()
             .map(bytes_to_path)
             .map(|path| path.into_owned()),
-        black_box: cli.black_box,
-        mutants_changed: cli.changed,
+        black_box: cli.test.black_box,
+        mutants_changed: cli.test.changed,
         mutants_base: cli
+            .serve
             .push_base
             .as_deref()
             .and_then(|b| std::str::from_utf8(b).ok())
@@ -89,7 +93,7 @@ pub fn run_tests(
     totals: &mut TestTotals,
 ) {
     let mut cfg = test_config_from_cli(cli);
-    if let Some(dir) = cli.record.as_deref() {
+    if let Some(dir) = cli.rewind.record.as_deref() {
         let dir = bytes_to_path(dir);
         if let Err(err) = fs::create_dir_all(&dir) {
             mo_test::test_report_error(
@@ -143,10 +147,19 @@ pub fn list_gates(
     diags: &mut DiagBag,
 ) {
     let base_ref = cli
+        .serve
         .push_base
         .as_deref()
         .and_then(|b| std::str::from_utf8(b).ok());
-    mo_test::list_gates_filtered(program, sources, cli.changed, base_ref, json, output, diags);
+    mo_test::list_gates_filtered(
+        program,
+        sources,
+        cli.test.changed,
+        base_ref,
+        json,
+        output,
+        diags,
+    );
 }
 
 fn read_u32_le(bytes: &[u8], pos: &mut usize) -> Option<usize> {
@@ -278,7 +291,7 @@ pub fn run_bundle_test(
     sources: &mut SourceMap,
     diags: &mut DiagBag,
 ) {
-    let program = if cli.old_bundle.is_some() || cli.compile_context.is_some() {
+    let program = if cli.upgrade.old_bundle.is_some() || cli.upgrade.compile_context.is_some() {
         let Ok(bundle_bytes) = fs::read(bytes_to_path(cli.file(0)).as_ref()) else {
             let _ = diags.push(Diagnostic::new(
                 ErrorCode::UpgradeBundleFormat,
@@ -287,7 +300,7 @@ pub fn run_bundle_test(
             ));
             return;
         };
-        let old_bytes = match cli.old_bundle.as_deref() {
+        let old_bytes = match cli.upgrade.old_bundle.as_deref() {
             Some(p) => match fs::read(bytes_to_path(p).as_ref()) {
                 Ok(b) => Some(b),
                 Err(_) => {
@@ -301,7 +314,7 @@ pub fn run_bundle_test(
             },
             None => None,
         };
-        let ctx_bytes = match cli.compile_context.as_deref() {
+        let ctx_bytes = match cli.upgrade.compile_context.as_deref() {
             Some(p) => match fs::read(bytes_to_path(p).as_ref()) {
                 Ok(b) => Some(b),
                 Err(_) => {
@@ -317,6 +330,7 @@ pub fn run_bundle_test(
         };
         let lib_dir = cli.library.as_deref().map(bytes_to_path);
         let actor = cli
+            .serve
             .actor
             .as_deref()
             .and_then(|b| std::str::from_utf8(b).ok());

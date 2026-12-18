@@ -7,7 +7,6 @@ use mo_bytecode::{Capability, FunctionKind, TypeKind, load as load_bytecode};
 use mo_check::{LibraryMode, LoadOptions, check_program, load_program_bytes};
 use mo_check::{default_embedded_library, default_library_root};
 use mo_codegen::compile_services;
-use mo_core::check_program_services;
 use mo_def::limits::{MO_CLI_CHECK_SIZE, MO_LIMIT_TRACE_BYTES};
 use mo_host::HostContext;
 use mo_host::trace::{TraceFile, TraceKind, TraceOutcome, TracePlayer, decode_trace};
@@ -121,9 +120,6 @@ pub(crate) fn compile_trace_source(
             return None;
         }
         let svcs = (!lowered.services.items.is_empty()).then_some(&lowered.services);
-        if !check_program_services(&lowered.arena, &lowered.program, svcs, &mut diags) {
-            return None;
-        }
         let wire = compile_services(&lowered.arena, &lowered.program, svcs, &mut diags)?;
         (!diags.has_any()).then_some(wire)
     })();

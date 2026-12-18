@@ -8,10 +8,8 @@ use mo_core::{
 };
 use mo_def::ErrorCode;
 use mo_def::core_ops::{
-    CoreBase, CoreBigOp, CoreByteOp, CoreBytesOp, CoreCharOp, CoreCmpOp, CoreCompressOp,
-    CoreCryptoOp, CoreDecOp, CoreFloatOp, CoreIntOp, CoreIoNullaryOp, CoreJsonOp,
-    CoreListNullaryOp, CoreMapNullaryOp, CoreRangeOp, CoreRegexOp, CoreSetOp, CoreTextOp,
-    CoreTimeOp, CoreTzOp, CoreUnicodeOp,
+    CoreBase, CoreCmpOp, CoreFilesOp, CoreIntOp, CoreIoNullaryOp, CoreListNullaryOp,
+    CoreMapNullaryOp, CoreNativeRoute, CoreSetOp,
 };
 use mo_syntax::{SyntaxKind, TokenKind};
 
@@ -654,33 +652,6 @@ pub(crate) fn lower_cps_application(
             }
         }
 
-        let process_op = match native {
-            "Processes.spawn" => Some(mo_def::core_ops::CoreProcessOp::ProcessesSpawn),
-            "Processes.spawn_linked" => Some(mo_def::core_ops::CoreProcessOp::ProcessesSpawnLinked),
-            "Processes.open_mailbox" => Some(mo_def::core_ops::CoreProcessOp::ProcessesOpenMailbox),
-
-            "Processes.monitor" => Some(mo_def::core_ops::CoreProcessOp::ProcessesMonitor),
-
-            "Pid.send" => Some(mo_def::core_ops::CoreProcessOp::PidSend),
-            "Pid.send_wait" => Some(mo_def::core_ops::CoreProcessOp::PidSendWait),
-            "Pid.alive?" => Some(mo_def::core_ops::CoreProcessOp::PidAlive),
-            "Pid.id" => Some(mo_def::core_ops::CoreProcessOp::PidId),
-            "Mailbox.receive" => Some(mo_def::core_ops::CoreProcessOp::MailboxReceive),
-            "Mailbox.receive_signal" => Some(mo_def::core_ops::CoreProcessOp::MailboxReceiveSignal),
-            "Mailbox.trap_exits" => Some(mo_def::core_ops::CoreProcessOp::MailboxTrapExits),
-            "Mailbox.len" => Some(mo_def::core_ops::CoreProcessOp::MailboxLen),
-            "Mailbox.close" => Some(mo_def::core_ops::CoreProcessOp::MailboxClose),
-            _ => None,
-        };
-        if let Some(op) = process_op {
-            let Some(arg) = r.arguments.first() else {
-                return b
-                    .p
-                    .refuse(ErrorCode::LowerUnfinished, "missing process message type");
-            };
-            let ty = b.lower_ty(arg.ty)?;
-            return b.p.expr_prim(Prim::Io(IoOp::Process(op, ty)), args);
-        }
         if native == "Mailbox.swap" {
             let (Some(msg_arg), Some(state_arg)) = (r.arguments.first(), r.arguments.get(1)) else {
                 return b
@@ -693,8 +664,8 @@ pub(crate) fn lower_cps_application(
                 .p
                 .expr_prim(Prim::Io(IoOp::ProcessSwap(msg_ty, state_ty)), args);
         }
-        if let Some(prim) = match_static_prim(native) {
-            return b.p.expr_prim(prim, args);
+        if let Some(route) = CoreNativeRoute::from_native(native) {
+            return lower_native_route(b, r, result, route, args);
         }
 
         if native == "List.sum" {
@@ -728,24 +699,6 @@ pub(crate) fn lower_cps_application(
                 Prim::List {
                     ty: t0,
                     op: ListOp::Zip(t1),
-                },
-                args,
-            );
-        }
-        if let Some(lop) = match_list_op(native) {
-            let recv = receiver_ty_for_collection(b, r, result, false)?;
-            let elem = match *b.p.core_ty(recv) {
-                Ty::List(e) => e,
-                _ => {
-                    return b
-                        .p
-                        .refuse(ErrorCode::LowerUnfinished, "expected List receiver");
-                }
-            };
-            return b.p.expr_prim(
-                Prim::List {
-                    ty: elem,
-                    op: ListOp::Nullary(lop),
                 },
                 args,
             );
@@ -792,37 +745,6 @@ pub(crate) fn lower_cps_application(
                 },
                 args,
             );
-        }
-        if let Some(mop) = match_map_op(native) {
-            let recv = receiver_ty_for_collection(b, r, result, false)?;
-            let (k, v) = match *b.p.core_ty(recv) {
-                Ty::Map { key, value } => (key, value),
-                _ => {
-                    return b
-                        .p
-                        .refuse(ErrorCode::LowerUnfinished, "expected Map receiver");
-                }
-            };
-            return b.p.expr_prim(
-                Prim::Map {
-                    key: k,
-                    value: v,
-                    op: MapOp::Nullary(mop),
-                },
-                args,
-            );
-        }
-        if let Some(sop) = match_set_op(native) {
-            let recv = receiver_ty_for_collection(b, r, result, true)?;
-            let elem = match *b.p.core_ty(recv) {
-                Ty::Set(e) => e,
-                _ => {
-                    return b
-                        .p
-                        .refuse(ErrorCode::LowerUnfinished, "expected Set receiver");
-                }
-            };
-            return b.p.expr_prim(Prim::Set { ty: elem, op: sop }, args);
         }
         if native.ends_with(".to_text") {
             let recv = if r.operands.is_empty() {
@@ -1115,478 +1037,93 @@ pub(crate) fn lower_cps_application(
     )
 }
 
-fn match_static_prim(native: &str) -> Option<Prim> {
-    match native {
-        "Int.abs" => Some(Prim::Int(CoreIntOp::Abs)),
-        "Int.min" => Some(Prim::Int(CoreIntOp::Min)),
-        "Int.max" => Some(Prim::Int(CoreIntOp::Max)),
-        "Int.pow" => Some(Prim::Int(CoreIntOp::Pow)),
-        "Int.floor_div" => Some(Prim::Int(CoreIntOp::FloorDiv)),
-        "Int.floor_mod" => Some(Prim::Int(CoreIntOp::FloorMod)),
-        "Int.wrapping_add" => Some(Prim::Int(CoreIntOp::WrappingAdd)),
-        "Int.wrapping_sub" => Some(Prim::Int(CoreIntOp::WrappingSub)),
-        "Int.wrapping_mul" => Some(Prim::Int(CoreIntOp::WrappingMul)),
-        "Int.saturating_add" => Some(Prim::Int(CoreIntOp::SaturatingAdd)),
-        "Int.saturating_sub" => Some(Prim::Int(CoreIntOp::SaturatingSub)),
-        "Int.saturating_mul" => Some(Prim::Int(CoreIntOp::SaturatingMul)),
-        "Int.checked_add" => Some(Prim::Int(CoreIntOp::CheckedAdd)),
-        "Int.checked_sub" => Some(Prim::Int(CoreIntOp::CheckedSub)),
-        "Int.checked_mul" => Some(Prim::Int(CoreIntOp::CheckedMul)),
-        "Int.to_decimal" => Some(Prim::Int(CoreIntOp::ToDecimal)),
-        "Int.to_float" => Some(Prim::Int(CoreIntOp::ToFloat)),
-        "Int.to_big" => Some(Prim::Int(CoreIntOp::ToBig)),
-        "Int.to_byte" => Some(Prim::Int(CoreIntOp::ToByte)),
-        "Int.to_char" => Some(Prim::Int(CoreIntOp::ToChar)),
-        "Int.seconds" => Some(Prim::Int(CoreIntOp::Seconds)),
-        "Int.microseconds" => Some(Prim::Int(CoreIntOp::Microseconds)),
-        "Int.milliseconds" => Some(Prim::Int(CoreIntOp::Milliseconds)),
-        "Int.minutes" => Some(Prim::Int(CoreIntOp::Minutes)),
-        "Int.hours" => Some(Prim::Int(CoreIntOp::Hours)),
-        "Int.days" => Some(Prim::Int(CoreIntOp::Days)),
-        "Int.bit_and" => Some(Prim::Int(CoreIntOp::BitAnd)),
-        "Int.bit_or" => Some(Prim::Int(CoreIntOp::BitOr)),
-        "Int.bit_xor" => Some(Prim::Int(CoreIntOp::BitXor)),
-        "Int.bit_not" => Some(Prim::Int(CoreIntOp::BitNot)),
-        "Int.shl" => Some(Prim::Int(CoreIntOp::Shl)),
-        "Int.shr" => Some(Prim::Int(CoreIntOp::Shr)),
-        "Int.ushr" => Some(Prim::Int(CoreIntOp::Ushr)),
-        "BigInt.abs" => Some(Prim::Big(CoreBigOp::Abs)),
-        "BigInt.min" => Some(Prim::Big(CoreBigOp::Min)),
-        "BigInt.max" => Some(Prim::Big(CoreBigOp::Max)),
-        "BigInt.pow" => Some(Prim::Big(CoreBigOp::Pow)),
-        "BigInt.floor_div" => Some(Prim::Big(CoreBigOp::FloorDiv)),
-        "BigInt.floor_mod" => Some(Prim::Big(CoreBigOp::FloorMod)),
-        "BigInt.to_int" => Some(Prim::Big(CoreBigOp::ToInt)),
-        "Float.abs" => Some(Prim::Float(CoreFloatOp::Abs)),
-        "Float.floor" => Some(Prim::Float(CoreFloatOp::Floor)),
-        "Float.ceil" => Some(Prim::Float(CoreFloatOp::Ceil)),
-        "Float.round" => Some(Prim::Float(CoreFloatOp::Round)),
-        "Float.sqrt" => Some(Prim::Float(CoreFloatOp::Sqrt)),
-        "Float.nan?" => Some(Prim::Float(CoreFloatOp::IsNan)),
-        "Float.infinite?" => Some(Prim::Float(CoreFloatOp::IsInfinite)),
-        "Float.to_decimal" => Some(Prim::Float(CoreFloatOp::ToDecimal)),
-        "Float.sin" => Some(Prim::Float(CoreFloatOp::Sin)),
-        "Float.cos" => Some(Prim::Float(CoreFloatOp::Cos)),
-        "Float.tan" => Some(Prim::Float(CoreFloatOp::Tan)),
-        "Float.asin" => Some(Prim::Float(CoreFloatOp::Asin)),
-        "Float.acos" => Some(Prim::Float(CoreFloatOp::Acos)),
-        "Float.atan2" => Some(Prim::Float(CoreFloatOp::Atan2)),
-        "Float.exp" => Some(Prim::Float(CoreFloatOp::Exp)),
-        "Float.ln" => Some(Prim::Float(CoreFloatOp::Ln)),
-        "Float.log10" => Some(Prim::Float(CoreFloatOp::Log10)),
-        "Float.pow" => Some(Prim::Float(CoreFloatOp::Pow)),
-        "Float.min" => Some(Prim::Float(CoreFloatOp::Min)),
-        "Float.max" => Some(Prim::Float(CoreFloatOp::Max)),
-        "Float.to_int" => Some(Prim::Float(CoreFloatOp::ToInt)),
-        "Byte.to_int" => Some(Prim::Byte(CoreByteOp::ToInt)),
-        "Bytes.size" => Some(Prim::Bytes(CoreBytesOp::Size)),
-        "Bytes.get" => Some(Prim::Bytes(CoreBytesOp::Get)),
-        "Bytes.decode_utf8" => Some(Prim::Bytes(CoreBytesOp::DecodeUtf8)),
-        "Bytes.slice" => Some(Prim::Bytes(CoreBytesOp::Slice)),
-        "Bytes.join" => Some(Prim::Bytes(CoreBytesOp::Join)),
-        "Bytes.to_hex" => Some(Prim::Bytes(CoreBytesOp::ToHex)),
-        "Bytes.from_hex" => Some(Prim::Bytes(CoreBytesOp::FromHex)),
-        "Bytes.to_base64url" => Some(Prim::Bytes(CoreBytesOp::ToBase64url)),
-        "Bytes.from_base64url" => Some(Prim::Bytes(CoreBytesOp::FromBase64url)),
-        "Bytes.empty" => Some(Prim::Bytes(CoreBytesOp::Empty)),
-        "Bytes.zeroed" => Some(Prim::Bytes(CoreBytesOp::Zeroed)),
-        "Bytes.from_list" => Some(Prim::Bytes(CoreBytesOp::FromList)),
-        "Bytes.to_list" => Some(Prim::Bytes(CoreBytesOp::ToList)),
-        "Bytes.from_u16_be" => Some(Prim::Bytes(CoreBytesOp::FromU16Be)),
-        "Bytes.from_u32_be" => Some(Prim::Bytes(CoreBytesOp::FromU32Be)),
-        "Bytes.from_i64_be" => Some(Prim::Bytes(CoreBytesOp::FromI64Be)),
-        "Bytes.u16_be_at" => Some(Prim::Bytes(CoreBytesOp::U16BeAt)),
-        "Bytes.u32_be_at" => Some(Prim::Bytes(CoreBytesOp::U32BeAt)),
-        "Bytes.i64_be_at" => Some(Prim::Bytes(CoreBytesOp::I64BeAt)),
-        "Bytes.empty?" => Some(Prim::Bytes(CoreBytesOp::IsEmpty)),
-        "Bytes.compare_slice_at" => Some(Prim::Bytes(CoreBytesOp::CompareSliceAt)),
-        "Bytes.push" => Some(Prim::Bytes(CoreBytesOp::Push)),
-        "Bytes.concat" => Some(Prim::Bytes(CoreBytesOp::Concat)),
-        "Bytes.find" => Some(Prim::Bytes(CoreBytesOp::Find)),
-        "Bytes.from_u16_le" => Some(Prim::Bytes(CoreBytesOp::FromU16Le)),
-        "Bytes.from_u32_le" => Some(Prim::Bytes(CoreBytesOp::FromU32Le)),
-        "Bytes.from_i64_le" => Some(Prim::Bytes(CoreBytesOp::FromI64Le)),
-        "Bytes.u16_le_at" => Some(Prim::Bytes(CoreBytesOp::U16LeAt)),
-        "Bytes.u32_le_at" => Some(Prim::Bytes(CoreBytesOp::U32LeAt)),
-        "Bytes.i64_le_at" => Some(Prim::Bytes(CoreBytesOp::I64LeAt)),
-        "Bytes.from_f32_be" => Some(Prim::Bytes(CoreBytesOp::FromF32Be)),
-        "Bytes.from_f32_le" => Some(Prim::Bytes(CoreBytesOp::FromF32Le)),
-        "Bytes.from_f64_be" => Some(Prim::Bytes(CoreBytesOp::FromF64Be)),
-        "Bytes.from_f64_le" => Some(Prim::Bytes(CoreBytesOp::FromF64Le)),
-        "Bytes.f32_be_at" => Some(Prim::Bytes(CoreBytesOp::F32BeAt)),
-        "Bytes.f32_le_at" => Some(Prim::Bytes(CoreBytesOp::F32LeAt)),
-        "Bytes.f64_be_at" => Some(Prim::Bytes(CoreBytesOp::F64BeAt)),
-        "Bytes.f64_le_at" => Some(Prim::Bytes(CoreBytesOp::F64LeAt)),
-        "Range.to_list" => Some(Prim::Range(CoreRangeOp::ToList)),
-        "Range.contains?" => Some(Prim::Range(CoreRangeOp::Contains)),
-        "Decimal.abs" => Some(Prim::Dec(CoreDecOp::Abs)),
-        "Decimal.min" => Some(Prim::Dec(CoreDecOp::Min)),
-        "Decimal.max" => Some(Prim::Dec(CoreDecOp::Max)),
-        "Decimal.floor" => Some(Prim::Dec(CoreDecOp::Floor)),
-        "Decimal.ceil" => Some(Prim::Dec(CoreDecOp::Ceil)),
-        "Decimal.round" => Some(Prim::Dec(CoreDecOp::Round)),
-        "Decimal.to_int" => Some(Prim::Dec(CoreDecOp::ToInt)),
-        "Decimal.to_fixed" => Some(Prim::Dec(CoreDecOp::ToFixed)),
-        "Decimal.to_float" => Some(Prim::Dec(CoreDecOp::ToFloat)),
-        "Time.checked_add" => Some(Prim::Time(CoreTimeOp::CheckedAdd)),
-        "Time.parse" => Some(Prim::Time(CoreTimeOp::Parse)),
-        "Duration.in_microseconds" => Some(Prim::Time(CoreTimeOp::InMicroseconds)),
-        "Time.unix_micros" => Some(Prim::Time(CoreTimeOp::UnixMicros)),
-        "Time.from_unix_micros" => Some(Prim::Time(CoreTimeOp::FromUnixMicros)),
-        "Duration.in_milliseconds" => Some(Prim::Time(CoreTimeOp::InMilliseconds)),
-        "Duration.in_seconds" => Some(Prim::Time(CoreTimeOp::InSeconds)),
-        "Unicode16.graphemes" => Some(Prim::Unicode16(CoreUnicodeOp::Graphemes)),
-        "Unicode16.display_width" => Some(Prim::Unicode16(CoreUnicodeOp::DisplayWidth)),
-        "Unicode16.normalize_nfc" => Some(Prim::Unicode16(CoreUnicodeOp::NormalizeNfc)),
-        "Unicode16.lowercase" => Some(Prim::Unicode16(CoreUnicodeOp::Lowercase)),
-        "Unicode16.uppercase" => Some(Prim::Unicode16(CoreUnicodeOp::Uppercase)),
-        "Unicode16.letter?" => Some(Prim::Unicode16(CoreUnicodeOp::Letter)),
-        "Unicode16.digit?" => Some(Prim::Unicode16(CoreUnicodeOp::Digit)),
-        "Crypto.sha512" => Some(Prim::Crypto(CoreCryptoOp::Sha512)),
-        "Crypto.hmac_sha512" => Some(Prim::Crypto(CoreCryptoOp::HmacSha512)),
-        "Crypto.blake3" => Some(Prim::Crypto(CoreCryptoOp::Blake3)),
-        "Crypto.ed25519_public_key" => Some(Prim::Crypto(CoreCryptoOp::Ed25519PublicKey)),
-        "Crypto.ed25519_sign" => Some(Prim::Crypto(CoreCryptoOp::Ed25519Sign)),
-        "Crypto.p256_public_key" => Some(Prim::Crypto(CoreCryptoOp::P256PublicKey)),
-        "Crypto.p256_sign" => Some(Prim::Crypto(CoreCryptoOp::P256Sign)),
-        "Regex.validate_pattern" => Some(Prim::Regex(CoreRegexOp::ValidatePattern)),
-        "Regex.match_captures" => Some(Prim::Regex(CoreRegexOp::MatchCaptures)),
-        "Regex.replace_pattern" => Some(Prim::Regex(CoreRegexOp::ReplacePattern)),
-        "Regex.split_pattern" => Some(Prim::Regex(CoreRegexOp::SplitPattern)),
-        "Compress.gzip" => Some(Prim::Compress(CoreCompressOp::Gzip)),
-        "Compress.gunzip" => Some(Prim::Compress(CoreCompressOp::Gunzip)),
-        "Compress.deflate" => Some(Prim::Compress(CoreCompressOp::Deflate)),
-        "Compress.inflate" => Some(Prim::Compress(CoreCompressOp::Inflate)),
-        "Compress.zstd_compress" => Some(Prim::Compress(CoreCompressOp::ZstdCompress)),
-        "Compress.zstd_decompress" => Some(Prim::Compress(CoreCompressOp::ZstdDecompress)),
-        "Tz.at_zone" => Some(Prim::Tz(CoreTzOp::AtZone)),
-        "Tz.resolve_local_zone" => Some(Prim::Tz(CoreTzOp::ResolveLocalZone)),
-        "Crypto.sha256" => Some(Prim::Crypto(CoreCryptoOp::Sha256)),
-        "Crypto.hmac_sha256" => Some(Prim::Crypto(CoreCryptoOp::HmacSha256)),
-        "Crypto.constant_time_eq?" => Some(Prim::Crypto(CoreCryptoOp::ConstantTimeEq)),
-        "Crypto.seal" => Some(Prim::Crypto(CoreCryptoOp::Seal)),
-        "Crypto.open" => Some(Prim::Crypto(CoreCryptoOp::Open)),
-        "Crypto.hash_password" => Some(Prim::Crypto(CoreCryptoOp::HashPassword)),
-        "Crypto.verify_password" => Some(Prim::Crypto(CoreCryptoOp::VerifyPassword)),
-        "Crypto.hmac_sha1" => Some(Prim::Crypto(CoreCryptoOp::HmacSha1)),
-        "Crypto.verify_signature" => Some(Prim::Crypto(CoreCryptoOp::VerifySignature)),
-        "Json.escape_text" => Some(Prim::Json(CoreJsonOp::EscapeText)),
-        "Json.tokenize" => Some(Prim::Json(CoreJsonOp::Tokenize)),
-        "Char.code" => Some(Prim::Char(CoreCharOp::Code)),
-        "Char.ascii_digit?" => Some(Prim::Char(CoreCharOp::IsDigit)),
-        "Char.ascii_letter?" => Some(Prim::Char(CoreCharOp::IsLetter)),
-        "Char.ascii_white_space?" => Some(Prim::Char(CoreCharOp::IsWhiteSpace)),
-        "Char.ascii_lowercase" => Some(Prim::Char(CoreCharOp::Lower)),
-        "Char.ascii_uppercase" => Some(Prim::Char(CoreCharOp::Upper)),
-        "Char.to_text" => Some(Prim::Char(CoreCharOp::ToText)),
-        "List.join" => Some(Prim::Text(CoreTextOp::Join)),
-        "Text.bytes" => Some(Prim::Text(CoreTextOp::Bytes)),
-        "Text.byte_count" => Some(Prim::Text(CoreTextOp::ByteCount)),
-        "Text.char_count" => Some(Prim::Text(CoreTextOp::CharCount)),
-        "Text.empty?" => Some(Prim::Text(CoreTextOp::IsEmpty)),
-        "Text.chars" => Some(Prim::Text(CoreTextOp::Chars)),
-        "Text.from_chars" => Some(Prim::Text(CoreTextOp::FromChars)),
-        "Text.words" => Some(Prim::Text(CoreTextOp::Words)),
-        "Text.split" => Some(Prim::Text(CoreTextOp::Split)),
-        "Text.trim" => Some(Prim::Text(CoreTextOp::Trim)),
-        "Text.trim_start" => Some(Prim::Text(CoreTextOp::TrimStart)),
-        "Text.trim_end" => Some(Prim::Text(CoreTextOp::TrimEnd)),
-        "Text.pad_left" => Some(Prim::Text(CoreTextOp::PadLeft)),
-        "Text.pad_right" => Some(Prim::Text(CoreTextOp::PadRight)),
-        "Text.starts_with?" => Some(Prim::Text(CoreTextOp::StartsWith)),
-        "Text.ends_with?" => Some(Prim::Text(CoreTextOp::EndsWith)),
-        "Text.drop_prefix" => Some(Prim::Text(CoreTextOp::DropPrefix)),
-        "Text.drop_suffix" => Some(Prim::Text(CoreTextOp::DropSuffix)),
-        "Text.replace" => Some(Prim::Text(CoreTextOp::Replace)),
-        "Text.repeat" => Some(Prim::Text(CoreTextOp::Repeat)),
-        "Text.lines" => Some(Prim::Text(CoreTextOp::Lines)),
-        "Text.contains?" => Some(Prim::Text(CoreTextOp::Contains)),
-        "Text.ascii_lowercase" => Some(Prim::Text(CoreTextOp::Lower)),
-        "Text.ascii_uppercase" => Some(Prim::Text(CoreTextOp::Upper)),
-        "Text.to_int" => Some(Prim::Text(CoreTextOp::ToInt)),
-        "Text.to_big" => Some(Prim::Text(CoreTextOp::ToBig)),
-        "Text.to_decimal" => Some(Prim::Text(CoreTextOp::ToDecimal)),
-        "Text.to_float" => Some(Prim::Text(CoreTextOp::ToFloat)),
-        "Text.find" => Some(Prim::Text(CoreTextOp::Find)),
-        "Text.rfind" => Some(Prim::Text(CoreTextOp::Rfind)),
-        "Text.split_once" => Some(Prim::Text(CoreTextOp::SplitOnce)),
-        "Text.rsplit_once" => Some(Prim::Text(CoreTextOp::RsplitOnce)),
-        "Text.slice" => Some(Prim::Text(CoreTextOp::Slice)),
-        "Console.print" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Print))),
-        "Console.error" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::PrintError))),
-        "Console.read_line" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ReadLine))),
-        "Args.list" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ArgsList))),
-        "Args.of" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ArgsOf))),
-        "Env.get" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::EnvGet))),
-        "Env.of" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::EnvOf))),
-        "Console.fake" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleFake))),
-        "Console.fake_input" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleFakeInput))),
-        "Console.printed" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Printed))),
-        "Console.printed_errors" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::PrintedErrors))),
-        "Env.to_map" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::EnvToMap))),
-        "Console.write" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleWrite))),
-        "Console.write_error" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleWriteError))),
-        "Console.flush" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleFlush))),
-        "Console.read_bytes" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleReadBytes))),
-        "Console.write_bytes" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleWriteBytes))),
-        "Console.isatty?" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleIsatty))),
-        "Console.fake_bytes" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleFakeBytes))),
-
-        "Processes.max_children" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::ProcessesMaxChildren,
-        ))),
-
-        "Processes.demonitor" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesDemonitor))),
-        "Processes.link" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesLink))),
-        "Processes.unlink" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesUnlink))),
-        "Processes.stop" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesStop))),
-        "Processes.self_id" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesSelfId))),
-        "Processes.alive?" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesAlive))),
-        "Processes.simulated" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesSimulated))),
-        "Processes.code_upgraded?" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::ProcessesCodeUpgraded,
-        ))),
-        "HttpServer.allow_bind" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::HttpServerAllowBind,
-        ))),
-        "HttpServer.bind" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpServerListen))),
-        "HttpServer.fake" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpServerFake))),
-        "HttpServer.open_fake" => {
-            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpServerFakeOpen)))
+fn lower_native_route(
+    b: &mut BodyLowerer<'_, '_>,
+    r: &CheckedExpression,
+    result: TyId,
+    route: CoreNativeRoute,
+    args: Vec<ExprId>,
+) -> LowerResult<ExprId> {
+    let prim = match route {
+        CoreNativeRoute::Int(op) => Prim::Int(op),
+        CoreNativeRoute::Big(op) => Prim::Big(op),
+        CoreNativeRoute::Byte(op) => Prim::Byte(op),
+        CoreNativeRoute::Dec(op) => Prim::Dec(op),
+        CoreNativeRoute::Float(op) => Prim::Float(op),
+        CoreNativeRoute::Char(op) => Prim::Char(op),
+        CoreNativeRoute::Text(op) => Prim::Text(op),
+        CoreNativeRoute::Bytes(op) => Prim::Bytes(op),
+        CoreNativeRoute::Unicode(op) => Prim::Unicode16(op),
+        CoreNativeRoute::Crypto(op) => Prim::Crypto(op),
+        CoreNativeRoute::Regex(op) => Prim::Regex(op),
+        CoreNativeRoute::Compress(op) => Prim::Compress(op),
+        CoreNativeRoute::Tz(op) => Prim::Tz(op),
+        CoreNativeRoute::Json(op) => Prim::Json(op),
+        CoreNativeRoute::Range(op) => Prim::Range(op),
+        CoreNativeRoute::Time(op) => Prim::Time(op),
+        CoreNativeRoute::IoNullary(op) => Prim::Io(IoOp::Nullary(op)),
+        CoreNativeRoute::IoFiles(op, ro) => Prim::Io(match op {
+            CoreFilesOp::ReadText => IoOp::ReadText { ro },
+            CoreFilesOp::ReadBytes => IoOp::ReadBytes { ro },
+            CoreFilesOp::List => IoOp::List { ro },
+            CoreFilesOp::Entries => IoOp::Entries { ro },
+            CoreFilesOp::Exists => IoOp::Exists { ro },
+            CoreFilesOp::Within => IoOp::Within { ro },
+        }),
+        CoreNativeRoute::Process(op) => {
+            let Some(arg) = r.arguments.first() else {
+                return b
+                    .p
+                    .refuse(ErrorCode::LowerUnfinished, "missing process message type");
+            };
+            let ty = b.lower_ty(arg.ty)?;
+            Prim::Io(IoOp::Process(op, ty))
         }
-        "HttpServer.open_fake_ws" => {
-            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpServerFakeWs)))
+        CoreNativeRoute::List(lop) => {
+            let recv = receiver_ty_for_collection(b, r, result, false)?;
+            let elem = match *b.p.core_ty(recv) {
+                Ty::List(e) => e,
+                _ => {
+                    return b
+                        .p
+                        .refuse(ErrorCode::LowerUnfinished, "expected List receiver");
+                }
+            };
+            Prim::List {
+                ty: elem,
+                op: ListOp::Nullary(lop),
+            }
         }
-        "HttpServer.Listener.port" => {
-            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpListenerPort)))
+        CoreNativeRoute::Map(mop) => {
+            let recv = receiver_ty_for_collection(b, r, result, false)?;
+            let (k, v) = match *b.p.core_ty(recv) {
+                Ty::Map { key, value } => (key, value),
+                _ => {
+                    return b
+                        .p
+                        .refuse(ErrorCode::LowerUnfinished, "expected Map receiver");
+                }
+            };
+            Prim::Map {
+                key: k,
+                value: v,
+                op: MapOp::Nullary(mop),
+            }
         }
-        "HttpServer.Listener.accept_spawn" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::HttpListenerAcceptSpawn,
-        ))),
-        "HttpServer.Listener.close" => {
-            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpListenerClose)))
+        CoreNativeRoute::Set(sop) => {
+            let recv = receiver_ty_for_collection(b, r, result, true)?;
+            let elem = match *b.p.core_ty(recv) {
+                Ty::Set(e) => e,
+                _ => {
+                    return b
+                        .p
+                        .refuse(ErrorCode::LowerUnfinished, "expected Set receiver");
+                }
+            };
+            Prim::Set { ty: elem, op: sop }
         }
-        "HttpServer.Exchange.read_request" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::HttpExchangeRequest,
-        ))),
-        "HttpServer.Exchange.body_reader" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::HttpExchangeBodyReader,
-        ))),
-        "HttpServer.Exchange.write_response" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::HttpExchangeRespond,
-        ))),
-        "HttpServer.Exchange.start_stream" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::HttpExchangeStartStream,
-        ))),
-        "HttpServer.Exchange.start_sse" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::HttpExchangeStartSse,
-        ))),
-        "HttpServer.Exchange.upgrade_ws" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::HttpExchangeUpgradeWs,
-        ))),
-        "HttpServer.BodyReader.next_chunk" => {
-            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpBodyReaderNext)))
-        }
-        "HttpServer.BodyWriter.write_chunk" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::HttpBodyWriterWrite,
-        ))),
-        "HttpServer.BodyWriter.finish" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::HttpBodyWriterFinish,
-        ))),
-        "HttpServer.SseStream.write_event" => {
-            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpSseSend)))
-        }
-        "HttpServer.SseStream.ping" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpSsePing))),
-        "HttpServer.SseStream.close" => {
-            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpSseClose)))
-        }
-        "HttpServer.WebSocket.receive" => {
-            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpWsReceive)))
-        }
-        "HttpServer.WebSocket.send_text" => {
-            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpWsSendText)))
-        }
-        "HttpServer.WebSocket.send_bytes" => {
-            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpWsSendBytes)))
-        }
-        "HttpServer.WebSocket.ping" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpWsPing))),
-        "HttpServer.WebSocket.close" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpWsClose))),
-
-        "Console.written_bytes" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::ConsoleWrittenBytes,
-        ))),
-        "Connection.set_timeouts" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::ConnectionSetTimeouts,
-        ))),
-        "Connection.recycle" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConnectionRecycle))),
-        "Network.connect_unix" => {
-            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::NetworkConnectUnix)))
-        }
-        "Connection.ws_handshake_key" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::ConnectionWsHandshakeKey,
-        ))),
-        "Connection.ws_encode_frame" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::ConnectionWsEncodeFrame,
-        ))),
-        "Connection.ws_decode_frame" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::ConnectionWsDecodeFrame,
-        ))),
-        "Command.with_env" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandWithEnv))),
-        "Command.allow_workspace_paths" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::CommandAllowWorkspacePaths,
-        ))),
-        "Command.allow_read_path" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::CommandAllowReadPath,
-        ))),
-        "Command.write_stdin" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::CommandProcessWriteStdin,
-        ))),
-        "Command.close_stdin" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::CommandProcessCloseStdin,
-        ))),
-        "Clock.monotonic" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ClockMonotonic))),
-        "Files.in_memory_bytes" => {
-            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesInMemoryBytes)))
-        }
-        "Files.stat" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesStat))),
-        "ReadFiles.stat" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ReadfilesStat))),
-        "Files.remove_folder" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesRemoveFolder))),
-        "Files.remove_all" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesRemoveAll))),
-        "Files.temp_folder" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesTempFolder))),
-        "Files.in_memory" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesInMemory))),
-        "Files.crash" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesCrash))),
-        "Files.read_only" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ReadOnly))),
-        "Files.read_text" => Some(Prim::Io(IoOp::ReadText { ro: false })),
-        "Files.write_text" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::WriteText))),
-        "Files.read_bytes" => Some(Prim::Io(IoOp::ReadBytes { ro: false })),
-        "Files.append_text" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::AppendText))),
-        "Files.remove" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Remove))),
-        "Files.make_folder" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::MakeFolder))),
-        "Files.list" => Some(Prim::Io(IoOp::List { ro: false })),
-        "Files.entries" => Some(Prim::Io(IoOp::Entries { ro: false })),
-        "Files.exists?" => Some(Prim::Io(IoOp::Exists { ro: false })),
-        "Files.within" => Some(Prim::Io(IoOp::Within { ro: false })),
-        "ReadFiles.read_text" => Some(Prim::Io(IoOp::ReadText { ro: true })),
-        "ReadFiles.read_bytes" => Some(Prim::Io(IoOp::ReadBytes { ro: true })),
-        "ReadFiles.list" => Some(Prim::Io(IoOp::List { ro: true })),
-        "ReadFiles.entries" => Some(Prim::Io(IoOp::Entries { ro: true })),
-        "ReadFiles.exists?" => Some(Prim::Io(IoOp::Exists { ro: true })),
-        "ReadFiles.within" => Some(Prim::Io(IoOp::Within { ro: true })),
-        "Clock.now" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Now))),
-        "Clock.sleep" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Sleep))),
-        "Clock.fixed" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ClockFixed))),
-        "Clock.with_jitter" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ClockWithJitter))),
-        "Random.int" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::RandomInt))),
-        "Random.seeded" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::RandomSeeded))),
-        "Network.connect" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Connect))),
-        "Network.connect_secure" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConnectSecure))),
-        "Network.allow_hosts" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::AllowHosts))),
-        "Network.fake" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::NetworkFake))),
-        "Network.with_chaos" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::NetworkWithChaos))),
-        "Network.fake_scripted_exchanges" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::NetworkFakeScripted,
-        ))),
-        "Network.recorded_calls" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::NetworkRecordedCalls,
-        ))),
-        "Connection.send" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Send))),
-        "Connection.receive" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Receive))),
-        "Sqlite.open" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteOpen))),
-        "Sqlite.fake" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteFake))),
-        "Sqlite.with_chaos" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteWithChaos))),
-        "Sqlite.run" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteRun))),
-        "Sqlite.query" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteQuery))),
-        "Sqlite.execute" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteExecute))),
-        "Sqlite.exec_batch" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteExecBatch))),
-        "Sqlite.stats" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteStats))),
-        "Sqlite.reset_stats" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteResetStats))),
-        "Command.run_exec" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandRunExec))),
-        "Command.within" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandWithin))),
-        "Command.allow_programs" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::CommandAllowPrograms,
-        ))),
-        "Command.fake" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandFake))),
-        "Command.allow_loopback" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::CommandAllowLoopback,
-        ))),
-        "Command.spawn_exec" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandSpawnExec))),
-        "Command.pid" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandProcessPid))),
-        "Command.alive?" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::CommandProcessAlive,
-        ))),
-        "Command.kill" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandProcessKill))),
-        "Command.wait" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandProcessWait))),
-        "Command.poll_output" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandProcessPoll))),
-        "SecureRandom.bytes" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SecureRandomBytes))),
-        "SecureRandom.seeded" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SecureRandomSeeded))),
-        "Files.write_bytes" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::WriteBytes))),
-        "Files.rename" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Rename))),
-        "Files.open" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FileOpen))),
-        "Files.read_at" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FileReadAt))),
-        "Files.write_at" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FileWriteAt))),
-        "Files.size" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FileSize))),
-        "Files.truncate" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FileTruncate))),
-        "Files.sync" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FileSync))),
-        "Files.lock_shared" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FileLockShared))),
-        "Files.lock_exclusive" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FileLockExclusive))),
-        "Files.unlock" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FileUnlock))),
-        "ReadFiles.open" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ReadFileOpen))),
-        _ => None,
-    }
-}
-
-fn match_list_op(native: &str) -> Option<CoreListNullaryOp> {
-    match native {
-        "List.first" => Some(CoreListNullaryOp::First),
-        "List.last" => Some(CoreListNullaryOp::Last),
-        "List.get" => Some(CoreListNullaryOp::Get),
-        "List.size" => Some(CoreListNullaryOp::Size),
-        "List.empty?" => Some(CoreListNullaryOp::IsEmpty),
-        "List.append" => Some(CoreListNullaryOp::Append),
-        "List.prepend" => Some(CoreListNullaryOp::Prepend),
-        "List.concat" => Some(CoreListNullaryOp::Concat),
-        "List.reverse" => Some(CoreListNullaryOp::Reverse),
-        "List.take" => Some(CoreListNullaryOp::Take),
-        "List.drop" => Some(CoreListNullaryOp::Drop),
-        "List.set" => Some(CoreListNullaryOp::Set),
-        "List.remove_at" => Some(CoreListNullaryOp::RemoveAt),
-        "List.enumerate" => Some(CoreListNullaryOp::Enumerate),
-        "List.contains?" => Some(CoreListNullaryOp::Contains),
-        "List.unique" => Some(CoreListNullaryOp::Unique),
-        _ => None,
-    }
-}
-
-fn match_map_op(native: &str) -> Option<CoreMapNullaryOp> {
-    match native {
-        "Map.get" => Some(CoreMapNullaryOp::Get),
-        "Map.set" => Some(CoreMapNullaryOp::Set),
-        "Map.remove" => Some(CoreMapNullaryOp::Remove),
-        "Map.size" => Some(CoreMapNullaryOp::Size),
-        "Map.empty?" => Some(CoreMapNullaryOp::IsEmpty),
-        "Map.has?" => Some(CoreMapNullaryOp::Has),
-        "Map.keys" => Some(CoreMapNullaryOp::Keys),
-        "Map.values" => Some(CoreMapNullaryOp::Values),
-        "Map.entries" => Some(CoreMapNullaryOp::Entries),
-        "Map.take" => Some(CoreMapNullaryOp::Take),
-        _ => None,
-    }
-}
-
-fn match_set_op(native: &str) -> Option<CoreSetOp> {
-    match native {
-        "Set.empty" => Some(CoreSetOp::Empty),
-        "Set.size" => Some(CoreSetOp::Size),
-        "Set.empty?" => Some(CoreSetOp::IsEmpty),
-        "Set.has?" => Some(CoreSetOp::Has),
-        "Set.add" => Some(CoreSetOp::Add),
-        "Set.remove" => Some(CoreSetOp::Remove),
-        "Set.union" => Some(CoreSetOp::Union),
-        "Set.intersection" => Some(CoreSetOp::Intersection),
-        "Set.difference" => Some(CoreSetOp::Difference),
-        "Set.to_list" => Some(CoreSetOp::ToList),
-        _ => None,
-    }
+    };
+    b.p.expr_prim(prim, args)
 }
 
 fn is_builtin_ctor_native(native: &str) -> bool {

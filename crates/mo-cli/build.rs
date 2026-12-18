@@ -160,63 +160,62 @@ fn generate_embedded_kits(repo_root: &Path, out_dir: &Path) -> Result<(), String
 
 type KitManifestTuple = (String, String, Vec<String>, Vec<String>, Vec<String>);
 
-fn strip_comment(line: &str) -> &str {
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (idx, b) in line.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match b {
-            b'\\' if in_quotes => escaped = true,
-            b'"' => in_quotes = !in_quotes,
-            b'#' if !in_quotes => return line[..idx].trim_end(),
-            _ => {}
-        }
-    }
-    line
-}
-
 fn parse_kit_manifest(raw: &str, dir_name: &str) -> Result<KitManifestTuple, String> {
-    let mut in_kit = false;
-    let mut seen_keys = std::collections::HashSet::new();
+    let doc = mo_base::parse_toml_str(raw).map_err(|e| format!("kits/{dir_name}/kit.toml: {e}"))?;
+    if doc.sections.len() != 1 || doc.sections[0].name != "kit" {
+        return Err(format!(
+            "kits/{dir_name}/kit.toml must contain only a [kit] section"
+        ));
+    }
     let mut name = None;
     let mut summary = None;
     let mut requires = Vec::new();
     let mut capabilities = Vec::new();
     let mut files = Vec::new();
-    for raw_line in raw.lines() {
-        let line = strip_comment(raw_line.trim()).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line == "[kit]" {
-            if in_kit {
-                return Err(format!(
-                    "duplicate [kit] section in kits/{dir_name}/kit.toml"
-                ));
+    for (key, val) in &doc.sections[0].entries {
+        match key.as_str() {
+            "name" => {
+                name = Some(
+                    val.as_str()
+                        .ok_or_else(|| {
+                            format!("expected string for 'name' in kits/{dir_name}/kit.toml")
+                        })?
+                        .to_string(),
+                );
             }
-            in_kit = true;
-            continue;
-        }
-        if !in_kit {
-            return Err(format!("kits/{dir_name}/kit.toml must begin with [kit]"));
-        }
-        let (key, val) = line
-            .split_once('=')
-            .ok_or_else(|| format!("malformed line in kits/{dir_name}/kit.toml: {line}"))?;
-        let key = key.trim();
-        let val = val.trim();
-        if !seen_keys.insert(key.to_string()) {
-            return Err(format!("duplicate key '{key}' in kits/{dir_name}/kit.toml"));
-        }
-        match key {
-            "name" => name = Some(parse_quoted_str(val)?),
-            "summary" => summary = Some(parse_quoted_str(val)?),
-            "requires" => requires = parse_str_list(val)?,
-            "capabilities" => capabilities = parse_str_list(val)?,
-            "files" => files = parse_str_list(val)?,
+            "summary" => {
+                summary = Some(
+                    val.as_str()
+                        .ok_or_else(|| {
+                            format!("expected string for 'summary' in kits/{dir_name}/kit.toml")
+                        })?
+                        .to_string(),
+                );
+            }
+            "requires" => {
+                requires = val
+                    .as_array()
+                    .ok_or_else(|| {
+                        format!("expected list for 'requires' in kits/{dir_name}/kit.toml")
+                    })?
+                    .to_vec();
+            }
+            "capabilities" => {
+                capabilities = val
+                    .as_array()
+                    .ok_or_else(|| {
+                        format!("expected list for 'capabilities' in kits/{dir_name}/kit.toml")
+                    })?
+                    .to_vec();
+            }
+            "files" => {
+                files = val
+                    .as_array()
+                    .ok_or_else(|| {
+                        format!("expected list for 'files' in kits/{dir_name}/kit.toml")
+                    })?
+                    .to_vec();
+            }
             other => {
                 return Err(format!("unknown key '{other}' in kits/{dir_name}/kit.toml"));
             }
@@ -236,73 +235,6 @@ fn parse_kit_manifest(raw: &str, dir_name: &str) -> Result<KitManifestTuple, Str
         }
     }
     Ok((name, summary, requires, capabilities, files))
-}
-
-fn parse_quoted_str(val: &str) -> Result<String, String> {
-    let inner = val
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .ok_or_else(|| format!("expected quoted string, got: {val}"))?;
-    let mut out = String::new();
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            return Err(format!("unescaped quote in string: {val}"));
-        }
-        if c == '\\' {
-            let esc = chars
-                .next()
-                .ok_or_else(|| format!("unterminated escape in string: {val}"))?;
-            match esc {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                _ => return Err(format!("unsupported escape '\\{esc}' in string: {val}")),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    Ok(out)
-}
-
-fn parse_str_list(val: &str) -> Result<Vec<String>, String> {
-    let inner = val
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .ok_or_else(|| format!("expected array, got: {val}"))?
-        .trim();
-    if inner.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (idx, b) in inner.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match b {
-            b'\\' if in_quotes => escaped = true,
-            b'"' => in_quotes = !in_quotes,
-            b',' if !in_quotes => {
-                out.push(parse_quoted_str(inner[start..idx].trim())?);
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    if in_quotes {
-        return Err(format!("unterminated string in list: {val}"));
-    }
-    let tail = inner[start..].trim();
-    if !tail.is_empty() {
-        out.push(parse_quoted_str(tail)?);
-    }
-    Ok(out)
 }
 
 fn check_doc(path: &Path, label: &str) -> Result<(), String> {

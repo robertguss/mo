@@ -4,7 +4,6 @@ use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::process::ExitCode;
-use std::thread;
 
 use mo_base::{
     DiagBag, Diagnostic, Edit, Fix, Label, RenderFormat, SourceMap, Span, TerminalEncoding,
@@ -12,28 +11,9 @@ use mo_base::{
 };
 use mo_bytecode::load;
 use mo_cli::{Command, UNICODE16_METRICS, write_diagnostics, write_version};
-use mo_core::{check_program, parse_program, print_program};
 use mo_def::ErrorCode;
-use mo_def::limits::MO_SOURCE_STACK_SIZE;
 use mo_host::HostContext;
 use mo_vm::{Image, Limits, Outcome, Process};
-
-fn roundtrip_core(path: &str) -> bool {
-    let Ok(bytes) = fs::read(path) else {
-        return false;
-    };
-    let mut diags = DiagBag::new();
-    let Some(parsed) = parse_program(&bytes, &mut diags) else {
-        return false;
-    };
-    if diags.has_any() || !check_program(&parsed.arena, &parsed.value, &mut diags) {
-        return false;
-    }
-    let Ok(printed) = print_program(&parsed.arena, &parsed.value) else {
-        return false;
-    };
-    printed.as_bytes() == bytes.as_slice()
-}
 
 fn roundtrip_bytecode_text(path: &str) -> bool {
     let Ok(bytes) = fs::read(path) else {
@@ -185,20 +165,6 @@ fn convert_module_path(name: &str) -> bool {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
-    if args.len() == 3 && args[1] == "--roundtrip-core" {
-        let path = args[2].clone();
-        let ok = thread::Builder::new()
-            .stack_size(MO_SOURCE_STACK_SIZE as usize)
-            .spawn(move || roundtrip_core(&path))
-            .ok()
-            .and_then(|h| h.join().ok())
-            .unwrap_or(false);
-        return if ok {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(1)
-        };
-    }
     if args.len() == 3 && args[1] == "--roundtrip-bytecode" {
         return if roundtrip_bytecode_text(&args[2]) {
             ExitCode::SUCCESS

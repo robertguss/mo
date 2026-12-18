@@ -152,37 +152,14 @@ fn make_type(p: &mut Lowering<'_>, source_id: TypeId, args: &[TyId]) -> LowerRes
                     "Pid" => Ty::Pid(args[0]),
                     "Mailbox" => Ty::Mailbox(args[0]),
                     "Process.InboxItem" => Ty::InboxItem(args[0]),
-                    "Processes" => Ty::Cap(Cap::Processes),
-                    "MonitorRef" => Ty::Cap(Cap::MonitorRef),
-                    "ProcessId" => Ty::Cap(Cap::ProcessId),
-                    "HttpServer" => Ty::Cap(Cap::HttpServer),
-                    "HttpServer.Listener" => Ty::Cap(Cap::HttpListener),
-                    "HttpServer.Exchange" => Ty::Cap(Cap::HttpExchange),
-                    "HttpServer.BodyReader" => Ty::Cap(Cap::HttpBodyReader),
-                    "HttpServer.BodyWriter" => Ty::Cap(Cap::HttpBodyWriter),
-                    "HttpServer.SseStream" => Ty::Cap(Cap::HttpSseStream),
-                    "HttpServer.WebSocket" => Ty::Cap(Cap::HttpWebSocket),
                     "HttpServer.ServerError" => Ty::HttpServerError,
                     "HttpServer.WsMessage" => Ty::HttpWsMessage,
                     "Sqlite.Rows" => Ty::SqliteRows,
                     "SqliteError" => Ty::SqliteError,
-                    "Console" => Ty::Cap(Cap::Console),
-                    "Files" => Ty::Cap(Cap::Files),
-                    "ReadFiles" => Ty::Cap(Cap::ReadFiles),
-                    "Clock" => Ty::Cap(Cap::Clock),
-                    "Random" => Ty::Cap(Cap::Random),
-                    "Args" => Ty::Cap(Cap::Args),
-                    "Env" => Ty::Cap(Cap::Env),
-                    "Network" => Ty::Cap(Cap::Network),
-                    "Connection" => Ty::Cap(Cap::Connection),
-                    "Sqlite" => Ty::Cap(Cap::Sqlite),
-                    "Sqlite.Database" => Ty::Cap(Cap::Database),
-                    "Command" => Ty::Cap(Cap::Command),
-                    "SecureRandom" => Ty::Cap(Cap::SecureRandom),
-                    "Files.File" => Ty::Cap(Cap::File),
-                    "Command.Process" => Ty::Cap(Cap::Process),
                     other => {
-                        if let Some(spec) = StdlibTypeId::by_full_name(other) {
+                        if let Some(cap) = Cap::from_name(other).filter(|c| c.is_core_cap()) {
+                            Ty::Cap(cap)
+                        } else if let Some(spec) = StdlibTypeId::by_full_name(other) {
                             Ty::Stdlib(spec.id)
                         } else {
                             return p.refuse(

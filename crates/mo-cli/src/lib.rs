@@ -33,7 +33,9 @@ mod tests;
 
 pub use analysis::{Analysis, WorkspaceCache};
 pub use cli::{
-    Cli, CliParseError, Command, EmitKind, format_help, parse_cli, parse_cli_os, valid_install_name,
+    BenchOpts, Cli, CliParseError, Command, EmitKind, KitOpts, RewindOpts, SandboxOpts, ServeOpts,
+    StatechartOpts, TestOpts, UpgradeOpts, format_help, parse_cli, parse_cli_os,
+    valid_install_name,
 };
 pub use execute::{execute_cli, resolve_library_dir};
 pub use identity::{

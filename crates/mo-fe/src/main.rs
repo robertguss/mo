@@ -7,33 +7,29 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use mo_base::{
-    DiagBag, Diagnostic, DisplayMetrics, Label, NO_FILE, RenderFormat, SourceError, SourceMap,
-    Span, TerminalEncoding, render_diagnostic_default, render_totals_json, render_version_json,
+    DiagBag, Diagnostic, DisplayMetrics, NO_FILE, RenderFormat, SourceError, SourceMap, Span,
+    TerminalEncoding, render_diagnostic_default, render_totals_json, render_version_json,
 };
 use mo_bytecode::{
-    AnchorExpectation, BigIntSign, BytecodeFile, ConstantValue, FunctionKind, NO_INDEX, TypeKind,
-    disassemble as disassemble_bytecode, load as load_bytecode, write as write_bytecode,
+    BigIntSign, ConstantValue, TypeKind, disassemble as disassemble_bytecode,
+    load as load_bytecode, write as write_bytecode,
 };
-use mo_check::{
-    CheckStage, CheckedProgram, CheckedSpec, CheckedSpecKind, LibraryMode, LoadOptions, ModuleId,
-    run_stage,
+use mo_check::{CheckStage, CheckedProgram, LibraryMode, LoadOptions, run_stage};
+use mo_codegen::{
+    compile as compile_core, compile_verified_services as compile_core_verified_services,
 };
-use mo_codegen::{compile as compile_core, compile_services as compile_core_services};
 use mo_core::{
-    CoreDocument, CoreTextKind, check_program, check_program_services, detect_kind, parse_document,
-    parse_program, parse_run, print_document, print_program,
+    CoreDocument, CoreTextKind, check_program, detect_kind, parse_document, parse_program,
+    parse_run, print_document, print_program, verify_program_services,
 };
-use mo_def::limits::{
-    MO_CLI_ANCHOR_INSTRUCTIONS, MO_LIMIT_CORE_TEXT_SIZE, MO_LIMIT_DIAGNOSTICS, MO_LIMIT_FILE_SIZE,
-    MO_LIMIT_PATH_SIZE,
-};
+use mo_def::limits::{MO_LIMIT_CORE_TEXT_SIZE, MO_LIMIT_FILE_SIZE};
 use mo_def::{ErrorCode, MO_VERSION};
 use mo_heap::print::value_print;
 use mo_host::HostContext;
 use mo_lower::{lower_services, lower_test_services};
 use mo_prim::unicode16::{display_width_bytes, next_grapheme_bytes};
-use mo_syntax::{FormatOptions, format_module, parse_fragment, parse_module, read_header};
-use mo_vm::{Engine, Image, Limits, Outcome, Process, render_defect};
+use mo_syntax::{parse_fragment, parse_module, read_header};
+use mo_vm::{Engine, Image, Limits, Outcome, Process};
 
 const UNICODE16_METRICS: DisplayMetrics = DisplayMetrics {
     next_grapheme: next_grapheme_bytes,
@@ -58,13 +54,6 @@ enum ParseMode {
     Module,
     Fragment,
     Header,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FormatOutMode {
-    Default,
-    Stdout,
-    Check,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,27 +83,12 @@ fn print_usage(mut w: impl Write) -> io::Result<()> {
     )?;
     writeln!(
         w,
-        "  mo-fe codegen-core [--kind auto|program|run] [--disassemble] FILE.core [-o OUT.bc]"
-    )?;
-    writeln!(
-        w,
         "  mo-fe codegen-core-batch [--kind run|program|auto] [--out-dir DIR] [--] FILE..."
     )?;
-    writeln!(w, "  mo-fe roundtrip-bc [--check] FILE.bc")?;
-    writeln!(
-        w,
-        "  mo-fe parse [--fragment|--header] [--json] [FILE.mo|-]"
-    )?;
-    writeln!(w, "  mo-fe format [--stdout|--check] [--json] [FILE.mo|-]")?;
     writeln!(w, "  mo-fe parse-batch [--fragment|--header] [--] FILE...")?;
-    writeln!(w, "  mo-fe format-batch [--fragment] [--] FILE...")?;
     writeln!(
         w,
         "  mo-fe check [--stage=load|modules|signatures|full] [--emit=core|bytecode] [--emit-tests] [--library DIR|--lib DIR|--no-library] [--json] FILE.mo"
-    )?;
-    writeln!(
-        w,
-        "  mo-fe check-batch [--stage=load|modules|signatures|full] [--library DIR|--lib DIR|--no-library] [--] FILE..."
     )?;
     writeln!(
         w,
@@ -123,10 +97,6 @@ fn print_usage(mut w: impl Write) -> io::Result<()> {
     writeln!(
         w,
         "  mo-fe lower-batch [--tests] [--library DIR|--lib DIR|--no-library] [--] FILE..."
-    )?;
-    writeln!(
-        w,
-        "  mo-fe emit [--tests] [--library DIR|--lib DIR|--no-library] [--json] FILE.mo -o OUT.bc"
     )?;
     writeln!(w, "  mo-fe [--engine vm|jit] --core FILE.core")?;
     writeln!(w, "  mo-fe [--engine vm|jit] --core-test FILE.core TEST")
@@ -207,69 +177,6 @@ fn render_diags(
         }
     }
     Ok(())
-}
-
-fn render_sorted_diags(
-    diags: &mut DiagBag,
-    sources: &SourceMap,
-    format: RenderFormat,
-    format_dropped_style: bool,
-    mut err: impl Write,
-) -> io::Result<bool> {
-    diags.sort();
-    let mut shown = 0u64;
-    let mut dropped = u64::from(diags.dropped());
-    for diag in diags.items() {
-        if shown == MO_LIMIT_DIAGNOSTICS {
-            dropped += 1;
-            continue;
-        }
-        match render_diagnostic_default(
-            sources,
-            diag,
-            format,
-            TerminalEncoding::Utf8,
-            UNICODE16_METRICS,
-        ) {
-            Ok(rendered) => {
-                err.write_all(&rendered)?;
-                shown += 1;
-            }
-            Err(_) => {
-                dropped += 1;
-            }
-        }
-    }
-    if dropped != 0 && format == RenderFormat::Text {
-        if format_dropped_style {
-            writeln!(err, "mo: {dropped} diagnostics could not be shown")?;
-        } else {
-            writeln!(
-                err,
-                "{dropped} diagnostics omitted: diagnostic storage or output limit"
-            )?;
-        }
-    }
-    Ok(dropped != 0)
-}
-
-fn push_format_problem(diags: &mut DiagBag, file: u32, code: ErrorCode, path: &str, detail: &str) {
-    let limit = MO_LIMIT_PATH_SIZE as usize;
-    let mut message = String::with_capacity(detail.len() + 2 + path.len().min(limit) + 3);
-    message.push_str(detail);
-    message.push_str(": ");
-    if path.len() > limit {
-        let mut cut = limit;
-        while cut > 0 && !path.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        message.push_str(&path[..cut]);
-        message.push_str("...");
-    } else {
-        message.push_str(path);
-    }
-    let diag = Diagnostic::new(code, Span::new(file, 0, 0), message);
-    let _ = diags.push(diag);
 }
 
 fn resolve_check_kind(kind: CheckKind, bytes: &[u8]) -> CoreTextKind {
@@ -671,309 +578,6 @@ fn load_parse_source(
     }
 }
 
-fn run_parse(args: &[String], mut err: impl Write) -> u8 {
-    let mut mode = ParseMode::Module;
-    let mut seen_mode = false;
-    let mut format = RenderFormat::Text;
-    let mut path: Option<&str> = None;
-
-    for arg in args {
-        match arg.as_str() {
-            "--fragment" => {
-                if seen_mode && mode != ParseMode::Fragment {
-                    let _ = writeln!(err, "error: --fragment and --header are mutually exclusive");
-                    return 2;
-                }
-                mode = ParseMode::Fragment;
-                seen_mode = true;
-            }
-            "--header" => {
-                if seen_mode && mode != ParseMode::Header {
-                    let _ = writeln!(err, "error: --fragment and --header are mutually exclusive");
-                    return 2;
-                }
-                mode = ParseMode::Header;
-                seen_mode = true;
-            }
-            "--json" => format = RenderFormat::Json,
-            "--stdin" => {
-                if path.is_some() {
-                    let _ = writeln!(err, "error: unexpected extra argument {arg:?}");
-                    return 2;
-                }
-                path = Some("-");
-            }
-            "--help" | "-h" => {
-                let _ = print_usage(&mut err);
-                return 0;
-            }
-            a if a != "-" && a.starts_with('-') => {
-                let _ = writeln!(err, "error: unknown flag {a:?}");
-                return 2;
-            }
-            a => {
-                if path.is_some() {
-                    let _ = writeln!(err, "error: unexpected extra argument {a:?}");
-                    return 2;
-                }
-                path = Some(a);
-            }
-        }
-    }
-
-    let mut sources = SourceMap::new();
-    let mut diags = DiagBag::new();
-    let ok = if let Some(file) = load_parse_source(path, &mut sources, &mut diags) {
-        let parsed = match mode {
-            ParseMode::Module => parse_module(&sources, file, &mut diags).is_some(),
-            ParseMode::Fragment => parse_fragment(&sources, file, &mut diags).is_some(),
-            ParseMode::Header => read_header(&sources, file, &mut diags).is_some(),
-        };
-        parsed && !diags.has_any()
-    } else {
-        false
-    };
-
-    if ok {
-        return 0;
-    }
-    match render_sorted_diags(&mut diags, &sources, format, false, &mut err) {
-        Ok(_) => 1,
-        Err(_) => 2,
-    }
-}
-
-fn run_format(args: &[String], mut out: impl Write, mut err: impl Write) -> u8 {
-    let mut out_mode = FormatOutMode::Default;
-    let mut format = RenderFormat::Text;
-    let mut path: Option<&str> = None;
-
-    for arg in args {
-        match arg.as_str() {
-            "--stdout" => {
-                if out_mode == FormatOutMode::Check {
-                    let _ = writeln!(err, "error: --stdout and --check are mutually exclusive");
-                    return 2;
-                }
-                out_mode = FormatOutMode::Stdout;
-            }
-            "--check" => {
-                if out_mode == FormatOutMode::Stdout {
-                    let _ = writeln!(err, "error: --stdout and --check are mutually exclusive");
-                    return 2;
-                }
-                out_mode = FormatOutMode::Check;
-            }
-            "--json" => format = RenderFormat::Json,
-            "--stdin" => {
-                if path.is_some() {
-                    let _ = writeln!(err, "error: unexpected extra argument {arg:?}");
-                    return 2;
-                }
-                path = Some("-");
-            }
-            "--help" | "-h" => {
-                let _ = print_usage(&mut err);
-                return 0;
-            }
-            a if a != "-" && a.starts_with('-') => {
-                let _ = writeln!(err, "error: unknown flag {a:?}");
-                return 2;
-            }
-            a => {
-                if path.is_some() {
-                    let _ = writeln!(err, "error: unexpected extra argument {a:?}");
-                    return 2;
-                }
-                path = Some(a);
-            }
-        }
-    }
-
-    let stdin_mode = matches!(path, None | Some("-"));
-    let mut sources = SourceMap::new();
-    let mut diags = DiagBag::new();
-    let mut formatted_bytes: Option<Vec<u8>> = None;
-    let mut changed = false;
-
-    if stdin_mode {
-        match read_bounded(io::stdin().lock(), MO_LIMIT_FILE_SIZE) {
-            Err(_) => {
-                push_format_problem(
-                    &mut diags,
-                    NO_FILE,
-                    ErrorCode::ToolFormatIo,
-                    "<stdin>",
-                    "standard input could not be read for formatting",
-                );
-            }
-            Ok(bytes) if (bytes.len() as u64) > MO_LIMIT_FILE_SIZE => {
-                push_format_problem(
-                    &mut diags,
-                    NO_FILE,
-                    ErrorCode::FileTooBig,
-                    "<stdin>",
-                    "the source file could not be read for formatting",
-                );
-            }
-            Ok(bytes) => match sources.add_bytes(b"<stdin>".to_vec(), bytes) {
-                Err(err_kind) => {
-                    let code = if err_kind == SourceError::FileTooBig {
-                        ErrorCode::FileTooBig
-                    } else {
-                        ErrorCode::ToolFormatLimit
-                    };
-                    push_format_problem(
-                        &mut diags,
-                        NO_FILE,
-                        code,
-                        "<stdin>",
-                        "the source file could not be read for formatting",
-                    );
-                }
-                Ok(file) => {
-                    if let Some(module) = parse_module(&sources, file, &mut diags)
-                        && !diags.has_any()
-                    {
-                        match format_module(&module, FormatOptions::new(100, display_width_bytes)) {
-                            Ok(rendered) => {
-                                if let Some(src) = sources.get(file) {
-                                    changed = rendered.as_slice() != src.bytes();
-                                }
-                                formatted_bytes = Some(rendered);
-                            }
-                            Err(_) => {
-                                push_format_problem(
-                                    &mut diags,
-                                    file,
-                                    ErrorCode::ToolFormatLimit,
-                                    "<stdin>",
-                                    "source printing exceeds this build's memory, depth, output or line limit",
-                                );
-                            }
-                        }
-                    }
-                }
-            },
-        }
-    } else if let Some(p) = path {
-        if (p.len() as u64) > MO_LIMIT_PATH_SIZE {
-            push_format_problem(
-                &mut diags,
-                NO_FILE,
-                ErrorCode::PathTooLong,
-                p,
-                "the source path exceeds this build's limit",
-            );
-        } else {
-            let regular = fs::symlink_metadata(Path::new(p))
-                .map(|m| m.file_type().is_file())
-                .unwrap_or(false);
-            if !regular {
-                push_format_problem(
-                    &mut diags,
-                    NO_FILE,
-                    ErrorCode::ToolFormatIo,
-                    p,
-                    "format needs a readable regular file, not a symlink or special file",
-                );
-            } else {
-                match sources.add_file(Path::new(p)) {
-                    Err(src_err) => {
-                        let code = match src_err {
-                            SourceError::Unreadable(_) => ErrorCode::ToolFormatIo,
-                            SourceError::FileTooBig => ErrorCode::FileTooBig,
-                            SourceError::PathTooLong => ErrorCode::PathTooLong,
-                            SourceError::TooManyFiles | SourceError::ProgramTooBig => {
-                                ErrorCode::ToolFormatLimit
-                            }
-                        };
-                        push_format_problem(
-                            &mut diags,
-                            NO_FILE,
-                            code,
-                            p,
-                            "the source file could not be read for formatting",
-                        );
-                    }
-                    Ok(file) => {
-                        if let Some(module) = parse_module(&sources, file, &mut diags)
-                            && !diags.has_any()
-                        {
-                            match format_module(
-                                &module,
-                                FormatOptions::new(100, display_width_bytes),
-                            ) {
-                                Ok(rendered) => {
-                                    if let Some(src) = sources.get(file) {
-                                        changed = rendered.as_slice() != src.bytes();
-                                    }
-                                    formatted_bytes = Some(rendered);
-                                }
-                                Err(_) => {
-                                    push_format_problem(
-                                        &mut diags,
-                                        file,
-                                        ErrorCode::ToolFormatLimit,
-                                        p,
-                                        "source printing exceeds this build's memory, depth, output or line limit",
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut failed = diags.has_any();
-    if !failed && let Some(bytes) = formatted_bytes {
-        let effective = match out_mode {
-            FormatOutMode::Default if stdin_mode => FormatOutMode::Stdout,
-            other => other,
-        };
-        match effective {
-            FormatOutMode::Stdout => {
-                if out.write_all(&bytes).is_err() || out.flush().is_err() {
-                    failed = true;
-                    push_format_problem(
-                        &mut diags,
-                        if stdin_mode { 0 } else { NO_FILE },
-                        ErrorCode::ToolFormatIo,
-                        path.unwrap_or("<stdin>"),
-                        "formatted output could not be written",
-                    );
-                }
-            }
-            FormatOutMode::Check => {
-                if changed {
-                    return 1;
-                }
-            }
-            FormatOutMode::Default => {
-                if changed
-                    && let Some(p) = path
-                    && let Err(e) = fs::write(Path::new(p), &bytes)
-                {
-                    failed = true;
-                    let detail = format!("could not replace the formatted file ({e})");
-                    push_format_problem(&mut diags, 0, ErrorCode::ToolFormatIo, p, &detail);
-                }
-            }
-        }
-    }
-
-    if diags.has_any() {
-        let dropped = render_sorted_diags(&mut diags, &sources, format, true, &mut err);
-        if dropped.is_err() {
-            return 1;
-        }
-        return 1;
-    }
-    u8::from(failed)
-}
-
 fn run_parse_batch(args: &[String], mut out: impl Write, mut err: impl Write) -> u8 {
     let mut mode = ParseMode::Module;
     let mut files: Vec<&str> = Vec::new();
@@ -1021,296 +625,13 @@ fn run_parse_batch(args: &[String], mut out: impl Write, mut err: impl Write) ->
     if out.flush().is_err() { 8 } else { 0 }
 }
 
-fn run_format_batch(args: &[String], mut out: impl Write, mut err: impl Write) -> u8 {
-    let mut fragment = false;
-    let mut files: Vec<&str> = Vec::new();
-    let mut literal_only = false;
-    for arg in args {
-        let a = arg.as_str();
-        if !literal_only && a == "--" {
-            literal_only = true;
-        } else if !literal_only && a == "--fragment" {
-            fragment = true;
-        } else if !literal_only && a.starts_with('-') {
-            let _ = writeln!(err, "error: unknown flag {a:?}");
-            return 2;
-        } else {
-            files.push(a);
-        }
-    }
-
-    for path in files {
-        let mut sources = SourceMap::new();
-        let mut diags = DiagBag::new();
-        let formatted = if let Some(file) = load_parse_source(Some(path), &mut sources, &mut diags)
-        {
-            let parsed = if fragment {
-                parse_fragment(&sources, file, &mut diags)
-            } else {
-                parse_module(&sources, file, &mut diags)
-            };
-            if let Some(module) = parsed
-                && !diags.has_any()
-            {
-                match format_module(&module, FormatOptions::new(100, display_width_bytes)) {
-                    Ok(bytes) => Ok(bytes),
-                    Err(_) => Err(ErrorCode::ToolFormatLimit.number()),
-                }
-            } else {
-                Err(diags.items().first().map_or(0, |d| d.code.number()))
-            }
-        } else {
-            Err(diags.items().first().map_or(0, |d| d.code.number()))
-        };
-
-        match formatted {
-            Ok(bytes) => {
-                if writeln!(out, "R {}", bytes.len()).is_err() || out.write_all(&bytes).is_err() {
-                    return 8;
-                }
-            }
-            Err(code) => {
-                if writeln!(out, "E {code}").is_err() {
-                    return 8;
-                }
-            }
-        }
-    }
-    if out.flush().is_err() { 8 } else { 0 }
-}
-
-fn in_library(program: &CheckedProgram, module: ModuleId) -> bool {
-    module.index() != 0 && program.modules.module(module).library
-}
-
-fn program_has_anchors(program: &CheckedProgram) -> bool {
-    for spec in &program.specs {
-        if spec.kind == CheckedSpecKind::Anchor && !in_library(program, spec.module) {
-            return true;
-        }
-    }
-    for service in &program.services {
-        if in_library(program, service.module) {
-            continue;
-        }
-        for promise in &service.promises {
-            if !promise.anchors.is_empty() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn runtime_span(
-    file: &BytecodeFile,
-    sources: &SourceMap,
-    path_idx: u32,
-    start: u32,
-    end: u32,
-) -> Span {
-    if path_idx != NO_INDEX
-        && let Some(path_bytes) = file.files.get(path_idx as usize)
-    {
-        for i in 0..sources.len() {
-            if let Some(src) = sources.get(i)
-                && src.path_bytes() == path_bytes.as_slice()
-            {
-                return Span::new(i, start, end);
-            }
-        }
-    }
-    Span::new(NO_FILE, start, end)
-}
-
-fn service_anchor_function(
-    file: &BytecodeFile,
-    module_name: &str,
-    promise_number: u32,
-    anchor: &CheckedSpec,
-) -> Option<u32> {
-    let kind = if anchor.allows { "allows" } else { "forbids" };
-    let target = format!(
-        "{module_name}.service.promise.{promise_number}.{kind}.{}",
-        anchor.number
-    );
-    for (i, f) in file.functions.iter().enumerate() {
-        if file.string(f.name) == target {
-            return Some(i as u32);
-        }
-    }
-    None
-}
-
-fn push_anchor_error(
-    file: &BytecodeFile,
-    sources: &SourceMap,
-    function: Option<u32>,
-    message: &str,
-    detail: &str,
-    line: Option<Span>,
-    diags: &mut DiagBag,
-) -> bool {
-    let span = match function {
-        Some(idx) => {
-            let dbg = &file.debug[idx as usize];
-            runtime_span(file, sources, dbg.file, dbg.start, dbg.end)
-        }
-        None => Span::NONE,
-    };
-    let mut diag = Diagnostic::new(ErrorCode::ToolAnchor, span, message).with_primary_text(detail);
-    if let Some(line_span) = line {
-        diag = diag.with_secondary(Label::with_text(
-            line_span,
-            "this promise condition was false",
-        ));
-    }
-    diags.push(diag).unwrap_or(false)
-}
-
-fn check_one_anchor(
-    image: &Image,
-    sources: &SourceMap,
-    function: u32,
-    allows: bool,
-    service_promise: Option<&CheckedSpec>,
-    diags: &mut DiagBag,
-) -> bool {
-    let file = image.file();
-    let host = HostContext::stdio(Vec::new(), Vec::new());
-    let mut process = Process::new(image, Limits::default(), host);
-    match process.call_bounded(function, Vec::new(), MO_CLI_ANCHOR_INSTRUCTIONS) {
-        Outcome::Returned(val) => {
-            let answer = val.as_int();
-            if (answer <= 0) != allows {
-                let line = if answer > 0 {
-                    let idx = (answer - 1) as usize;
-                    Some(match service_promise {
-                        Some(spec) => spec.conditions[idx].text.span,
-                        None => {
-                            let subject = file.debug[function as usize].subject as usize;
-                            let failed = &file.debug[subject].lines[idx];
-                            runtime_span(file, sources, failed.file, failed.start, failed.end)
-                        }
-                    })
-                } else {
-                    None
-                };
-                let message = if allows {
-                    "an allows anchor was rejected"
-                } else {
-                    "a forbids anchor was accepted"
-                };
-                return push_anchor_error(
-                    file,
-                    sources,
-                    Some(function),
-                    message,
-                    "allows must satisfy the promise; forbids must fail it (reference 12.2)",
-                    line,
-                    diags,
-                );
-            }
-            true
-        }
-        Outcome::Stopped(defect) | Outcome::Failed(defect) => {
-            let report = render_defect(file, &defect);
-            push_anchor_error(
-                file,
-                sources,
-                Some(function),
-                "an anchor could not be checked",
-                &report,
-                None,
-                diags,
-            )
-        }
-    }
-}
-
-fn check_anchors_for_wire(
-    wire: &[u8],
-    sources: &SourceMap,
-    program: &CheckedProgram,
-    diags: &mut DiagBag,
-) {
-    let bc = match load_bytecode(wire) {
-        Ok(f) => f,
-        Err(err) => {
-            let _ = diags.push(
-                Diagnostic::new(
-                    ErrorCode::ToolPipeline,
-                    Span::NONE,
-                    "compiled bytecode could not be loaded",
-                )
-                .with_primary_text(err.reason),
-            );
-            return;
-        }
-    };
-    let image = match Image::init_bounded(bc, Limits::default(), MO_CLI_ANCHOR_INSTRUCTIONS) {
-        Ok(img) => img,
-        Err(boxed) => {
-            let (file, defect) = *boxed;
-            let report = render_defect(&file, &defect);
-            let _ = push_anchor_error(
-                &file,
-                sources,
-                None,
-                "an anchor could not be checked",
-                &report,
-                None,
-                diags,
-            );
-            return;
-        }
-    };
-
-    let file = image.file();
-    for (i, f) in file.functions.iter().enumerate() {
-        if f.kind == FunctionKind::Anchor {
-            let allows = file.debug[i].expectation == AnchorExpectation::Allows;
-            if !check_one_anchor(&image, sources, i as u32, allows, None, diags) {
-                return;
-            }
-        }
-    }
-    for service in &program.services {
-        for promise in &service.promises {
-            let module = promise.spec.module;
-            if in_library(program, module) {
-                continue;
-            }
-            let mod_name = &program.modules.module(module).name;
-            for anchor in &promise.anchors {
-                if let Some(fn_idx) =
-                    service_anchor_function(file, mod_name, promise.spec.number, anchor)
-                    && !check_one_anchor(
-                        &image,
-                        sources,
-                        fn_idx,
-                        anchor.allows,
-                        Some(&promise.spec),
-                        diags,
-                    )
-                {
-                    return;
-                }
-            }
-        }
-    }
-}
-
 fn compile_checked_program(
     checked: &CheckedProgram,
     sources: &SourceMap,
     tests_mode: bool,
     emit: EmitMode,
-    force_compile: bool,
-    run_anchors: bool,
     diags: &mut DiagBag,
-) -> Option<(Option<String>, Option<Vec<u8>>)> {
-    let anchors = run_anchors && program_has_anchors(checked);
+) -> Option<Option<String>> {
     let lowered = if tests_mode {
         lower_test_services(checked, Some(sources), diags)
     } else {
@@ -1319,27 +640,22 @@ fn compile_checked_program(
     if diags.has_any() {
         return None;
     }
-    if !check_program_services(
+    let verified = verify_program_services(
         &lowered.arena,
         &lowered.program,
         Some(&lowered.services),
         diags,
-    ) || diags.has_any()
-    {
+    )?;
+    if diags.has_any() {
         return None;
     }
 
-    if !force_compile && emit == EmitMode::None && !anchors {
-        return Some((None, None));
+    if emit == EmitMode::None {
+        return Some(None);
     }
 
-    let wire = if anchors || force_compile || emit == EmitMode::Bytecode {
-        let bytes = compile_core_services(
-            &lowered.arena,
-            &lowered.program,
-            Some(&lowered.services),
-            diags,
-        )?;
+    let wire = if emit == EmitMode::Bytecode {
+        let bytes = compile_core_verified_services(verified, diags)?;
         if diags.has_any() {
             return None;
         }
@@ -1347,13 +663,6 @@ fn compile_checked_program(
     } else {
         None
     };
-
-    if anchors && let Some(bytes) = wire.as_deref() {
-        check_anchors_for_wire(bytes, sources, checked, diags);
-        if diags.has_any() {
-            return None;
-        }
-    }
 
     let printed = match emit {
         EmitMode::None => None,
@@ -1387,93 +696,7 @@ fn compile_checked_program(
         }
     };
 
-    Some((printed, wire))
-}
-
-fn names_a_source(path: &Path, sources: &SourceMap) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(out_meta) = fs::metadata(path) else {
-            return false;
-        };
-        for i in 0..sources.len() {
-            let Some(src) = sources.get(i) else {
-                continue;
-            };
-            let src_path = src.path_lossy();
-            if let Ok(in_meta) = fs::metadata(src_path.as_ref())
-                && out_meta.dev() == in_meta.dev()
-                && out_meta.ino() == in_meta.ino()
-            {
-                return true;
-            }
-        }
-        false
-    }
-    #[cfg(not(unix))]
-    {
-        let Ok(out_canon) = fs::canonicalize(path) else {
-            return false;
-        };
-        for i in 0..sources.len() {
-            let Some(src) = sources.get(i) else {
-                continue;
-            };
-            let src_path = src.path_lossy();
-            if let Ok(in_canon) = fs::canonicalize(src_path.as_ref())
-                && out_canon == in_canon
-            {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-fn write_bytecode_file(path_str: &str, sources: &SourceMap, wire: &[u8], diags: &mut DiagBag) {
-    let path = Path::new(path_str);
-    if names_a_source(path, sources) {
-        let _ = diags.push(
-            Diagnostic::new(
-                ErrorCode::ToolPipeline,
-                Span::NONE,
-                "bytecode can't replace a source file",
-            )
-            .with_primary_text(path_str),
-        );
-        return;
-    }
-    let mut file = match File::create(path) {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = diags.push(
-                Diagnostic::new(
-                    ErrorCode::ToolPipeline,
-                    Span::NONE,
-                    "bytecode could not be written to the file",
-                )
-                .with_primary_text(e.to_string()),
-            );
-            return;
-        }
-    };
-    let is_regular = file.metadata().is_ok_and(|m| m.is_file());
-    let write_res = file.write_all(wire).and_then(|()| file.flush());
-    drop(file);
-    if let Err(e) = write_res {
-        if is_regular {
-            let _ = fs::remove_file(path);
-        }
-        let _ = diags.push(
-            Diagnostic::new(
-                ErrorCode::ToolPipeline,
-                Span::NONE,
-                "bytecode could not be written to the file",
-            )
-            .with_primary_text(e.to_string()),
-        );
-    }
+    Some(printed)
 }
 
 fn emit_check_diagnostics(
@@ -1683,13 +906,11 @@ fn run_check_stage(args: &[String], mut out: impl Write, mut err: impl Write) ->
     if stage == CheckStage::Full
         && result.ok()
         && let Some(checked) = result.program.as_ref()
-        && let Some((printed, _)) = compile_checked_program(
+        && let Some(printed) = compile_checked_program(
             checked,
             &result.sources,
             emit_tests,
             emit,
-            false,
-            true,
             &mut result.diags,
         )
     {
@@ -1716,98 +937,6 @@ fn run_check_stage(args: &[String], mut out: impl Write, mut err: impl Write) ->
         out,
         err,
     )
-}
-
-fn run_check_stage_batch(args: &[String], mut out: impl Write, mut err: impl Write) -> u8 {
-    let mut stage = CheckStage::Full;
-    let mut library = LibraryMode::default_embedded();
-    let mut files: Vec<&str> = Vec::new();
-    let mut literal_only = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if !literal_only && arg == "--" {
-            literal_only = true;
-        } else if !literal_only && arg == "--no-library" {
-            library = LibraryMode::None;
-        } else if !literal_only && (arg == "--library" || arg == "--lib") {
-            i += 1;
-            let Some(val) = args.get(i) else {
-                let _ = writeln!(err, "error: {arg} requires an argument");
-                return 2;
-            };
-            library = LibraryMode::Directory(PathBuf::from(val));
-        } else if !literal_only
-            && let Some(val) = arg
-                .strip_prefix("--library=")
-                .or_else(|| arg.strip_prefix("--lib="))
-        {
-            library = LibraryMode::Directory(PathBuf::from(val));
-        } else if !literal_only && arg == "--stage" {
-            i += 1;
-            let Some(val) = args.get(i) else {
-                let _ = writeln!(err, "error: --stage requires an argument");
-                return 2;
-            };
-            let Some(parsed) = CheckStage::parse(val) else {
-                let _ = writeln!(
-                    err,
-                    "error: invalid --stage {val:?}: expected load, modules, signatures, or full"
-                );
-                return 2;
-            };
-            stage = parsed;
-        } else if !literal_only && let Some(val) = arg.strip_prefix("--stage=") {
-            let Some(parsed) = CheckStage::parse(val) else {
-                let _ = writeln!(
-                    err,
-                    "error: invalid --stage {val:?}: expected load, modules, signatures, or full"
-                );
-                return 2;
-            };
-            stage = parsed;
-        } else if !literal_only && arg.starts_with('-') {
-            let _ = writeln!(err, "error: unknown flag {arg:?}");
-            return 2;
-        } else {
-            files.push(arg);
-        }
-        i += 1;
-    }
-
-    let options = LoadOptions {
-        library,
-        ..LoadOptions::default()
-    };
-    for path in files {
-        let mut result = run_stage(path, &options, stage);
-        if stage == CheckStage::Full
-            && result.ok()
-            && let Some(checked) = result.program.as_ref()
-        {
-            let _ = compile_checked_program(
-                checked,
-                &result.sources,
-                false,
-                EmitMode::None,
-                false,
-                true,
-                &mut result.diags,
-            );
-        }
-        if result.ok() {
-            if writeln!(out, "0").is_err() {
-                return 8;
-            }
-        } else {
-            result.diags.sort();
-            let code = result.diags.items().first().map_or(0, |d| d.code.number());
-            if writeln!(out, "1 {} E{:04}", result.diags.len(), code).is_err() {
-                return 8;
-            }
-        }
-    }
-    if out.flush().is_err() { 8 } else { 0 }
 }
 
 fn run_lower(args: &[String], mut out: impl Write, mut err: impl Write) -> u8 {
@@ -1864,13 +993,11 @@ fn run_lower(args: &[String], mut out: impl Write, mut err: impl Write) -> u8 {
     let mut emitted = None;
     if result.ok()
         && let Some(checked) = result.program.as_ref()
-        && let Some((printed, _)) = compile_checked_program(
+        && let Some(printed) = compile_checked_program(
             checked,
             &result.sources,
             tests_mode,
             EmitMode::Core,
-            false,
-            false,
             &mut result.diags,
         )
     {
@@ -1947,11 +1074,9 @@ fn run_lower_batch(args: &[String], mut out: impl Write, mut err: impl Write) ->
                 &result.sources,
                 tests_mode,
                 EmitMode::Core,
-                false,
-                false,
                 &mut result.diags,
             )
-            .and_then(|(printed, _)| printed)
+            .flatten()
         } else {
             None
         };
@@ -1973,219 +1098,6 @@ fn run_lower_batch(args: &[String], mut out: impl Write, mut err: impl Write) ->
         }
     }
     if out.flush().is_err() { 8 } else { 0 }
-}
-
-fn run_emit(args: &[String], mut out: impl Write, mut err: impl Write) -> u8 {
-    let mut tests_mode = false;
-    let mut library = LibraryMode::default_embedded();
-    let mut format = RenderFormat::Text;
-    let mut path: Option<&str> = None;
-    let mut output_path: Option<&str> = None;
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if arg == "--tests" {
-            tests_mode = true;
-        } else if arg == "--json" {
-            format = RenderFormat::Json;
-        } else if arg == "--no-library" {
-            library = LibraryMode::None;
-        } else if arg == "-o" || arg == "--output" {
-            i += 1;
-            let Some(val) = args.get(i) else {
-                let _ = writeln!(err, "error: {arg} requires an output path");
-                return 2;
-            };
-            output_path = Some(val.as_str());
-        } else if let Some(val) = arg.strip_prefix("--output=") {
-            output_path = Some(val);
-        } else if arg == "--library" || arg == "--lib" {
-            i += 1;
-            let Some(val) = args.get(i) else {
-                let _ = writeln!(err, "error: {arg} requires an argument");
-                return 2;
-            };
-            library = LibraryMode::Directory(PathBuf::from(val));
-        } else if let Some(val) = arg
-            .strip_prefix("--library=")
-            .or_else(|| arg.strip_prefix("--lib="))
-        {
-            library = LibraryMode::Directory(PathBuf::from(val));
-        } else if arg == "--help" || arg == "-h" {
-            let _ = print_usage(&mut err);
-            return 0;
-        } else if arg.starts_with('-') {
-            let _ = writeln!(err, "error: unknown flag {arg:?}");
-            return 2;
-        } else if path.is_some() {
-            let _ = writeln!(err, "error: unexpected extra argument {arg:?}");
-            return 2;
-        } else {
-            path = Some(arg);
-        }
-        i += 1;
-    }
-
-    let Some(entry) = path else {
-        let _ = writeln!(err, "error: emit requires a FILE.mo argument");
-        return 2;
-    };
-    let Some(out_target) = output_path else {
-        let _ = writeln!(err, "error: emit requires -o OUT.bc");
-        return 2;
-    };
-
-    let options = LoadOptions {
-        library,
-        ..LoadOptions::default()
-    };
-    let mut result = run_stage(entry, &options, CheckStage::Full);
-    let mut wire = None;
-    if result.ok()
-        && let Some(checked) = result.program.as_ref()
-    {
-        let has_entry_service = !checked.services.is_empty();
-        if !tests_mode && !has_entry_service && checked.entry.function.is_none() {
-            let span = checked.modules.module(ModuleId(0)).syntax.span;
-            let _ = result.diags.push(
-                Diagnostic::new(
-                    ErrorCode::MainContract,
-                    span,
-                    "the entry module has no main function",
-                )
-                .with_primary_text("the entry module has no main function")
-                .with_reason("main declares the program's entry (reference 11.2)."),
-            );
-        } else if let Some((_, bytes)) = compile_checked_program(
-            checked,
-            &result.sources,
-            tests_mode,
-            EmitMode::None,
-            true,
-            true,
-            &mut result.diags,
-        ) {
-            wire = bytes;
-        }
-    }
-
-    if let Some(bytes) = wire
-        && !result.diags.has_any()
-    {
-        if out_target == "-" {
-            if out.write_all(&bytes).is_err() || out.flush().is_err() {
-                let _ = writeln!(err, "mo: compiled output could not be written");
-                return 1;
-            }
-            return 0;
-        }
-        write_bytecode_file(out_target, &result.sources, &bytes, &mut result.diags);
-    }
-
-    emit_check_diagnostics("emit", &result.sources, &mut result.diags, format, out, err)
-}
-
-fn run_codegen_core(args: &[String], mut out: impl Write, mut err: impl Write) -> u8 {
-    let mut kind = CheckKind::Auto;
-    let mut disasm = false;
-    let mut output_path: Option<&str> = None;
-    let mut path: Option<&str> = None;
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if arg == "--disassemble" {
-            disasm = true;
-        } else if arg == "-o" || arg == "--output" {
-            i += 1;
-            let Some(val) = args.get(i) else {
-                let _ = writeln!(err, "error: {arg} requires an argument");
-                return 2;
-            };
-            output_path = Some(val.as_str());
-        } else if arg == "--kind" {
-            i += 1;
-            let Some(val) = args.get(i) else {
-                let _ = writeln!(err, "error: --kind requires an argument");
-                return 2;
-            };
-            match parse_check_kind(val) {
-                Ok(k) => kind = k,
-                Err(msg) => {
-                    let _ = writeln!(err, "error: {msg}");
-                    return 2;
-                }
-            }
-        } else if let Some(val) = arg.strip_prefix("--kind=") {
-            match parse_check_kind(val) {
-                Ok(k) => kind = k,
-                Err(msg) => {
-                    let _ = writeln!(err, "error: {msg}");
-                    return 2;
-                }
-            }
-        } else if arg != "-" && arg.starts_with('-') {
-            let _ = writeln!(err, "error: unknown flag {arg:?}");
-            return 2;
-        } else if path.is_some() {
-            let _ = writeln!(err, "error: unexpected extra argument {arg:?}");
-            return 2;
-        } else {
-            path = Some(arg);
-        }
-        i += 1;
-    }
-
-    let (label, bytes) = match read_core_input(path) {
-        Ok(res) => res,
-        Err(e) => {
-            let _ = writeln!(err, "error: cannot read {}: {e}", path.unwrap_or("<stdin>"));
-            return 2;
-        }
-    };
-    let target_kind = resolve_check_kind(kind, &bytes);
-    let mut diags = DiagBag::new();
-    let parsed = match target_kind {
-        CoreTextKind::Run => parse_run(&bytes, &mut diags).map(|r| (r.arena, r.value.program)),
-        _ => parse_program(&bytes, &mut diags).map(|p| (p.arena, p.value)),
-    };
-    let Some((arena, program)) = parsed else {
-        let mut sources = SourceMap::new();
-        let patch = sources
-            .add_bytes(label.into_bytes(), bytes.clone())
-            .ok()
-            .map(|id| (id, bytes.len()));
-        let _ = render_diags(&diags, &sources, patch, RenderFormat::Text, &mut err);
-        return 1;
-    };
-    let mut cdiags = DiagBag::new();
-    let Some(wire) = compile_core(&arena, &program, &mut cdiags) else {
-        let empty = SourceMap::new();
-        let _ = render_diags(&cdiags, &empty, None, RenderFormat::Text, &mut err);
-        return 1;
-    };
-    if disasm {
-        match disassemble_bytecode(&wire) {
-            Ok(text) => {
-                if out.write_all(text.as_bytes()).is_err() || out.flush().is_err() {
-                    return 2;
-                }
-            }
-            Err(e) => {
-                let _ = writeln!(err, "error: disassemble failed: {e}");
-                return 1;
-            }
-        }
-    } else if let Some(dest) = output_path {
-        if dest == "-" {
-            if out.write_all(&wire).is_err() || out.flush().is_err() {
-                return 2;
-            }
-        } else if let Err(e) = fs::write(dest, &wire) {
-            let _ = writeln!(err, "error: cannot write {dest}: {e}");
-            return 1;
-        }
-    }
-    0
 }
 
 fn run_codegen_core_batch(args: &[String], mut out: impl Write, mut err: impl Write) -> u8 {
@@ -2338,83 +1250,6 @@ fn run_codegen_core_batch(args: &[String], mut out: impl Write, mut err: impl Wr
         }
     }
     if out.flush().is_err() { 8 } else { 0 }
-}
-
-fn run_roundtrip_bc(args: &[String], mut out: impl Write, mut err: impl Write) -> u8 {
-    let mut check_only = false;
-    let mut paths: Vec<&str> = Vec::new();
-    let mut literal_only = false;
-    for arg in args {
-        match arg.as_str() {
-            "--" if !literal_only => literal_only = true,
-            "--check" if !literal_only => check_only = true,
-            a if !literal_only && a.starts_with('-') => {
-                let _ = writeln!(err, "error: unknown flag {a:?}");
-                return 2;
-            }
-            a => paths.push(a),
-        }
-    }
-    if paths.is_empty() {
-        let _ = writeln!(
-            err,
-            "error: roundtrip-bc requires at least one FILE.bc argument"
-        );
-        return 2;
-    }
-    if !check_only && paths.len() > 1 {
-        let _ = writeln!(
-            err,
-            "error: roundtrip-bc without --check accepts only one FILE.bc"
-        );
-        return 2;
-    }
-    for file_path in paths {
-        let raw = match fs::read(file_path) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = writeln!(err, "error: cannot read {file_path}: {e}");
-                return 1;
-            }
-        };
-        let decoded = match load_bytecode(&raw) {
-            Ok(f) => f,
-            Err(e) => {
-                let _ = writeln!(err, "error: {file_path}: bytecode load failed: {e}");
-                return 1;
-            }
-        };
-        let rewritten = match write_bytecode(&decoded) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = writeln!(err, "error: {file_path}: bytecode write failed: {e}");
-                return 1;
-            }
-        };
-        if raw != rewritten {
-            let _ = writeln!(
-                err,
-                "error: {file_path}: bytecode round-trip mismatch (in {} bytes, out {} bytes)",
-                raw.len(),
-                rewritten.len()
-            );
-            return 1;
-        }
-        if !check_only {
-            match disassemble_bytecode(&rewritten) {
-                Ok(text) => {
-                    if out.write_all(text.as_bytes()).is_err() || out.flush().is_err() {
-                        return 2;
-                    }
-                }
-                Err(e) => {
-                    let _ = writeln!(err, "error: {file_path}: disassemble failed: {e}");
-                    return 1;
-                }
-            }
-        }
-    }
-    0
 }
 
 fn run_core_exec(
@@ -2596,18 +1431,11 @@ fn dispatch(args: &[String], out: impl Write, mut err: impl Write) -> u8 {
         "core-print" => run_core_print(rest, out, err),
         "core-check-batch" => run_core_check_batch(rest, out, err),
         "core-print-batch" => run_core_print_batch(rest, out, err),
-        "codegen-core" => run_codegen_core(rest, out, err),
         "codegen-core-batch" => run_codegen_core_batch(rest, out, err),
-        "roundtrip-bc" => run_roundtrip_bc(rest, out, err),
-        "parse" => run_parse(rest, err),
-        "format" => run_format(rest, out, err),
         "parse-batch" => run_parse_batch(rest, out, err),
-        "format-batch" => run_format_batch(rest, out, err),
         "check" | "check-stage" => run_check_stage(rest, out, err),
-        "check-batch" | "check-stage-batch" => run_check_stage_batch(rest, out, err),
         "lower" => run_lower(rest, out, err),
         "lower-batch" => run_lower_batch(rest, out, err),
-        "emit" => run_emit(rest, out, err),
         "--help" | "-h" | "help" => {
             let _ = print_usage(out);
             0
@@ -2737,63 +1565,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_parse_and_format_on_examples_and_errors() {
-        let greet = repo_root().join("examples/greet.mo");
-        let greet_str = greet.to_str().unwrap().to_string();
-        let raw = std::fs::read(&greet).unwrap();
-
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = dispatch(
-            &["parse".to_string(), greet_str.clone()],
-            &mut out,
-            &mut err,
-        );
-        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
-        assert!(out.is_empty() && err.is_empty());
-
-        let code = dispatch(
-            &[
-                "parse".to_string(),
-                "--header".to_string(),
-                greet_str.clone(),
-            ],
-            &mut out,
-            &mut err,
-        );
-        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
-
-        let code = dispatch(
-            &[
-                "format".to_string(),
-                "--stdout".to_string(),
-                greet_str.clone(),
-            ],
-            &mut out,
-            &mut err,
-        );
-        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
-        assert_eq!(out, raw);
-
-        out.clear();
-        let code = dispatch(
-            &["format".to_string(), "--check".to_string(), greet_str],
-            &mut out,
-            &mut err,
-        );
-        assert_eq!(code, 0);
-
-        let missing = "tests/errors/e1402/nowhere.mo".to_string();
-        let expected_e1402 =
-            std::fs::read(repo_root().join("tests/errors/e1402/expected")).unwrap();
-        err.clear();
-        let code = dispatch(&["format".to_string(), missing], &mut out, &mut err);
-        assert_eq!(code, 1);
-        assert_eq!(err, expected_e1402);
-    }
-
-    #[test]
-    fn cli_check_stages_and_batch_parity() {
+    fn cli_check_stages_and_json_errors() {
         let greet = repo_root().join("examples/greet.mo");
         let greet_str = greet.to_str().unwrap().to_string();
         let mut out = Vec::new();
@@ -2822,22 +1594,6 @@ mod tests {
 
         let e0084 = repo_root().join("tests/errors/e0084/main.mo");
         let e0084_str = e0084.to_str().unwrap().to_string();
-        out.clear();
-        err.clear();
-        let code = dispatch(
-            &[
-                "check-batch".to_string(),
-                "--stage=signatures".to_string(),
-                greet_str,
-                e0084_str.clone(),
-            ],
-            &mut out,
-            &mut err,
-        );
-        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
-        let lines: Vec<&str> = std::str::from_utf8(&out).unwrap().lines().collect();
-        assert_eq!(lines, vec!["0", "1 1 E0084"]);
-
         out.clear();
         err.clear();
         let code = dispatch(
@@ -2923,7 +1679,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_emit_bytecode_disasm_and_anchor_errors_exact_parity() {
+    fn cli_emit_bytecode_disasm() {
         let greet = repo_root().join("examples/greet.mo");
         let greet_str = greet.to_str().unwrap().to_string();
         let mut out = Vec::new();
@@ -2933,56 +1689,16 @@ mod tests {
             &[
                 "check".to_string(),
                 "--emit=bytecode".to_string(),
-                greet_str.clone(),
+                greet_str,
             ],
             &mut out,
             &mut err,
         );
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
         assert!(err.is_empty());
-        let dis = String::from_utf8(out.clone()).unwrap();
+        let dis = String::from_utf8(out).unwrap();
         assert!(dis.starts_with("bytecode 0.5 indexed\n"), "got: {dis}");
         assert!(dis.contains("Greet.main.entry"), "got: {dis}");
-
-        out.clear();
-        err.clear();
-        let code = dispatch(
-            &[
-                "emit".to_string(),
-                greet_str,
-                "-o".to_string(),
-                "-".to_string(),
-            ],
-            &mut out,
-            &mut err,
-        );
-        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
-        assert!(err.is_empty());
-        assert!(out.starts_with(b"MOBC"));
-        let decoded = load_bytecode(&out).expect("emitted bytecode must verify");
-        let rewritten = write_bytecode(&decoded).expect("roundtrip write");
-        assert_eq!(out, rewritten);
-
-        let root_prefix = format!("{}/", repo_root().display());
-        for case in ["e1405", "e1405-forbids"] {
-            let abs_path = repo_root()
-                .join(format!("tests/errors/{case}/main.mo"))
-                .to_str()
-                .unwrap()
-                .to_string();
-            let expected =
-                std::fs::read_to_string(repo_root().join(format!("tests/errors/{case}/expected")))
-                    .unwrap();
-            out.clear();
-            err.clear();
-            let code = dispatch(&["check".to_string(), abs_path], &mut out, &mut err);
-            assert_eq!(code, 1, "case {case}");
-            assert!(out.is_empty(), "case {case} unexpected stdout");
-            let normalized = String::from_utf8(err.clone())
-                .unwrap()
-                .replace(&root_prefix, "");
-            assert_eq!(normalized, expected, "case {case} mismatch");
-        }
     }
 
     #[test]

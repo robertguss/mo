@@ -4,8 +4,8 @@ use std::rc::Rc;
 use mo_base::{DiagBag, SourceMap};
 use mo_bytecode::{BytecodeFile, CaseShape};
 use mo_check::{CheckedProgram, ServiceReply, check_statechart_view_entry};
-use mo_codegen::compile_services;
-use mo_core::check_program_services;
+use mo_codegen::compile_verified_services;
+use mo_core::verify_program_services;
 use mo_def::limits::{
     MO_LIMIT_SERVICE_WORK, MO_LIMIT_STATECHART_MAX_DEPTH, MO_LIMIT_STATECHART_MAX_STATES,
 };
@@ -282,13 +282,15 @@ fn compile_actor_image(
         ));
     }
     let svcs = (!lowered.services.items.is_empty()).then_some(&lowered.services);
-    if !check_program_services(&lowered.arena, &lowered.program, svcs, &mut diags) {
+    let Some(verified) =
+        verify_program_services(&lowered.arena, &lowered.program, svcs, &mut diags)
+    else {
         return Err(format_diags_summary(
             &diags,
             "lowered Core check failed for statechart",
         ));
-    }
-    let Some(wire) = compile_services(&lowered.arena, &lowered.program, svcs, &mut diags) else {
+    };
+    let Some(wire) = compile_verified_services(verified, &mut diags) else {
         return Err(format_diags_summary(
             &diags,
             "bytecode compilation failed for statechart",

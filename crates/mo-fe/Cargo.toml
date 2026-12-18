@@ -17,7 +17,7 @@ mo-base.workspace = true
 mo-bytecode.workspace = true
 mo-check.workspace = true
 mo-codegen.workspace = true
-mo-core.workspace = true
+mo-core = { workspace = true, features = ["codec-parse"] }
 mo-def.workspace = true
 mo-heap.workspace = true
 mo-host.workspace = true

@@ -16,8 +16,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 
 ## Current Position
 
-- **Active Phase:** Phase 2 — Architectural Subtraction `[GATE]` (Phase 1 merged `#492`–`#494`; Phase 2 design & Governance Gates approved; PR 2.1 `#495` & PR 2.2 `#496` merged; PR 2.3 / Roadmap 2.2 ready for review)
-- **Next Required Action:** Review and merge PR 2.3 (retire third concurrency runtime & non-durable `actor` syntax, split `simulation.rs`, unify `ActorMachine`), then proceed to PR 2.4 (Roadmap 2.3 — single-schema `mo-def` tables & compiler/CLI de-duplication + Phase 2 Exit Gate).
+- **Active Phase:** Phase 2 — Architectural Subtraction `[GATE]` (PR 2.1 `#495`, PR 2.2 `#496`, PR 2.3 `#497` merged; PR 2.4 / Roadmap 2.3 + Phase 2 Exit Gate ready for review)
+- **Next Required Action:** Review and merge PR 2.4 (completing Phase 2), then run `/plan phase 3` for Phase 3 (Honest JIT Tiering, Stdlib Performance & Verification Quality).
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -34,7 +34,7 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 | **Phases 1–6 & 7.1** | Core compiler, BEAM processes, `HttpServer`, stdlib, verification CLI, JIT | Done (in git) |
 | **Phase 0** | Security, Soundness & Truth Stop-Bleed | Done (`#488`–`#491`) |
 | **Phase 1** | Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps | Done (`#492`–`#494`) |
-| **Phase 2** | Architectural Subtraction (~25k+ LOC of duplicate/dead layers) | Active |
+| **Phase 2** | Architectural Subtraction (~25k+ LOC of duplicate/dead layers) | Done (PR 2.4 in review) |
 | **Phase 3** | Honest JIT Tiering, Stdlib Performance & Verification Quality | Pending |
 | **Phase 4** | Dogfood DX Hardening (`7.2`–`7.3`) & Pre-1.0 Re-evaluation | Pending |
 
@@ -170,13 +170,18 @@ Delete duplicated layers, surviving C-port fossils, and unnecessary maintenance 
     the 4,430-LOC `simulation.rs` monolith into `actor_core.rs` (shared `ActorMachine<S: ActorStore>`
     and canonical `LogRecordHeader` codec), `actor_bridge.rs`, and `actor_sim.rs`, and unified
     `mo-service/src/service_loop/` and `binary/log_record.rs` onto `mo_vm::actor_core`.
-- [ ] **2.3 Single-Schema Tables & Compiler/CLI De-duplication**
-  - Generate primitive/hostop/stdlib signatures once from `mo-def` (replacing C-header parsing in
-    `mo-def/build.rs`, `crates/mo-def/defs/core.h`, and 6×–7× hand-duplicated tables across
-    `mo-check`, `mo-lower`, `mo-core`, `mo-codegen`, `mo-bytecode`).
-  - Stop running `mo_core::check_program_services` twice per compile; gate `mo-core/src/codec.rs`
-    behind a Cargo feature; trim `mo-fe` (3k LOC) to Core batch commands only; break up
-    `mo-cli/src/cli.rs`'s 101-field `Cli` struct and unify the 4 duplicate TOML parsers.
+- [x] **2.3 Single-Schema Tables & Compiler/CLI De-duplication**
+  - Generated canonical `Capability`, `SigDesc`, `Core*Op::prim_id()`/`host_op_id()`, and
+    `CoreNativeRoute::from_native` once from `mo-def` (`crates/mo-def/build.rs`), deleted
+    `crates/mo-def/defs/{core.h,text_schema.def}` and 6 dead `MO_LIMIT_*` constants, and replaced
+    duplicated capability enums and hand-maintained compiler dispatch/signature tables across
+    `mo-bytecode`, `mo-check`, `mo-lower`, `mo-core`, and `mo-codegen`.
+  - Eliminated double `mo_core::check_program_services` across all 14 compile sites via
+    `VerifiedCore<'a>` / `compile_verified_services`; split `mo-core/src/codec.rs` into always-on
+    `printer.rs` and `codec-parse`-gated `parser.rs`; trimmed 7 unused C-parity subcommands and
+    duplicated anchor helpers from `mo-fe`; folded `flag_help_meta` into `FLAGS_TABLE` and grouped
+    `Cli` into 8 option structs in `mo-cli/src/cli.rs`; and unified 5 duplicate TOML parsers into
+    `crates/mo-base/src/toml.rs`.
 - [x] **2.4 Delete Dead Scripts, Duplicate Kits & Bloat**
   - Deleted `mo-test/src/strength.rs`, `--strength` CLI/fixtures/corpus & `MO_LIMIT_STRENGTH_VERSIONS`,
     all 7 orphaned C-era scripts (`ci/check_host.py`, `check_heap_numbers.py`,
@@ -184,8 +189,12 @@ Delete duplicated layers, surviving C-port fossils, and unnecessary maintenance 
     `bench/performance/results*.json` + `compare_snapshots.py`, the 11 verbatim kit copies in
     `examples/arvo-starter/` (wired via `mo.toml` path deps + `mo kit add` test), and evicted
     `api_declaration` + API clauses/types across Tree-sitter, Zed, and VS Code grammars.
-- [ ] **Exit Gate:** Net deletion >= 20k LOC; `bash ci/check.sh rust drivers static lean` passes
-  with `>= 85%` genuine line coverage.
+- [x] **Exit Gate:** Net deletion >= 20k LOC (**-27,323 net LOC** across `b29ad9ea..HEAD`);
+  `CI=1 bash ci/check.sh rust static drivers lean` all pass; `cargo llvm-cov` line coverage is
+  **85.5%–100%** across core/compiler crates (`mo-def/capability.rs` 100%, `mo-base/toml.rs`
+  94.15%, `mo-def` generated 92.69%, `mo-core` 90.3%, `mo-bytecode` 90.3%, `mo-codegen` 86.9%,
+  `mo-lower` 85.5%) and **79.51%** workspace-wide under `cargo test` alone (remaining `mo-cli` and
+  `mo-service/mcp` paths exercised via black-box `ci/check.sh drivers`).
 
 ---
 

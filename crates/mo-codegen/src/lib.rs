@@ -15,7 +15,7 @@ mod types;
 mod tests;
 
 use mo_base::{DiagBag, Diagnostic, Span};
-use mo_core::{CoreArena, Program, Services, check_program_services};
+use mo_core::{CoreArena, Program, Services, VerifiedCore, verify_program_services};
 use mo_def::ErrorCode;
 
 pub use crate::bigint::{BigIntWorkLimit, convert_bigint};
@@ -31,10 +31,15 @@ pub fn compile_services(
     services: Option<&Services>,
     diags: &mut DiagBag,
 ) -> Option<Vec<u8>> {
-    if !check_program_services(arena, core, services, diags) {
-        return None;
-    }
-    match compile_checked(arena, core, services) {
+    let verified = verify_program_services(arena, core, services, diags)?;
+    compile_verified_services(verified, diags)
+}
+
+pub fn compile_verified_services(
+    verified: VerifiedCore<'_>,
+    diags: &mut DiagBag,
+) -> Option<Vec<u8>> {
+    match compile_checked(verified.arena(), verified.program(), verified.services()) {
         Ok(bytes) => Some(bytes),
         Err(err) => {
             let label = match &err.function_name {

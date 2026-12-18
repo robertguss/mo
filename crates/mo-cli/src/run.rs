@@ -378,7 +378,7 @@ fn run_loaded_main(
         HostContext::stdio(args, env_pairs)
     };
 
-    let recorder = cli.record.as_ref().map(|_| {
+    let recorder = cli.rewind.record.as_ref().map(|_| {
         let mut sha = Sha256::new();
         sha.update(wire);
         let digest: [u8; 32] = sha.finalize().into();
@@ -398,13 +398,14 @@ fn run_loaded_main(
         host.set_trace_recorder(rec.clone());
     }
     let mut process = Process::new(image, cli.limits, host);
-    if cli.record.is_none()
+    if cli.rewind.record.is_none()
         && let Err(error) = process.set_engine(cli.engine)
     {
         return stopped_simple(errors, &error.to_string(), None, 0);
     }
     process.set_scheduler_workers(
-        cli.schedulers
+        cli.serve
+            .schedulers
             .map_or_else(mo_vm::default_scheduler_workers, |n| n as usize),
     );
     let (outcome, steps) = process.call_main_counted(main_fn, None);
@@ -422,7 +423,7 @@ fn run_loaded_main(
             70
         }
     };
-    if let (Some(rec), Some(dest)) = (&recorder, cli.record.as_ref()) {
+    if let (Some(rec), Some(dest)) = (&recorder, cli.rewind.record.as_ref()) {
         let result_ty = file.functions[main_fn as usize].result_type;
         let trace_outcome = match &outcome {
             Outcome::Returned(val) => RecOutcome::Returned(
@@ -774,7 +775,7 @@ pub fn run_program(
         return 1;
     };
 
-    let source_bundle = if cli.record.is_some() {
+    let source_bundle = if cli.rewind.record.is_some() {
         let Some((bundle, _)) = mo_service::upgrade::bundle::bundle_from_loaded_program(
             &program.modules,
             sources,

@@ -7,8 +7,8 @@ use std::time::Instant;
 use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
 use mo_bytecode::{BytecodeFile, FunctionKind, NO_INDEX, TypeKind, load as load_bytecode};
 use mo_check::{CheckedFuncId, CheckedProgram, CheckedSpec, CheckedSpecKind, ModuleId};
-use mo_codegen::compile_services;
-use mo_core::check_program_services;
+use mo_codegen::compile_verified_services;
+use mo_core::verify_program_services;
 use mo_def::ErrorCode;
 use mo_def::limits::{
     MO_CLI_ANCHOR_INSTRUCTIONS, MO_CLI_DIAGNOSTIC_SIZE, MO_CLI_TEST_WORK, MO_DOOR_PLAN_INPUTS,
@@ -1589,9 +1589,11 @@ fn run_tests_inner(
         return;
     }
     let services_opt = (!lowered.services.items.is_empty()).then_some(&lowered.services);
-    if !check_program_services(&lowered.arena, &lowered.program, services_opt, diags) {
+    let Some(verified) =
+        verify_program_services(&lowered.arena, &lowered.program, services_opt, diags)
+    else {
         return;
-    }
+    };
     let Some(instantiated) = instantiate_tests(selection, &lowered.promises, diags) else {
         return;
     };
@@ -1603,7 +1605,7 @@ fn run_tests_inner(
     ) {
         return;
     }
-    let Some(wire) = compile_services(&lowered.arena, &lowered.program, services_opt, diags) else {
+    let Some(wire) = compile_verified_services(verified, diags) else {
         return;
     };
     test_program(

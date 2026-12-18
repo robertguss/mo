@@ -17,7 +17,6 @@ use mo_bytecode::{
     BytecodeFile, Capability, FunctionKind, TypeKind, VerifiedBytecode, load as load_bytecode,
 };
 use mo_codegen::compile_services;
-use mo_core::check_program_services;
 use mo_def::ErrorCode;
 use mo_def::limits::{
     MO_CLI_CHECK_SIZE, MO_LIMIT_BYTECODE_SIZE, MO_LIMIT_CHECK_CPU_SECONDS, MO_LIMIT_CHECK_MEMORY,
@@ -293,10 +292,10 @@ fn current_exe_canonical() -> PathBuf {
 }
 
 fn apply_sandbox_rlimits(cli: &Cli) -> Result<(), &'static str> {
-    if !cli.rlimit_child {
+    if !cli.sandbox.rlimit_child {
         return Ok(());
     }
-    let apply_limits = if cli.unconfined && !cli.confine_child {
+    let apply_limits = if cli.sandbox.unconfined && !cli.sandbox.confine_child {
         mo_host::confine::apply_unconfined_sandbox_rlimits
     } else {
         mo_host::confine::apply_child_rlimits
@@ -502,7 +501,7 @@ fn report_output_overflow(
 fn build_compile_child_command(cli: &Cli, exe: &Path, bc_path: &Path) -> OsCommand {
     let mut cmd = OsCommand::new(exe);
     cmd.arg("run").arg("--sandbox").arg("--rlimit-child");
-    if cli.unconfined {
+    if cli.sandbox.unconfined {
         cmd.arg("--unconfined");
     } else {
         cmd.arg("--confine-child");
@@ -528,15 +527,15 @@ fn build_exec_child_command(
         .arg("--rlimit-child")
         .arg("--sandbox-exec-bc");
     cmd.arg("--engine").arg(cli.engine.to_string());
-    if cli.unconfined {
+    if cli.sandbox.unconfined {
         cmd.arg("--unconfined");
     } else {
         cmd.arg("--confine-child");
     }
-    if cli.read_only {
+    if cli.sandbox.read_only {
         cmd.arg("--read-only");
     }
-    if uses_network && let Some(ref hosts) = cli.allow_hosts {
+    if uses_network && let Some(ref hosts) = cli.sandbox.allow_hosts {
         cmd.arg("--allow-hosts");
         cmd.arg(bytes_to_path(hosts).as_os_str());
     }
@@ -544,7 +543,7 @@ fn build_exec_child_command(
         cmd.arg("--root");
         cmd.arg(bytes_to_path(root).as_os_str());
     }
-    if let Some(sched) = cli.schedulers {
+    if let Some(sched) = cli.serve.schedulers {
         cmd.arg("--schedulers").arg(sched.to_string());
     }
     cmd.arg("--max-heap")
@@ -554,7 +553,7 @@ fn build_exec_child_command(
         .arg("--max-depth")
         .arg(cli.limits.call_depth.to_string())
         .arg("--max-work")
-        .arg(cli.max_work.to_string());
+        .arg(cli.upgrade.max_work.to_string());
     cmd.arg("--").arg(bc_path);
     for arg in &cli.arguments {
         cmd.arg(bytes_to_path(arg).as_os_str());
@@ -569,8 +568,8 @@ fn run_confined_subprocess(
     output: &mut (dyn Write + Send),
     errors: &mut (dyn Write + Send),
 ) -> i32 {
-    let timeout_secs = if cli.timeout_seconds > 0 {
-        u64::from(cli.timeout_seconds)
+    let timeout_secs = if cli.sandbox.timeout_seconds > 0 {
+        u64::from(cli.sandbox.timeout_seconds)
     } else {
         30
     };
@@ -664,7 +663,7 @@ fn run_confined_subprocess(
         );
     };
     let uses_network =
-        match check_sandbox_manifest(&bc_file, main_fn, cli.read_only, hosts.is_some()) {
+        match check_sandbox_manifest(&bc_file, main_fn, cli.sandbox.read_only, hosts.is_some()) {
             Ok(net) => net,
             Err(reason) => return fail_sandbox(cli, output, errors, 3, &reason),
         };
@@ -819,14 +818,6 @@ fn compile_source_to_wire(cli: &Cli) -> Result<CompiledSource, CompileDiagErr> {
                 };
                 let services_opt =
                     (!lowered.services.items.is_empty()).then_some(&lowered.services);
-                if !check_program_services(
-                    &lowered.arena,
-                    &lowered.program,
-                    services_opt,
-                    &mut diags,
-                ) {
-                    return Err(render_diag(&sources, &mut diags));
-                }
                 let Some(wire) =
                     compile_services(&lowered.arena, &lowered.program, services_opt, &mut diags)
                 else {
@@ -865,7 +856,7 @@ fn run_sandbox_compile_child(
             &format!("rlimit setup failed: {step}"),
         );
     }
-    if cli.confine_child {
+    if cli.sandbox.confine_child {
         let exe = current_exe_canonical();
         let lib_dir = cli.library.as_deref().map(bytes_to_path);
         let entry_path = bytes_to_path(cli.file(0));
@@ -918,7 +909,7 @@ fn execute_bytecode_in_sandbox(
     errors: &mut (dyn Write + Send),
 ) -> i32 {
     let (image, remaining_work) =
-        match Image::init_bounded_remaining(bc_file, cli.limits, cli.max_work) {
+        match Image::init_bounded_remaining(bc_file, cli.limits, cli.upgrade.max_work) {
             Ok(res) => res,
             Err(boxed) => {
                 let (bc_err_file, defect) = *boxed;
@@ -970,7 +961,7 @@ fn execute_bytecode_in_sandbox(
     } else {
         HostContext::stdio(args, Vec::new())
     };
-    host.set_read_only_sandbox(cli.read_only);
+    host.set_read_only_sandbox(cli.sandbox.read_only);
     if let Some(ref h) = hosts
         && let Err(e) = host.set_allowed_hosts(h)
     {
@@ -988,7 +979,8 @@ fn execute_bytecode_in_sandbox(
         return fail_sandbox(cli, output, errors, 70, &error.to_string());
     }
     process.set_scheduler_workers(
-        cli.schedulers
+        cli.serve
+            .schedulers
             .map_or_else(mo_vm::default_scheduler_workers, |n| n as usize),
     );
     let outcome = process.call_main_bounded(main_fn, remaining_work);
@@ -1051,13 +1043,13 @@ fn run_sandbox_exec_child(
             &format!("rlimit setup failed: {step}"),
         );
     }
-    if cli.confine_child {
+    if cli.sandbox.confine_child {
         let exe = current_exe_canonical();
         let effective_root = root_dir.as_deref().or_else(|| Some(Path::new(".")));
         if let Err(step) = mo_host::confine::confine_sandbox_child(
             &exe,
             effective_root,
-            cli.read_only,
+            cli.sandbox.read_only,
             allow_network,
             None,
             &[bc_path.as_path()],
@@ -1097,7 +1089,9 @@ fn run_sandbox_exec_child(
             "the entry module has no main function",
         );
     };
-    if let Err(reason) = check_sandbox_manifest(&bc_file, main_fn, cli.read_only, hosts.is_some()) {
+    if let Err(reason) =
+        check_sandbox_manifest(&bc_file, main_fn, cli.sandbox.read_only, hosts.is_some())
+    {
         return fail_sandbox(cli, output, errors, 3, &reason);
     }
 
@@ -1134,7 +1128,9 @@ fn compile_and_run_sandboxed(
         }
     };
 
-    if let Err(reason) = check_sandbox_manifest(&bc_file, main_fn, cli.read_only, hosts.is_some()) {
+    if let Err(reason) =
+        check_sandbox_manifest(&bc_file, main_fn, cli.sandbox.read_only, hosts.is_some())
+    {
         return fail_sandbox(cli, output, errors, 3, &reason);
     }
 
@@ -1155,7 +1151,7 @@ pub fn run_sandbox_run(
     output: &mut (dyn Write + Send),
     errors: &mut (dyn Write + Send),
 ) -> i32 {
-    let hosts = match &cli.allow_hosts {
+    let hosts = match &cli.sandbox.allow_hosts {
         Some(raw) => match parse_allowed_hosts_flag(raw) {
             Ok(h) => Some(h),
             Err(e) => return fail_sandbox(cli, output, errors, 2, &e),
@@ -1163,15 +1159,15 @@ pub fn run_sandbox_run(
         None => None,
     };
 
-    if let Some(ref out_raw) = cli.sandbox_compile_out {
+    if let Some(ref out_raw) = cli.sandbox.sandbox_compile_out {
         return run_sandbox_compile_child(cli, out_raw, output, errors);
     }
-    if cli.sandbox_exec_bc {
+    if cli.sandbox.sandbox_exec_bc {
         return run_sandbox_exec_child(cli, hosts, output, errors);
     }
 
-    if !cli.confine_child
-        && !cli.rlimit_child
+    if !cli.sandbox.confine_child
+        && !cli.sandbox.rlimit_child
         && let Some(exe) = mo_host::confine::trampoline_exe()
     {
         return run_confined_subprocess(cli, exe, hosts, output, errors);

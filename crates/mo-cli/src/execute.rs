@@ -8,8 +8,8 @@ use mo_check::{
     LibraryMode, LoadOptions, check_program, default_embedded_library, load_program_bytes,
     load_program_bytes_with_black_box,
 };
-use mo_codegen::compile_services;
-use mo_core::{check_program_services, print_program};
+use mo_codegen::compile_verified_services;
+use mo_core::{print_program, verify_program_services};
 use mo_def::ErrorCode;
 use mo_def::limits::{
     MO_CLI_CHECK_SIZE, MO_LIMIT_BYTECODE_TEXT_SIZE, MO_LIMIT_CHECK_CPU_SECONDS,
@@ -165,7 +165,7 @@ fn execute_pipeline(
                 return out;
             }
         }
-        if cli.list {
+        if cli.test.list {
             for obs in &selection.items {
                 if !write_test_item(output, cli.json, sources, obs) {
                     tool_error(
@@ -177,12 +177,12 @@ fn execute_pipeline(
                     return out;
                 }
             }
-            if cli.mutants {
+            if cli.test.mutants {
                 list_gates(cli, &program, sources, cli.json, output, diags);
             }
             return out;
         }
-        if cli.mutants {
+        if cli.test.mutants {
             run_gates(
                 cli,
                 &program,
@@ -192,7 +192,7 @@ fn execute_pipeline(
                 diags,
                 &mut out.totals,
             );
-            if cli.receipt {
+            if cli.upgrade.receipt {
                 let (files, sha) = mo_test::compute_program_sha256(&program, sources);
                 let text = if cli.json {
                     mo_test::render_test_receipt_json(&files, &sha, &out.totals, diags.has_any())
@@ -218,7 +218,7 @@ fn execute_pipeline(
             diags,
             &mut out.totals,
         );
-        if cli.receipt {
+        if cli.upgrade.receipt {
             let (files, sha) = mo_test::compute_program_sha256(&program, sources);
             let text = if cli.json {
                 mo_test::render_test_receipt_json(&files, &sha, &out.totals, diags.has_any())
@@ -256,9 +256,11 @@ fn execute_pipeline(
         return out;
     }
     let services_opt = (!lowered.services.items.is_empty()).then_some(&lowered.services);
-    if !check_program_services(&lowered.arena, &lowered.program, services_opt, diags) {
+    let Some(verified) =
+        verify_program_services(&lowered.arena, &lowered.program, services_opt, diags)
+    else {
         return out;
-    }
+    };
 
     let checking = matches!(cli.command, Command::Check | Command::Fix);
     let emitting = cli.command == Command::Emit;
@@ -277,9 +279,7 @@ fn execute_pipeline(
         || installing
         || building
     {
-        let Some(compiled) =
-            compile_services(&lowered.arena, &lowered.program, services_opt, diags)
-        else {
+        let Some(compiled) = compile_verified_services(verified, diags) else {
             return out;
         };
         wire = compiled;
@@ -549,7 +549,7 @@ fn write_doc(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     let doc = match query {
         Some(Err(_)) => None,
         _ if cli.reference => None,
-        _ => crate::doc::lookup(query.and_then(Result::ok), cli.list, cli.json),
+        _ => crate::doc::lookup(query.and_then(Result::ok), cli.test.list, cli.json),
     };
     let Some(doc) = doc else {
         let _ = writeln!(errors, "mo: unknown documentation query");
@@ -575,7 +575,7 @@ fn deferred_command_error(errors: &mut dyn Write, label: &str, slice: &str) -> i
 }
 
 fn parse_actor_flag<'a>(cli: &'a Cli, errors: &mut dyn Write) -> Result<Option<&'a str>, i32> {
-    let Some(raw) = cli.actor.as_deref() else {
+    let Some(raw) = cli.serve.actor.as_deref() else {
         return Ok(None);
     };
     match std::str::from_utf8(raw) {
@@ -608,17 +608,17 @@ pub fn execute_cli(
         }
         return 0;
     }
-    if cli.source_bundle {
+    if cli.upgrade.source_bundle {
         if cli.command == Command::Test {
-            if cli.rlimit_child || cli.confine_child {
+            if cli.sandbox.rlimit_child || cli.sandbox.confine_child {
                 mo_host::confine::enter_own_process_group();
             }
-            let apply_limits = if cli.confine_child {
+            let apply_limits = if cli.sandbox.confine_child {
                 mo_host::confine::apply_child_rlimits
             } else {
                 mo_host::confine::apply_unconfined_sandbox_rlimits
             };
-            if cli.rlimit_child
+            if cli.sandbox.rlimit_child
                 && let Err(step) = apply_limits(MO_LIMIT_CHECK_MEMORY, MO_LIMIT_CHECK_CPU_SECONDS)
             {
                 let _ = writeln!(errors, "mo: cannot confine the child: {step}");
@@ -626,7 +626,7 @@ pub fn execute_cli(
                 return 125;
             }
             let load_opts = load_options_for(cli);
-            if cli.confine_child {
+            if cli.sandbox.confine_child {
                 let exe = std::env::current_exe()
                     .ok()
                     .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
@@ -636,8 +636,8 @@ pub fn execute_cli(
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| std::path::Path::new("."));
-                let old_bundle = cli.old_bundle.as_deref().map(bytes_to_path);
-                let ctx_in = cli.compile_context.as_deref().map(bytes_to_path);
+                let old_bundle = cli.upgrade.old_bundle.as_deref().map(bytes_to_path);
+                let ctx_in = cli.upgrade.compile_context.as_deref().map(bytes_to_path);
                 let lib_dir = cli.library.as_deref().map(bytes_to_path);
                 let mut read_files: Vec<&std::path::Path> = vec![bundle_path.as_ref()];
                 if let Some(ref p) = old_bundle {
@@ -687,8 +687,8 @@ pub fn execute_cli(
                 return 2;
             };
             let out_path = bytes_to_path(out_raw);
-            let old_bundle = cli.old_bundle.as_deref().map(bytes_to_path);
-            let migration = match cli.migration.as_deref() {
+            let old_bundle = cli.upgrade.old_bundle.as_deref().map(bytes_to_path);
+            let migration = match cli.upgrade.migration.as_deref() {
                 None => None,
                 Some(raw) => match std::str::from_utf8(raw) {
                     Ok(s) => Some(s),
@@ -699,7 +699,7 @@ pub fn execute_cli(
                     }
                 },
             };
-            let ctx_in = cli.compile_context.as_deref().map(bytes_to_path);
+            let ctx_in = cli.upgrade.compile_context.as_deref().map(bytes_to_path);
             let ctx_out_buf = {
                 let mut os = out_path.as_os_str().to_os_string();
                 os.push(".context");
@@ -721,8 +721,8 @@ pub fn execute_cli(
                 lib_dir.as_deref(),
                 actor,
                 build_digest,
-                cli.rlimit_child,
-                cli.confine_child,
+                cli.sandbox.rlimit_child,
+                cli.sandbox.confine_child,
                 errors,
             );
         }
@@ -730,7 +730,7 @@ pub fn execute_cli(
         let _ = errors.flush();
         return 2;
     }
-    if cli.command == Command::Check && cli.recipe.is_some() {
+    if cli.command == Command::Check && cli.test.recipe.is_some() {
         return run_on_source_stack(|| crate::recipe_cmd::run_recipe_check(cli, output, errors))
             .unwrap_or_else(|reason| {
                 let _ = writeln!(
@@ -740,9 +740,10 @@ pub fn execute_cli(
                 1
             });
     }
-    if let Some(old_raw) = cli.upgrade_from.as_deref() {
+    if let Some(old_raw) = cli.upgrade.upgrade_from.as_deref() {
         let old_path = bytes_to_path(old_raw);
         let migration = cli
+            .upgrade
             .migration
             .as_deref()
             .and_then(|b| std::str::from_utf8(b).ok());
@@ -788,7 +789,7 @@ pub fn execute_cli(
                     Err(rc) => return rc,
                 };
                 let lib_dir = cli.library.as_deref().map(bytes_to_path);
-                let Some(data_raw) = cli.data.as_deref() else {
+                let Some(data_raw) = cli.serve.data.as_deref() else {
                     let _ = writeln!(errors, "serve needs --data DIR: \"serve\"");
                     let _ = errors.flush();
                     return 2;
@@ -810,16 +811,19 @@ pub fn execute_cli(
                     false
                 };
                 let bind_host = cli
+                    .serve
                     .bind_host
                     .as_deref()
                     .and_then(|b| std::str::from_utf8(b).ok());
                 let allow_host = cli
+                    .serve
                     .allow_host
                     .as_deref()
                     .and_then(|b| std::str::from_utf8(b).ok());
-                let admin_socket = cli.admin_socket.as_deref().map(bytes_to_path);
-                let ready_file = cli.ready_file.as_deref().map(bytes_to_path);
+                let admin_socket = cli.serve.admin_socket.as_deref().map(bytes_to_path);
+                let ready_file = cli.serve.ready_file.as_deref().map(bytes_to_path);
                 let migration = cli
+                    .upgrade
                     .migration
                     .as_deref()
                     .and_then(|b| std::str::from_utf8(b).ok());
@@ -832,25 +836,25 @@ pub fn execute_cli(
                     let opts = mo_service::hybrid_serve::HybridServeOptions {
                         entry_file: (!cli.files.is_empty()).then(|| cli.file(0)),
                         data_dir: data_dir.as_ref(),
-                        port: cli.has_port.then_some(cli.port),
+                        port: cli.serve.has_port.then_some(cli.serve.port),
                         bind: bind_host,
                         allow_host,
                         admin_socket: admin_socket.as_deref(),
                         ready_file: ready_file.as_deref(),
                         library: lib_dir.as_deref(),
-                        upgrade: cli.upgrade,
-                        adopt: cli.adopt,
+                        upgrade: cli.upgrade.upgrade,
+                        adopt: cli.upgrade.adopt,
                         migration,
-                        unconfined: cli.unconfined,
+                        unconfined: cli.sandbox.unconfined,
                         limits: cli.limits,
-                        schedulers: cli.schedulers.map(|n| n as usize),
+                        schedulers: cli.serve.schedulers.map(|n| n as usize),
                         engine: cli.engine,
                         executable,
                         build_digest,
                     };
                     return mo_service::hybrid_serve::run_serve_hybrid(&opts, output, errors);
                 }
-                if !cli.has_port {
+                if !cli.serve.has_port {
                     let _ = writeln!(errors, "serve needs --port N: \"serve\"");
                     let _ = errors.flush();
                     return 2;
@@ -864,16 +868,16 @@ pub fn execute_cli(
                     entry_file: (!cli.files.is_empty()).then(|| cli.file(0)),
                     actor,
                     data_dir: data_dir.as_ref(),
-                    port: cli.port,
+                    port: cli.serve.port,
                     bind: bind_host,
                     allow_host,
                     admin_socket: admin_socket.as_deref(),
                     ready_file: ready_file.as_deref(),
                     library: lib_dir.as_deref(),
-                    upgrade: cli.upgrade,
-                    adopt: cli.adopt,
+                    upgrade: cli.upgrade.upgrade,
+                    adopt: cli.upgrade.adopt,
                     migration,
-                    unconfined: cli.unconfined,
+                    unconfined: cli.sandbox.unconfined,
                     limits: cli.limits,
                     engine: cli.engine,
                     executable,
@@ -889,7 +893,7 @@ pub fn execute_cli(
         Command::Fetch => {
             #[cfg(unix)]
             {
-                let Some(sock_raw) = cli.admin_socket.as_deref() else {
+                let Some(sock_raw) = cli.serve.admin_socket.as_deref() else {
                     let _ = writeln!(
                         errors,
                         "usage: mo fetch --admin-socket PATH --export state|failure ID --out FILE"
@@ -913,7 +917,8 @@ pub fn execute_cli(
                     admin_socket: sock_path.as_ref(),
                     actor,
                     output_path: out_path.as_ref(),
-                    failure_id: (cli.fetch_failure > 0).then_some(cli.fetch_failure),
+                    failure_id: (cli.upgrade.fetch_failure > 0)
+                        .then_some(cli.upgrade.fetch_failure),
                     json: cli.json,
                 };
                 return mo_service::fetch::run_fetch(&opts, output, errors);
@@ -926,7 +931,7 @@ pub fn execute_cli(
         Command::Push => {
             #[cfg(unix)]
             {
-                let Some(sock_raw) = cli.admin_socket.as_deref() else {
+                let Some(sock_raw) = cli.serve.admin_socket.as_deref() else {
                     let _ = writeln!(
                         errors,
                         "usage: mo push FILE --admin-socket PATH [--base DIGEST] [--migrate Module.function] [--json]"
@@ -939,10 +944,12 @@ pub fn execute_cli(
                 };
                 let sock_path = bytes_to_path(sock_raw);
                 let base_hex = cli
+                    .serve
                     .push_base
                     .as_deref()
                     .and_then(|b| std::str::from_utf8(b).ok());
                 let migration = cli
+                    .upgrade
                     .migration
                     .as_deref()
                     .and_then(|b| std::str::from_utf8(b).ok());
@@ -953,7 +960,7 @@ pub fn execute_cli(
                     actor,
                     base_hex,
                     migration,
-                    force_purge: cli.force_purge,
+                    force_purge: cli.serve.force_purge,
                     library: lib_dir.as_deref(),
                     json: cli.json,
                 };
@@ -973,8 +980,8 @@ pub fn execute_cli(
                 let lib_dir = cli.library.as_deref().map(bytes_to_path);
                 let opts = mo_upgrade::TraceReplayOptions {
                     trace_path: trace_path.as_path(),
-                    revised_file: cli.revised.as_deref(),
-                    to_test: cli.to_test,
+                    revised_file: cli.upgrade.revised.as_deref(),
+                    to_test: cli.rewind.to_test,
                     output_file: out_path.as_deref(),
                     json: cli.json,
                     library: lib_dir.as_deref(),
@@ -993,18 +1000,18 @@ pub fn execute_cli(
                 Ok(a) => a,
                 Err(rc) => return rc,
             };
-            let data_dir = cli.data.as_deref().map(bytes_to_path);
-            let artifact = cli.artifact.as_deref().map(bytes_to_path);
+            let data_dir = cli.serve.data.as_deref().map(bytes_to_path);
+            let artifact = cli.upgrade.artifact.as_deref().map(bytes_to_path);
             let lib_dir = cli.library.as_deref().map(bytes_to_path);
             let build_digest = runtime_identity_digest().unwrap_or([0u8; 32]);
             let opts = mo_upgrade::ReplayOptions {
                 file: (!cli.files.is_empty()).then(|| cli.file(0)),
-                failure_id: cli.failure,
+                failure_id: cli.upgrade.failure,
                 data_dir: data_dir.as_deref(),
                 actor,
                 artifact: artifact.as_deref(),
-                revised: cli.revised.as_deref(),
-                recover: cli.recover,
+                revised: cli.upgrade.revised.as_deref(),
+                recover: cli.upgrade.recover,
                 json: cli.json,
                 library: lib_dir.as_deref(),
                 version: MO_VERSION,
@@ -1032,24 +1039,24 @@ pub fn execute_cli(
                 Ok(a) => a,
                 Err(rc) => return rc,
             };
-            let data_dir = cli.data.as_deref().map(bytes_to_path);
-            let artifact = cli.artifact.as_deref().map(bytes_to_path);
-            let admin_socket = cli.admin_socket.as_deref().map(bytes_to_path);
+            let data_dir = cli.serve.data.as_deref().map(bytes_to_path);
+            let artifact = cli.upgrade.artifact.as_deref().map(bytes_to_path);
+            let admin_socket = cli.serve.admin_socket.as_deref().map(bytes_to_path);
             let lib_dir = cli.library.as_deref().map(bytes_to_path);
             let build_digest = runtime_identity_digest().unwrap_or([0u8; 32]);
             let opts = mo_upgrade::QueryOptions {
                 file: cli.file(0),
                 function,
-                failure_id: cli.failure,
+                failure_id: cli.upgrade.failure,
                 data_dir: data_dir.as_deref(),
                 actor,
                 artifact: artifact.as_deref(),
                 admin_socket: admin_socket.as_deref(),
-                recover: cli.recover,
+                recover: cli.upgrade.recover,
                 json: cli.json,
                 library: lib_dir.as_deref(),
                 limits: cli.limits,
-                max_work: cli.max_work,
+                max_work: cli.upgrade.max_work,
                 version: MO_VERSION,
                 build_digest,
             };
@@ -1064,9 +1071,9 @@ pub fn execute_cli(
         }
         Command::Rehearse => {
             let (Some(art_raw), Some(old_raw), Some(cand_raw)) = (
-                cli.artifact.as_deref(),
-                cli.old_bundle.as_deref(),
-                cli.candidate.as_deref(),
+                cli.upgrade.artifact.as_deref(),
+                cli.upgrade.old_bundle.as_deref(),
+                cli.upgrade.candidate.as_deref(),
             ) else {
                 let _ = writeln!(
                     errors,
@@ -1081,7 +1088,7 @@ pub fn execute_cli(
             let artifact = bytes_to_path(art_raw);
             let old_bundle = bytes_to_path(old_raw);
             let candidate = bytes_to_path(cand_raw);
-            let migration = match cli.migration.as_deref() {
+            let migration = match cli.upgrade.migration.as_deref() {
                 None => None,
                 Some(raw) => match std::str::from_utf8(raw) {
                     Ok(s) => Some(s),
@@ -1092,7 +1099,7 @@ pub fn execute_cli(
                     }
                 },
             };
-            let compile_context = cli.compile_context.as_deref().map(bytes_to_path);
+            let compile_context = cli.upgrade.compile_context.as_deref().map(bytes_to_path);
             let lib_dir = cli.library.as_deref().map(bytes_to_path);
             let build_digest = runtime_identity_digest().unwrap_or([0u8; 32]);
             let opts = mo_upgrade::RehearseOptions {
@@ -1125,7 +1132,7 @@ pub fn execute_cli(
             let opts = mo_service::history::HistoryOptions {
                 folder: folder_cow.as_ref(),
                 actor,
-                recover: cli.recover,
+                recover: cli.upgrade.recover,
                 json: cli.json,
                 version: MO_VERSION,
                 build_digest,
@@ -1134,8 +1141,8 @@ pub fn execute_cli(
         }
         Command::Diff => {
             let lib_dir = cli.library.as_deref().map(bytes_to_path);
-            let data_dir = cli.data.as_deref().map(bytes_to_path);
-            let migration = match cli.migration.as_deref() {
+            let data_dir = cli.serve.data.as_deref().map(bytes_to_path);
+            let migration = match cli.upgrade.migration.as_deref() {
                 None => None,
                 Some(raw) => match std::str::from_utf8(raw) {
                     Ok(s) => Some(s),
@@ -1156,7 +1163,7 @@ pub fn execute_cli(
                 new_file,
                 data_dir: data_dir.as_deref(),
                 migration,
-                allow_alarms: cli.allow_alarms,
+                allow_alarms: cli.upgrade.allow_alarms,
                 json: cli.json,
                 library: lib_dir.as_deref(),
                 version: MO_VERSION,
@@ -1220,10 +1227,10 @@ pub fn execute_cli(
         Command::Fix => {
             return fix_files(cli, output, errors);
         }
-        Command::Run if cli.watch => {
+        Command::Run if cli.serve.watch => {
             return crate::watch_run::run_watch(cli, output, errors);
         }
-        Command::Run if cli.sandbox => {
+        Command::Run if cli.sandbox.sandbox => {
             return crate::sandbox_exec::run_sandbox_run(cli, output, errors);
         }
         Command::Check
@@ -1342,7 +1349,7 @@ fn run_statechart_inner(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Writ
         return emit_statechart_diags(cli, output, errors, &sources, &mut diags);
     }
 
-    let actor = match cli.actor.as_deref() {
+    let actor = match cli.serve.actor.as_deref() {
         None => None,
         Some(raw) => match std::str::from_utf8(raw) {
             Ok(s) => Some(s),
@@ -1357,7 +1364,7 @@ fn run_statechart_inner(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Writ
             }
         },
     };
-    let view = match cli.view.as_deref() {
+    let view = match cli.statechart.view.as_deref() {
         None => None,
         Some(raw) => match std::str::from_utf8(raw) {
             Ok(s) => Some(s),
@@ -1370,9 +1377,13 @@ fn run_statechart_inner(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Writ
     let opts = mo_test::statechart::StatechartOptions {
         actor,
         view,
-        max_states: cli.max_states.unwrap_or(MO_LIMIT_STATECHART_STATES as u32),
+        max_states: cli
+            .statechart
+            .max_states
+            .unwrap_or(MO_LIMIT_STATECHART_STATES as u32),
         max_depth: cli
-            .statechart_max_depth
+            .statechart
+            .max_depth
             .unwrap_or(MO_LIMIT_STATECHART_DEPTH as u32),
         limits: cli.limits,
     };
@@ -1382,7 +1393,7 @@ fn run_statechart_inner(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Writ
         Err(msg) => return emit_statechart_error(cli, output, errors, &msg, 1),
     };
 
-    if let Some(dest_raw) = cli.to_test_path.as_deref() {
+    if let Some(dest_raw) = cli.statechart.to_test_path.as_deref() {
         let dest = bytes_to_path(dest_raw);
         let entry_path = cli.file_path(0);
         if dest.as_ref() == entry_path.as_ref()
@@ -1442,7 +1453,7 @@ fn run_statechart_inner(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Writ
         }
     }
 
-    if report.violation.is_some() && !cli.allow_violations {
+    if report.violation.is_some() && !cli.statechart.allow_violations {
         1
     } else {
         0

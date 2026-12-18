@@ -18,7 +18,6 @@ use mo_check::{
     load_program_bytes_with_black_box,
 };
 use mo_codegen::compile_services;
-use mo_core::check_program_services;
 use mo_def::ErrorCode;
 use mo_def::limits::{MO_CLI_CHECK_SIZE, MO_LIMIT_GIT_OUTPUT};
 use mo_heap::saved::write_schema;
@@ -206,9 +205,6 @@ fn populate_side_service_schemas(side: &mut Side) {
         .filter(|_| !ldiags.has_any())
         .and_then(|lowered| {
             let svcs = (!lowered.services.items.is_empty()).then_some(&lowered.services);
-            if !check_program_services(&lowered.arena, &lowered.program, svcs, &mut ldiags) {
-                return None;
-            }
             let wire = compile_services(&lowered.arena, &lowered.program, svcs, &mut ldiags)?;
             load_bytecode(&wire).ok()
         });

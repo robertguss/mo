@@ -26,7 +26,7 @@ good_tree() {
 	# The small runtime map below still uses the actual Core contract. Each case
 	# gets fresh copies, including cases that remove an operation from a codec.
 	repo="$(dirname "$check")/.."
-	cp "$repo/crates/mo-def/defs/ops.def" "$repo/crates/mo-def/defs/text_schema.def" \
+	cp "$repo/crates/mo-def/defs/ops.def" \
 		"$repo/crates/mo-def/defs/opcodes.def" "$tree/crates/mo-def/defs/"
 	cp "$repo/formal/MoCore/Text/Prim.lean" "$tree/formal/MoCore/Text/"
 	cat >"$tree/crates/mo-def/defs/prims.def" <<'EOF'

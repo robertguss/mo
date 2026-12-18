@@ -1,11 +1,9 @@
 use mo_core::{IoOp, ListOp, MapOp, Prim};
 use mo_def::core_ops::{
-    CoreBase, CoreBigOp, CoreByteOp, CoreBytesOp, CoreCharOp, CoreCmpOp, CoreCompressOp,
-    CoreCryptoOp, CoreDecOp, CoreFloatOp, CoreIntOp, CoreIoNullaryOp, CoreJsonOp,
-    CoreListNullaryOp, CoreMapNullaryOp, CoreRangeOp, CoreRegexOp, CoreSetOp, CoreTextOp,
-    CoreTimeOp, CoreTzOp, CoreUnicodeOp,
+    CoreBase, CoreCmpOp, CoreDecOp, CoreFloatOp, CoreIntOp, CoreListNullaryOp, CoreRangeOp,
+    CoreTimeOp,
 };
-use mo_def::{HostOpId, Opcode, PrimId};
+use mo_def::{HostOpId, Opcode, PrimId, SigAbility, SigDesc, SigType};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Expansion {
@@ -27,7 +25,7 @@ pub enum LiteralOp {
 pub struct Operation {
     pub opcode: Option<Opcode>,
     pub row: u32,
-    pub signature: &'static str,
+    pub sig: &'static SigDesc,
     pub params: &'static str,
     pub expansion: Expansion,
     pub literal: LiteralOp,
@@ -40,7 +38,7 @@ impl Default for Operation {
         Self {
             opcode: None,
             row: 0,
-            signature: "",
+            sig: &SigDesc::EMPTY,
             params: "",
             expansion: Expansion::None,
             literal: LiteralOp::None,
@@ -50,13 +48,142 @@ impl Default for Operation {
     }
 }
 
+const SIG_INT_BIN: SigDesc = SigDesc {
+    params: &[SigType::Int, SigType::Int],
+    ret: SigType::Int,
+    constraint: None,
+};
+const SIG_INT_UN: SigDesc = SigDesc {
+    params: &[SigType::Int],
+    ret: SigType::Int,
+    constraint: None,
+};
+const SIG_DEC_BIN: SigDesc = SigDesc {
+    params: &[SigType::Decimal, SigType::Decimal],
+    ret: SigType::Decimal,
+    constraint: None,
+};
+const SIG_DEC_UN: SigDesc = SigDesc {
+    params: &[SigType::Decimal],
+    ret: SigType::Decimal,
+    constraint: None,
+};
+const SIG_FLOAT_BIN: SigDesc = SigDesc {
+    params: &[SigType::Float, SigType::Float],
+    ret: SigType::Float,
+    constraint: None,
+};
+const SIG_FLOAT_UN: SigDesc = SigDesc {
+    params: &[SigType::Float],
+    ret: SigType::Float,
+    constraint: None,
+};
+const SIG_BOOL_UN: SigDesc = SigDesc {
+    params: &[SigType::Bool],
+    ret: SigType::Bool,
+    constraint: None,
+};
+const SIG_CMP_INT: SigDesc = SigDesc {
+    params: &[SigType::Int, SigType::Int],
+    ret: SigType::Bool,
+    constraint: None,
+};
+const SIG_CMP_BYTE: SigDesc = SigDesc {
+    params: &[SigType::Byte, SigType::Byte],
+    ret: SigType::Bool,
+    constraint: None,
+};
+const SIG_CMP_DEC: SigDesc = SigDesc {
+    params: &[SigType::Decimal, SigType::Decimal],
+    ret: SigType::Bool,
+    constraint: None,
+};
+const SIG_CMP_FLOAT: SigDesc = SigDesc {
+    params: &[SigType::Float, SigType::Float],
+    ret: SigType::Bool,
+    constraint: None,
+};
+const SIG_CMP_BOOL: SigDesc = SigDesc {
+    params: &[SigType::Bool, SigType::Bool],
+    ret: SigType::Bool,
+    constraint: None,
+};
+const SIG_CMP_CHAR: SigDesc = SigDesc {
+    params: &[SigType::Char, SigType::Char],
+    ret: SigType::Bool,
+    constraint: None,
+};
+const SIG_CMP_TIME: SigDesc = SigDesc {
+    params: &[SigType::Time, SigType::Time],
+    ret: SigType::Bool,
+    constraint: None,
+};
+const SIG_CMP_DUR: SigDesc = SigDesc {
+    params: &[SigType::Duration, SigType::Duration],
+    ret: SigType::Bool,
+    constraint: None,
+};
+const SIG_MAKE_RANGE: SigDesc = SigDesc {
+    params: &[SigType::Int, SigType::Int],
+    ret: SigType::Range,
+    constraint: None,
+};
+const SIG_RANGE_BOUND: SigDesc = SigDesc {
+    params: &[SigType::Range],
+    ret: SigType::Int,
+    constraint: None,
+};
+const SIG_RANGE_TO_TEXT: SigDesc = SigDesc {
+    params: &[SigType::Range],
+    ret: SigType::Text,
+    constraint: None,
+};
+const SIG_DIFF_TIME: SigDesc = SigDesc {
+    params: &[SigType::Time, SigType::Time],
+    ret: SigType::Duration,
+    constraint: None,
+};
+const SIG_SHIFT_TIME: SigDesc = SigDesc {
+    params: &[SigType::Time, SigType::Duration],
+    ret: SigType::Time,
+    constraint: None,
+};
+const SIG_DUR_BIN: SigDesc = SigDesc {
+    params: &[SigType::Duration, SigType::Duration],
+    ret: SigType::Duration,
+    constraint: None,
+};
+const SIG_DUR_SCALE: SigDesc = SigDesc {
+    params: &[SigType::Duration, SigType::Int],
+    ret: SigType::Duration,
+    constraint: None,
+};
+const SIG_DUR_UN: SigDesc = SigDesc {
+    params: &[SigType::Duration],
+    ret: SigType::Duration,
+    constraint: None,
+};
+const SIG_LIST_UNCONS: SigDesc = SigDesc {
+    params: &[SigType::List(&SigType::Param(0))],
+    ret: SigType::Option(&SigType::Tuple(&[
+        SigType::Param(0),
+        SigType::List(&SigType::Param(0)),
+    ])),
+    constraint: None,
+};
+const SIG_EQUAL: SigDesc = SigDesc {
+    params: &[SigType::Param(0), SigType::Param(0)],
+    ret: SigType::Bool,
+    constraint: Some((0, SigAbility::Equal)),
+};
+
 #[must_use]
 pub const fn primitive_op(id: PrimId) -> Operation {
     let info = id.info();
     Operation {
         opcode: Some(Opcode::Prim),
         row: id as u32,
-        signature: info.signature,
+        sig: &info.sig,
         params: info.params,
         expansion: Expansion::None,
         literal: LiteralOp::None,
@@ -71,7 +198,7 @@ pub const fn host_op(id: HostOpId) -> Operation {
     Operation {
         opcode: Some(Opcode::Host),
         row: id as u32,
-        signature: info.signature,
+        sig: &info.sig,
         params: info.params,
         expansion: Expansion::None,
         literal: LiteralOp::None,
@@ -80,11 +207,11 @@ pub const fn host_op(id: HostOpId) -> Operation {
     }
 }
 
-const fn native(opcode: Opcode, signature: &'static str, params: &'static str) -> Operation {
+const fn native(opcode: Opcode, sig: &'static SigDesc, params: &'static str) -> Operation {
     Operation {
         opcode: Some(opcode),
         row: 0,
-        signature,
+        sig,
         params,
         expansion: Expansion::None,
         literal: LiteralOp::None,
@@ -118,7 +245,7 @@ fn comparison(base: CoreBase, cmp_op: CoreCmpOp) -> Operation {
             } else {
                 Opcode::LtInt
             },
-            "fn(Int, Int) : Bool",
+            &SIG_CMP_INT,
             "bb",
         ),
         CoreBase::Byte => native(
@@ -127,7 +254,7 @@ fn comparison(base: CoreBase, cmp_op: CoreCmpOp) -> Operation {
             } else {
                 Opcode::LtByte
             },
-            "fn(Byte, Byte) : Bool",
+            &SIG_CMP_BYTE,
             "bb",
         ),
         CoreBase::Decimal => native(
@@ -136,7 +263,7 @@ fn comparison(base: CoreBase, cmp_op: CoreCmpOp) -> Operation {
             } else {
                 Opcode::LtDecimal
             },
-            "fn(Decimal, Decimal) : Bool",
+            &SIG_CMP_DEC,
             "bb",
         ),
         CoreBase::Float => native(
@@ -145,7 +272,7 @@ fn comparison(base: CoreBase, cmp_op: CoreCmpOp) -> Operation {
             } else {
                 Opcode::LtFloat
             },
-            "fn(Float, Float) : Bool",
+            &SIG_CMP_FLOAT,
             "bb",
         ),
         CoreBase::Bool => native(
@@ -154,7 +281,7 @@ fn comparison(base: CoreBase, cmp_op: CoreCmpOp) -> Operation {
             } else {
                 Opcode::LtBool
             },
-            "fn(Bool, Bool) : Bool",
+            &SIG_CMP_BOOL,
             "bb",
         ),
         CoreBase::Char => native(
@@ -163,7 +290,7 @@ fn comparison(base: CoreBase, cmp_op: CoreCmpOp) -> Operation {
             } else {
                 Opcode::LtChar
             },
-            "fn(Char, Char) : Bool",
+            &SIG_CMP_CHAR,
             "bb",
         ),
         CoreBase::Time => native(
@@ -172,7 +299,7 @@ fn comparison(base: CoreBase, cmp_op: CoreCmpOp) -> Operation {
             } else {
                 Opcode::LtTime
             },
-            "fn(Time, Time) : Bool",
+            &SIG_CMP_TIME,
             "bb",
         ),
         CoreBase::Duration => native(
@@ -181,7 +308,7 @@ fn comparison(base: CoreBase, cmp_op: CoreCmpOp) -> Operation {
             } else {
                 Opcode::LtDuration
             },
-            "fn(Duration, Duration) : Bool",
+            &SIG_CMP_DUR,
             "bb",
         ),
     };
@@ -193,360 +320,96 @@ fn comparison(base: CoreBase, cmp_op: CoreCmpOp) -> Operation {
 pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
     let id = match prim {
         Prim::Sim(_) => return None,
-        Prim::Int(op) => match op {
-            CoreIntOp::Add => return Some(native(Opcode::AddInt, "fn(Int, Int) : Int", "bb")),
-            CoreIntOp::Sub => return Some(native(Opcode::SubInt, "fn(Int, Int) : Int", "bb")),
-            CoreIntOp::Mul => return Some(native(Opcode::MulInt, "fn(Int, Int) : Int", "bb")),
-            CoreIntOp::Div => return Some(native(Opcode::DivInt, "fn(Int, Int) : Int", "bb")),
-            CoreIntOp::Rem => return Some(native(Opcode::RemInt, "fn(Int, Int) : Int", "bb")),
-            CoreIntOp::Neg => return Some(native(Opcode::NegInt, "fn(Int) : Int", "b")),
-            CoreIntOp::Abs => PrimId::IntAbs,
-            CoreIntOp::Min => PrimId::IntMin,
-            CoreIntOp::Max => PrimId::IntMax,
-            CoreIntOp::Pow => PrimId::IntPow,
-            CoreIntOp::FloorDiv => PrimId::IntFloorDiv,
-            CoreIntOp::FloorMod => PrimId::IntFloorMod,
-            CoreIntOp::CheckedAdd => PrimId::IntCheckedAdd,
-            CoreIntOp::CheckedSub => PrimId::IntCheckedSub,
-            CoreIntOp::CheckedMul => PrimId::IntCheckedMul,
-            CoreIntOp::WrappingAdd => PrimId::IntWrappingAdd,
-            CoreIntOp::WrappingSub => PrimId::IntWrappingSub,
-            CoreIntOp::WrappingMul => PrimId::IntWrappingMul,
-            CoreIntOp::SaturatingAdd => PrimId::IntSaturatingAdd,
-            CoreIntOp::SaturatingSub => PrimId::IntSaturatingSub,
-            CoreIntOp::SaturatingMul => PrimId::IntSaturatingMul,
-            CoreIntOp::ToText => PrimId::IntToText,
-            CoreIntOp::ToDecimal => PrimId::IntToDecimal,
-            CoreIntOp::ToBig => PrimId::IntToBig,
-            CoreIntOp::ToFloat => PrimId::IntToFloat,
-            CoreIntOp::ToChar => PrimId::IntToChar,
-            CoreIntOp::ToByte => PrimId::IntToByte,
-            CoreIntOp::Seconds => PrimId::IntSeconds,
-            CoreIntOp::Milliseconds => PrimId::IntMilliseconds,
-            CoreIntOp::Microseconds => PrimId::IntMicroseconds,
-            CoreIntOp::Minutes => PrimId::IntMinutes,
-            CoreIntOp::Hours => PrimId::IntHours,
-            CoreIntOp::Days => PrimId::IntDays,
-            CoreIntOp::BitAnd => PrimId::IntBitAnd,
-            CoreIntOp::BitOr => PrimId::IntBitOr,
-            CoreIntOp::BitXor => PrimId::IntBitXor,
-            CoreIntOp::BitNot => PrimId::IntBitNot,
-            CoreIntOp::Shl => PrimId::IntShl,
-            CoreIntOp::Shr => PrimId::IntShr,
-            CoreIntOp::Ushr => PrimId::IntUshr,
-        },
-        Prim::Big(op) => match op {
-            CoreBigOp::Add => PrimId::BigintAdd,
-            CoreBigOp::Sub => PrimId::BigintSub,
-            CoreBigOp::Mul => PrimId::BigintMul,
-            CoreBigOp::Div => PrimId::BigintDiv,
-            CoreBigOp::Rem => PrimId::BigintRem,
-            CoreBigOp::Neg => PrimId::BigintNeg,
-            CoreBigOp::Abs => PrimId::BigintAbs,
-            CoreBigOp::Min => PrimId::BigintMin,
-            CoreBigOp::Max => PrimId::BigintMax,
-            CoreBigOp::Pow => PrimId::BigintPow,
-            CoreBigOp::FloorDiv => PrimId::BigintFloorDiv,
-            CoreBigOp::FloorMod => PrimId::BigintFloorMod,
-            CoreBigOp::ToInt => PrimId::BigintToInt,
-            CoreBigOp::ToText => PrimId::BigintToText,
-        },
-        Prim::Byte(op) => match op {
-            CoreByteOp::ToInt => PrimId::ByteToInt,
-            CoreByteOp::ToText => PrimId::ByteToText,
-        },
-        Prim::Dec(op) => match op {
-            CoreDecOp::Add => {
-                return Some(native(
-                    Opcode::AddDecimal,
-                    "fn(Decimal, Decimal) : Decimal",
-                    "bb",
-                ));
-            }
-            CoreDecOp::Sub => {
-                return Some(native(
-                    Opcode::SubDecimal,
-                    "fn(Decimal, Decimal) : Decimal",
-                    "bb",
-                ));
-            }
-            CoreDecOp::Mul => {
-                return Some(native(
-                    Opcode::MulDecimal,
-                    "fn(Decimal, Decimal) : Decimal",
-                    "bb",
-                ));
-            }
-            CoreDecOp::Div => {
-                return Some(native(
-                    Opcode::DivDecimal,
-                    "fn(Decimal, Decimal) : Decimal",
-                    "bb",
-                ));
-            }
-            CoreDecOp::Rem => {
-                return Some(native(
-                    Opcode::RemDecimal,
-                    "fn(Decimal, Decimal) : Decimal",
-                    "bb",
-                ));
-            }
-            CoreDecOp::Neg => {
-                return Some(native(Opcode::NegDecimal, "fn(Decimal) : Decimal", "b"));
-            }
-            CoreDecOp::Abs => PrimId::DecimalAbs,
-            CoreDecOp::Min => PrimId::DecimalMin,
-            CoreDecOp::Max => PrimId::DecimalMax,
-            CoreDecOp::Floor => PrimId::DecimalFloor,
-            CoreDecOp::Ceil => PrimId::DecimalCeil,
-            CoreDecOp::Round => PrimId::DecimalRound,
-            CoreDecOp::ToInt => PrimId::DecimalToInt,
-            CoreDecOp::ToText => PrimId::DecimalToText,
-            CoreDecOp::ToFixed => PrimId::DecimalToFixed,
-            CoreDecOp::ToFloat => PrimId::DecimalToFloat,
-        },
-        Prim::Float(op) => match op {
-            CoreFloatOp::Add => {
-                return Some(native(Opcode::AddFloat, "fn(Float, Float) : Float", "bb"));
-            }
-            CoreFloatOp::Sub => {
-                return Some(native(Opcode::SubFloat, "fn(Float, Float) : Float", "bb"));
-            }
-            CoreFloatOp::Mul => {
-                return Some(native(Opcode::MulFloat, "fn(Float, Float) : Float", "bb"));
-            }
-            CoreFloatOp::Div => {
-                return Some(native(Opcode::DivFloat, "fn(Float, Float) : Float", "bb"));
-            }
-            CoreFloatOp::Rem => {
-                return Some(native(Opcode::RemFloat, "fn(Float, Float) : Float", "bb"));
-            }
-            CoreFloatOp::Neg => return Some(native(Opcode::NegFloat, "fn(Float) : Float", "b")),
-            CoreFloatOp::Abs => PrimId::FloatAbs,
-            CoreFloatOp::Sqrt => PrimId::FloatSqrt,
-            CoreFloatOp::Floor => PrimId::FloatFloor,
-            CoreFloatOp::Ceil => PrimId::FloatCeil,
-            CoreFloatOp::Round => PrimId::FloatRound,
-            CoreFloatOp::IsNan => PrimId::FloatIsNan,
-            CoreFloatOp::IsInfinite => PrimId::FloatIsInfinite,
-            CoreFloatOp::ToDecimal => PrimId::FloatToDecimal,
-            CoreFloatOp::ToText => PrimId::FloatToText,
-            CoreFloatOp::Sin => PrimId::FloatSin,
-            CoreFloatOp::Cos => PrimId::FloatCos,
-            CoreFloatOp::Tan => PrimId::FloatTan,
-            CoreFloatOp::Asin => PrimId::FloatAsin,
-            CoreFloatOp::Acos => PrimId::FloatAcos,
-            CoreFloatOp::Atan2 => PrimId::FloatAtan2,
-            CoreFloatOp::Exp => PrimId::FloatExp,
-            CoreFloatOp::Ln => PrimId::FloatLn,
-            CoreFloatOp::Log10 => PrimId::FloatLog10,
-            CoreFloatOp::Pow => PrimId::FloatPow,
-            CoreFloatOp::Min => PrimId::FloatMin,
-            CoreFloatOp::Max => PrimId::FloatMax,
-            CoreFloatOp::ToInt => PrimId::FloatToInt,
-        },
-        Prim::Not => return Some(native(Opcode::Not, "fn(Bool) : Bool", "b")),
-        Prim::Cmp { base, op } => return Some(comparison(*base, *op)),
-        Prim::Char(op) => match op {
-            CoreCharOp::Code => PrimId::CharCode,
-            CoreCharOp::IsDigit => PrimId::CharIsAsciiDigit,
-            CoreCharOp::IsLetter => PrimId::CharIsAsciiLetter,
-            CoreCharOp::IsWhiteSpace => PrimId::CharIsAsciiWhiteSpace,
-            CoreCharOp::Lower => PrimId::CharAsciiLowercase,
-            CoreCharOp::Upper => PrimId::CharAsciiUppercase,
-            CoreCharOp::ToText => PrimId::CharToText,
-            CoreCharOp::Quoted => PrimId::CharQuoted,
-        },
-        Prim::Text(op) => match op {
-            CoreTextOp::Concat => PrimId::TextConcat,
-            CoreTextOp::ByteCount => PrimId::TextByteCount,
-            CoreTextOp::CharCount => PrimId::TextCharCount,
-            CoreTextOp::IsEmpty => PrimId::TextIsEmpty,
-            CoreTextOp::Chars => PrimId::TextChars,
-            CoreTextOp::FromChars => PrimId::TextFromChars,
-            CoreTextOp::Lines => PrimId::TextLines,
-            CoreTextOp::Words => PrimId::TextWords,
-            CoreTextOp::Split => PrimId::TextSplit,
-            CoreTextOp::Trim => PrimId::TextTrim,
-            CoreTextOp::TrimStart => PrimId::TextTrimStart,
-            CoreTextOp::TrimEnd => PrimId::TextTrimEnd,
-            CoreTextOp::StartsWith => PrimId::TextStartsWith,
-            CoreTextOp::EndsWith => PrimId::TextEndsWith,
-            CoreTextOp::Contains => PrimId::TextContains,
-            CoreTextOp::DropPrefix => PrimId::TextDropPrefix,
-            CoreTextOp::DropSuffix => PrimId::TextDropSuffix,
-            CoreTextOp::Replace => PrimId::TextReplace,
-            CoreTextOp::Repeat => PrimId::TextRepeat,
-            CoreTextOp::PadLeft => PrimId::TextPadLeft,
-            CoreTextOp::PadRight => PrimId::TextPadRight,
-            CoreTextOp::Lower => PrimId::TextAsciiLowercase,
-            CoreTextOp::Upper => PrimId::TextAsciiUppercase,
-            CoreTextOp::ToInt => PrimId::TextToInt,
-            CoreTextOp::ToBig => PrimId::TextToBig,
-            CoreTextOp::ToDecimal => PrimId::TextToDecimal,
-            CoreTextOp::ToFloat => PrimId::TextToFloat,
-            CoreTextOp::Join => PrimId::ListJoin,
-            CoreTextOp::Bytes => PrimId::TextBytes,
-            CoreTextOp::Quoted => PrimId::TextQuoted,
-            CoreTextOp::Find => PrimId::TextFind,
-            CoreTextOp::Rfind => PrimId::TextRfind,
-            CoreTextOp::SplitOnce => PrimId::TextSplitOnce,
-            CoreTextOp::RsplitOnce => PrimId::TextRsplitOnce,
-            CoreTextOp::Slice => PrimId::TextSlice,
-        },
-        Prim::Bytes(op) => match op {
-            CoreBytesOp::Size => PrimId::BytesSize,
-            CoreBytesOp::Get => PrimId::BytesGet,
-            CoreBytesOp::DecodeUtf8 => PrimId::BytesDecodeUtf8,
-            CoreBytesOp::Slice => PrimId::BytesSlice,
-            CoreBytesOp::Join => PrimId::BytesJoin,
-            CoreBytesOp::ToHex => PrimId::BytesToHex,
-            CoreBytesOp::FromHex => PrimId::BytesFromHex,
-            CoreBytesOp::ToBase64url => PrimId::BytesToBase64url,
-            CoreBytesOp::FromBase64url => PrimId::BytesFromBase64url,
-            CoreBytesOp::Empty => PrimId::BytesEmpty,
-            CoreBytesOp::Zeroed => PrimId::BytesZeroed,
-            CoreBytesOp::FromList => PrimId::BytesFromList,
-            CoreBytesOp::ToList => PrimId::BytesToList,
-            CoreBytesOp::FromU16Be => PrimId::BytesFromU16Be,
-            CoreBytesOp::FromU32Be => PrimId::BytesFromU32Be,
-            CoreBytesOp::FromI64Be => PrimId::BytesFromI64Be,
-            CoreBytesOp::U16BeAt => PrimId::BytesU16BeAt,
-            CoreBytesOp::U32BeAt => PrimId::BytesU32BeAt,
-            CoreBytesOp::I64BeAt => PrimId::BytesI64BeAt,
-            CoreBytesOp::IsEmpty => PrimId::BytesIsEmpty,
-            CoreBytesOp::CompareSliceAt => PrimId::BytesCompareSliceAt,
-            CoreBytesOp::Push => PrimId::BytesPush,
-            CoreBytesOp::Concat => PrimId::BytesConcat,
-            CoreBytesOp::Find => PrimId::BytesFind,
-            CoreBytesOp::FromU16Le => PrimId::BytesFromU16Le,
-            CoreBytesOp::FromU32Le => PrimId::BytesFromU32Le,
-            CoreBytesOp::FromI64Le => PrimId::BytesFromI64Le,
-            CoreBytesOp::U16LeAt => PrimId::BytesU16LeAt,
-            CoreBytesOp::U32LeAt => PrimId::BytesU32LeAt,
-            CoreBytesOp::I64LeAt => PrimId::BytesI64LeAt,
-            CoreBytesOp::FromF32Be => PrimId::BytesFromF32Be,
-            CoreBytesOp::FromF32Le => PrimId::BytesFromF32Le,
-            CoreBytesOp::FromF64Be => PrimId::BytesFromF64Be,
-            CoreBytesOp::FromF64Le => PrimId::BytesFromF64Le,
-            CoreBytesOp::F32BeAt => PrimId::BytesF32BeAt,
-            CoreBytesOp::F32LeAt => PrimId::BytesF32LeAt,
-            CoreBytesOp::F64BeAt => PrimId::BytesF64BeAt,
-            CoreBytesOp::F64LeAt => PrimId::BytesF64LeAt,
-        },
-        Prim::Unicode16(op) => match op {
-            CoreUnicodeOp::Graphemes => PrimId::Unicode16Graphemes,
-            CoreUnicodeOp::DisplayWidth => PrimId::Unicode16DisplayWidth,
-            CoreUnicodeOp::NormalizeNfc => PrimId::Unicode16NormalizeNfc,
-            CoreUnicodeOp::Lowercase => PrimId::Unicode16Lowercase,
-            CoreUnicodeOp::Uppercase => PrimId::Unicode16Uppercase,
-            CoreUnicodeOp::Letter => PrimId::Unicode16Letter,
-            CoreUnicodeOp::Digit => PrimId::Unicode16Digit,
-        },
-        Prim::Crypto(op) => match op {
-            CoreCryptoOp::Sha512 => PrimId::CryptoSha512,
-            CoreCryptoOp::HmacSha512 => PrimId::CryptoHmacSha512,
-            CoreCryptoOp::Blake3 => PrimId::CryptoBlake3,
-            CoreCryptoOp::Ed25519PublicKey => PrimId::CryptoEd25519PublicKey,
-            CoreCryptoOp::Ed25519Sign => PrimId::CryptoEd25519Sign,
-            CoreCryptoOp::P256PublicKey => PrimId::CryptoP256PublicKey,
-            CoreCryptoOp::P256Sign => PrimId::CryptoP256Sign,
-            CoreCryptoOp::Sha256 => PrimId::CryptoSha256,
-            CoreCryptoOp::HmacSha256 => PrimId::CryptoHmacSha256,
-            CoreCryptoOp::ConstantTimeEq => PrimId::CryptoConstantTimeEq,
-            CoreCryptoOp::Seal => PrimId::CryptoSeal,
-            CoreCryptoOp::Open => PrimId::CryptoOpen,
-            CoreCryptoOp::HashPassword => PrimId::CryptoHashPassword,
-            CoreCryptoOp::VerifyPassword => PrimId::CryptoVerifyPassword,
-            CoreCryptoOp::HmacSha1 => PrimId::CryptoHmacSha1,
-            CoreCryptoOp::VerifySignature => PrimId::CryptoVerifySignature,
-        },
-        Prim::Regex(op) => match op {
-            CoreRegexOp::ValidatePattern => PrimId::RegexValidatePattern,
-            CoreRegexOp::MatchCaptures => PrimId::RegexMatchCaptures,
-            CoreRegexOp::ReplacePattern => PrimId::RegexReplacePattern,
-            CoreRegexOp::SplitPattern => PrimId::RegexSplitPattern,
-        },
-        Prim::Compress(op) => match op {
-            CoreCompressOp::Gzip => PrimId::CompressGzip,
-            CoreCompressOp::Gunzip => PrimId::CompressGunzip,
-            CoreCompressOp::Deflate => PrimId::CompressDeflate,
-            CoreCompressOp::Inflate => PrimId::CompressInflate,
-            CoreCompressOp::ZstdCompress => PrimId::CompressZstdCompress,
-            CoreCompressOp::ZstdDecompress => PrimId::CompressZstdDecompress,
-        },
-        Prim::Tz(op) => match op {
-            CoreTzOp::AtZone => PrimId::TzAtZone,
-            CoreTzOp::ResolveLocalZone => PrimId::TzResolveLocalZone,
-        },
-        Prim::Json(op) => match op {
-            CoreJsonOp::EscapeText => PrimId::JsonEscapeText,
-            CoreJsonOp::Tokenize => PrimId::JsonTokenize,
-        },
-        Prim::Range(op) => match op {
-            CoreRangeOp::Make => {
-                return Some(native(Opcode::MakeRange, "fn(Int, Int) : Range", "bb"));
-            }
-            CoreRangeOp::Start => return Some(native(Opcode::RangeStart, "fn(Range) : Int", "b")),
-            CoreRangeOp::End => return Some(native(Opcode::RangeEnd, "fn(Range) : Int", "b")),
-            CoreRangeOp::ToText => {
-                return Some(Operation {
-                    opcode: None,
-                    row: 0,
-                    signature: "fn(Range) : Text",
-                    params: "b",
-                    expansion: Expansion::RangeToText,
-                    literal: LiteralOp::None,
-                    compare: false,
-                    reverse: false,
+        Prim::Int(op) => match op.prim_id() {
+            Some(id) => id,
+            None => {
+                return Some(match op {
+                    CoreIntOp::Add => native(Opcode::AddInt, &SIG_INT_BIN, "bb"),
+                    CoreIntOp::Sub => native(Opcode::SubInt, &SIG_INT_BIN, "bb"),
+                    CoreIntOp::Mul => native(Opcode::MulInt, &SIG_INT_BIN, "bb"),
+                    CoreIntOp::Div => native(Opcode::DivInt, &SIG_INT_BIN, "bb"),
+                    CoreIntOp::Rem => native(Opcode::RemInt, &SIG_INT_BIN, "bb"),
+                    CoreIntOp::Neg => native(Opcode::NegInt, &SIG_INT_UN, "b"),
+                    _ => return None,
                 });
             }
-            CoreRangeOp::ToList => PrimId::RangeToList,
-            CoreRangeOp::Contains => PrimId::RangeContains,
         },
-        Prim::Time(op) => match op {
-            CoreTimeOp::Sub => {
-                return Some(native(Opcode::DiffTime, "fn(Time, Time) : Duration", "bb"));
+        Prim::Big(op) => op.prim_id(),
+        Prim::Byte(op) => op.prim_id(),
+        Prim::Dec(op) => match op.prim_id() {
+            Some(id) => id,
+            None => {
+                return Some(match op {
+                    CoreDecOp::Add => native(Opcode::AddDecimal, &SIG_DEC_BIN, "bb"),
+                    CoreDecOp::Sub => native(Opcode::SubDecimal, &SIG_DEC_BIN, "bb"),
+                    CoreDecOp::Mul => native(Opcode::MulDecimal, &SIG_DEC_BIN, "bb"),
+                    CoreDecOp::Div => native(Opcode::DivDecimal, &SIG_DEC_BIN, "bb"),
+                    CoreDecOp::Rem => native(Opcode::RemDecimal, &SIG_DEC_BIN, "bb"),
+                    CoreDecOp::Neg => native(Opcode::NegDecimal, &SIG_DEC_UN, "b"),
+                    _ => return None,
+                });
             }
-            CoreTimeOp::Add => {
-                return Some(native(Opcode::AddTime, "fn(Time, Duration) : Time", "bb"));
+        },
+        Prim::Float(op) => match op.prim_id() {
+            Some(id) => id,
+            None => {
+                return Some(match op {
+                    CoreFloatOp::Add => native(Opcode::AddFloat, &SIG_FLOAT_BIN, "bb"),
+                    CoreFloatOp::Sub => native(Opcode::SubFloat, &SIG_FLOAT_BIN, "bb"),
+                    CoreFloatOp::Mul => native(Opcode::MulFloat, &SIG_FLOAT_BIN, "bb"),
+                    CoreFloatOp::Div => native(Opcode::DivFloat, &SIG_FLOAT_BIN, "bb"),
+                    CoreFloatOp::Rem => native(Opcode::RemFloat, &SIG_FLOAT_BIN, "bb"),
+                    CoreFloatOp::Neg => native(Opcode::NegFloat, &SIG_FLOAT_UN, "b"),
+                    _ => return None,
+                });
             }
-            CoreTimeOp::SubDur => {
-                return Some(native(Opcode::SubTime, "fn(Time, Duration) : Time", "bb"));
+        },
+        Prim::Not => return Some(native(Opcode::Not, &SIG_BOOL_UN, "b")),
+        Prim::Cmp { base, op } => return Some(comparison(*base, *op)),
+        Prim::Char(op) => op.prim_id(),
+        Prim::Text(op) => op.prim_id(),
+        Prim::Bytes(op) => op.prim_id(),
+        Prim::Unicode16(op) => op.prim_id(),
+        Prim::Crypto(op) => op.prim_id(),
+        Prim::Regex(op) => op.prim_id(),
+        Prim::Compress(op) => op.prim_id(),
+        Prim::Tz(op) => op.prim_id(),
+        Prim::Json(op) => op.prim_id(),
+        Prim::Range(op) => match op.prim_id() {
+            Some(id) => id,
+            None => {
+                return Some(match op {
+                    CoreRangeOp::Make => native(Opcode::MakeRange, &SIG_MAKE_RANGE, "bb"),
+                    CoreRangeOp::Start => native(Opcode::RangeStart, &SIG_RANGE_BOUND, "b"),
+                    CoreRangeOp::End => native(Opcode::RangeEnd, &SIG_RANGE_BOUND, "b"),
+                    CoreRangeOp::ToText => Operation {
+                        opcode: None,
+                        row: 0,
+                        sig: &SIG_RANGE_TO_TEXT,
+                        params: "b",
+                        expansion: Expansion::RangeToText,
+                        literal: LiteralOp::None,
+                        compare: false,
+                        reverse: false,
+                    },
+                    _ => return None,
+                });
             }
-            CoreTimeOp::DurAdd => {
-                return Some(native(
-                    Opcode::AddDuration,
-                    "fn(Duration, Duration) : Duration",
-                    "bb",
-                ));
+        },
+        Prim::Time(op) => match op.prim_id() {
+            Some(id) => id,
+            None => {
+                return Some(match op {
+                    CoreTimeOp::Sub => native(Opcode::DiffTime, &SIG_DIFF_TIME, "bb"),
+                    CoreTimeOp::Add => native(Opcode::AddTime, &SIG_SHIFT_TIME, "bb"),
+                    CoreTimeOp::SubDur => native(Opcode::SubTime, &SIG_SHIFT_TIME, "bb"),
+                    CoreTimeOp::DurAdd => native(Opcode::AddDuration, &SIG_DUR_BIN, "bb"),
+                    CoreTimeOp::DurSub => native(Opcode::SubDuration, &SIG_DUR_BIN, "bb"),
+                    CoreTimeOp::DurMul => native(Opcode::ScaleDuration, &SIG_DUR_SCALE, "bb"),
+                    CoreTimeOp::DurNeg => native(Opcode::NegDuration, &SIG_DUR_UN, "b"),
+                    _ => return None,
+                });
             }
-            CoreTimeOp::DurSub => {
-                return Some(native(
-                    Opcode::SubDuration,
-                    "fn(Duration, Duration) : Duration",
-                    "bb",
-                ));
-            }
-            CoreTimeOp::DurMul => {
-                return Some(native(
-                    Opcode::ScaleDuration,
-                    "fn(Duration, Int) : Duration",
-                    "bb",
-                ));
-            }
-            CoreTimeOp::DurNeg => {
-                return Some(native(Opcode::NegDuration, "fn(Duration) : Duration", "b"));
-            }
-            CoreTimeOp::CheckedAdd => PrimId::TimeCheckedAdd,
-            CoreTimeOp::ToText => PrimId::TimeToText,
-            CoreTimeOp::Parse => PrimId::TimeParse,
-            CoreTimeOp::InMilliseconds => PrimId::DurationInMilliseconds,
-            CoreTimeOp::FromUnixMicros => PrimId::TimeFromUnixMicros,
-            CoreTimeOp::UnixMicros => PrimId::TimeUnixMicros,
-            CoreTimeOp::InMicroseconds => PrimId::DurationInMicroseconds,
-            CoreTimeOp::InSeconds => PrimId::DurationInSeconds,
-            CoreTimeOp::DurToText => PrimId::DurationToText,
         },
         Prim::List { op, .. } => match op {
             ListOp::Lit(_) => {
@@ -555,35 +418,23 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
                 return Some(out);
             }
             ListOp::Zip(_) => return Some(primitive_op(PrimId::ListZip)),
-            ListOp::Nullary(n) => match n {
-                CoreListNullaryOp::Uncons => {
-                    return Some(Operation {
-                        opcode: None,
-                        row: 0,
-                        signature: "fn(List(T)) : Option((T, List(T)))",
-                        params: "o",
-                        expansion: Expansion::ListUncons,
-                        literal: LiteralOp::None,
-                        compare: false,
-                        reverse: false,
-                    });
-                }
-                CoreListNullaryOp::Size => PrimId::ListSize,
-                CoreListNullaryOp::IsEmpty => PrimId::ListIsEmpty,
-                CoreListNullaryOp::Get => PrimId::ListGet,
-                CoreListNullaryOp::First => PrimId::ListFirst,
-                CoreListNullaryOp::Last => PrimId::ListLast,
-                CoreListNullaryOp::Append => PrimId::ListAppend,
-                CoreListNullaryOp::Prepend => PrimId::ListPrepend,
-                CoreListNullaryOp::Concat => PrimId::ListConcat,
-                CoreListNullaryOp::Reverse => PrimId::ListReverse,
-                CoreListNullaryOp::Take => PrimId::ListTake,
-                CoreListNullaryOp::Drop => PrimId::ListDrop,
-                CoreListNullaryOp::Set => PrimId::ListSet,
-                CoreListNullaryOp::RemoveAt => PrimId::ListRemoveAt,
-                CoreListNullaryOp::Enumerate => PrimId::ListEnumerate,
-                CoreListNullaryOp::Contains => PrimId::ListContains,
-                CoreListNullaryOp::Unique => PrimId::ListUnique,
+            ListOp::Nullary(n) => match n.prim_id() {
+                Some(id) => id,
+                None => match n {
+                    CoreListNullaryOp::Uncons => {
+                        return Some(Operation {
+                            opcode: None,
+                            row: 0,
+                            sig: &SIG_LIST_UNCONS,
+                            params: "o",
+                            expansion: Expansion::ListUncons,
+                            literal: LiteralOp::None,
+                            compare: false,
+                            reverse: false,
+                        });
+                    }
+                    _ => return None,
+                },
             },
         },
         Prim::Map { op, .. } => match op {
@@ -592,192 +443,16 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
                 out.literal = LiteralOp::Map;
                 return Some(out);
             }
-            MapOp::Nullary(n) => match n {
-                CoreMapNullaryOp::Empty => PrimId::MapEmpty,
-                CoreMapNullaryOp::Size => PrimId::MapSize,
-                CoreMapNullaryOp::IsEmpty => PrimId::MapIsEmpty,
-                CoreMapNullaryOp::Get => PrimId::MapGet,
-                CoreMapNullaryOp::Has => PrimId::MapHas,
-                CoreMapNullaryOp::Set => PrimId::MapSet,
-                CoreMapNullaryOp::Remove => PrimId::MapRemove,
-                CoreMapNullaryOp::Keys => PrimId::MapKeys,
-                CoreMapNullaryOp::Values => PrimId::MapValues,
-                CoreMapNullaryOp::Entries => PrimId::MapEntries,
-                CoreMapNullaryOp::OfList => PrimId::ListToMap,
-                CoreMapNullaryOp::Take => PrimId::MapTake,
-            },
+            MapOp::Nullary(n) => n.prim_id(),
         },
-        Prim::Set { op, .. } => match op {
-            CoreSetOp::Empty => PrimId::SetEmpty,
-            CoreSetOp::Size => PrimId::SetSize,
-            CoreSetOp::IsEmpty => PrimId::SetIsEmpty,
-            CoreSetOp::Has => PrimId::SetHas,
-            CoreSetOp::Add => PrimId::SetAdd,
-            CoreSetOp::Remove => PrimId::SetRemove,
-            CoreSetOp::Union => PrimId::SetUnion,
-            CoreSetOp::Intersection => PrimId::SetIntersection,
-            CoreSetOp::Difference => PrimId::SetDifference,
-            CoreSetOp::ToList => PrimId::SetToList,
-            CoreSetOp::OfList => PrimId::ListToSet,
-        },
-        Prim::Eq(_) => return Some(native(Opcode::Equal, "fn(T, T) : Bool", "bb")),
+        Prim::Set { op, .. } => op.prim_id(),
+        Prim::Eq(_) => return Some(native(Opcode::Equal, &SIG_EQUAL, "bb")),
         Prim::Structural(_) => PrimId::TextStructural,
         Prim::Io(op) => {
             let host = match op {
-                IoOp::Process(op, _) => match op {
-                    mo_def::core_ops::CoreProcessOp::ProcessesSpawn => HostOpId::ProcessesSpawn,
-                    mo_def::core_ops::CoreProcessOp::ProcessesSpawnLinked => {
-                        HostOpId::ProcessesSpawnLinked
-                    }
-                    mo_def::core_ops::CoreProcessOp::ProcessesOpenMailbox => {
-                        HostOpId::ProcessesOpenMailbox
-                    }
-                    mo_def::core_ops::CoreProcessOp::ProcessesMonitor => HostOpId::ProcessesMonitor,
-                    mo_def::core_ops::CoreProcessOp::PidSend => HostOpId::PidSend,
-                    mo_def::core_ops::CoreProcessOp::PidSendWait => HostOpId::PidSendWait,
-                    mo_def::core_ops::CoreProcessOp::PidAlive => HostOpId::PidAlive,
-                    mo_def::core_ops::CoreProcessOp::PidId => HostOpId::PidId,
-                    mo_def::core_ops::CoreProcessOp::MailboxReceive => HostOpId::MailboxReceive,
-                    mo_def::core_ops::CoreProcessOp::MailboxReceiveSignal => {
-                        HostOpId::MailboxReceiveSignal
-                    }
-                    mo_def::core_ops::CoreProcessOp::MailboxTrapExits => HostOpId::MailboxTrapExits,
-                    mo_def::core_ops::CoreProcessOp::MailboxLen => HostOpId::MailboxLen,
-                    mo_def::core_ops::CoreProcessOp::MailboxClose => HostOpId::MailboxClose,
-                },
+                IoOp::Process(op, _) => op.host_op_id(),
                 IoOp::ProcessSwap(_, _) => HostOpId::ProcessSwap,
-                IoOp::Nullary(n) => match n {
-                    CoreIoNullaryOp::ProcessesMaxChildren => HostOpId::ProcessesMaxChildren,
-                    CoreIoNullaryOp::ProcessesDemonitor => HostOpId::ProcessesDemonitor,
-                    CoreIoNullaryOp::ProcessesLink => HostOpId::ProcessesLink,
-                    CoreIoNullaryOp::ProcessesUnlink => HostOpId::ProcessesUnlink,
-                    CoreIoNullaryOp::ProcessesStop => HostOpId::ProcessesStop,
-                    CoreIoNullaryOp::ProcessesSelfId => HostOpId::ProcessesSelfId,
-                    CoreIoNullaryOp::ProcessesAlive => HostOpId::ProcessesAlive,
-                    CoreIoNullaryOp::ProcessesSimulated => HostOpId::ProcessesSimulated,
-                    CoreIoNullaryOp::ProcessesCodeUpgraded => HostOpId::ProcessCodeUpgraded,
-                    CoreIoNullaryOp::HttpServerAllowBind => HostOpId::HttpServerAllowBind,
-                    CoreIoNullaryOp::HttpServerListen => HostOpId::HttpServerListen,
-                    CoreIoNullaryOp::HttpServerFake => HostOpId::HttpServerFake,
-                    CoreIoNullaryOp::HttpServerFakeOpen => HostOpId::HttpServerFakeOpen,
-                    CoreIoNullaryOp::HttpServerFakeWs => HostOpId::HttpServerFakeWs,
-                    CoreIoNullaryOp::HttpListenerPort => HostOpId::HttpListenerPort,
-                    CoreIoNullaryOp::HttpListenerAcceptSpawn => HostOpId::HttpListenerAcceptSpawn,
-                    CoreIoNullaryOp::HttpListenerClose => HostOpId::HttpListenerClose,
-                    CoreIoNullaryOp::HttpExchangeRequest => HostOpId::HttpExchangeRequest,
-                    CoreIoNullaryOp::HttpExchangeBodyReader => HostOpId::HttpExchangeBodyReader,
-                    CoreIoNullaryOp::HttpExchangeRespond => HostOpId::HttpExchangeRespond,
-                    CoreIoNullaryOp::HttpExchangeStartStream => HostOpId::HttpExchangeStartStream,
-                    CoreIoNullaryOp::HttpExchangeStartSse => HostOpId::HttpExchangeStartSse,
-                    CoreIoNullaryOp::HttpExchangeUpgradeWs => HostOpId::HttpExchangeUpgradeWs,
-                    CoreIoNullaryOp::HttpBodyReaderNext => HostOpId::HttpBodyReaderNext,
-                    CoreIoNullaryOp::HttpBodyWriterWrite => HostOpId::HttpBodyWriterWrite,
-                    CoreIoNullaryOp::HttpBodyWriterFinish => HostOpId::HttpBodyWriterFinish,
-                    CoreIoNullaryOp::HttpSseSend => HostOpId::HttpSseSend,
-                    CoreIoNullaryOp::HttpSsePing => HostOpId::HttpSsePing,
-                    CoreIoNullaryOp::HttpSseClose => HostOpId::HttpSseClose,
-                    CoreIoNullaryOp::HttpWsReceive => HostOpId::HttpWsReceive,
-                    CoreIoNullaryOp::HttpWsSendText => HostOpId::HttpWsSendText,
-                    CoreIoNullaryOp::HttpWsSendBytes => HostOpId::HttpWsSendBytes,
-                    CoreIoNullaryOp::HttpWsPing => HostOpId::HttpWsPing,
-                    CoreIoNullaryOp::HttpWsClose => HostOpId::HttpWsClose,
-                    CoreIoNullaryOp::ArgsList => HostOpId::ArgsList,
-                    CoreIoNullaryOp::EnvGet => HostOpId::EnvGet,
-                    CoreIoNullaryOp::Print => HostOpId::ConsolePrint,
-                    CoreIoNullaryOp::PrintError => HostOpId::ConsoleError,
-                    CoreIoNullaryOp::ReadLine => HostOpId::ConsoleReadLine,
-                    CoreIoNullaryOp::Printed => HostOpId::ConsolePrinted,
-                    CoreIoNullaryOp::PrintedErrors => HostOpId::ConsolePrintedErrors,
-                    CoreIoNullaryOp::WriteText => HostOpId::FilesWriteText,
-                    CoreIoNullaryOp::AppendText => HostOpId::FilesAppendText,
-                    CoreIoNullaryOp::Remove => HostOpId::FilesRemove,
-                    CoreIoNullaryOp::MakeFolder => HostOpId::FilesMakeFolder,
-                    CoreIoNullaryOp::ReadOnly => HostOpId::FilesReadOnly,
-                    CoreIoNullaryOp::Now => HostOpId::ClockNow,
-                    CoreIoNullaryOp::Sleep => HostOpId::ClockSleep,
-                    CoreIoNullaryOp::RandomInt => HostOpId::RandomInt,
-                    CoreIoNullaryOp::ConsoleFake => HostOpId::ConsoleFake,
-                    CoreIoNullaryOp::ConsoleFakeInput => HostOpId::ConsoleFakeInput,
-                    CoreIoNullaryOp::EnvToMap => HostOpId::EnvToMap,
-                    CoreIoNullaryOp::ConsoleWrite => HostOpId::ConsoleWrite,
-                    CoreIoNullaryOp::ConsoleWriteError => HostOpId::ConsoleWriteError,
-                    CoreIoNullaryOp::ConsoleFlush => HostOpId::ConsoleFlush,
-                    CoreIoNullaryOp::ConsoleReadBytes => HostOpId::ConsoleReadBytes,
-                    CoreIoNullaryOp::ConsoleWriteBytes => HostOpId::ConsoleWriteBytes,
-                    CoreIoNullaryOp::ConsoleIsatty => HostOpId::ConsoleIsatty,
-                    CoreIoNullaryOp::ConsoleFakeBytes => HostOpId::ConsoleFakeBytes,
-                    CoreIoNullaryOp::ConsoleWrittenBytes => HostOpId::ConsoleWrittenBytes,
-                    CoreIoNullaryOp::ConnectionSetTimeouts => HostOpId::ConnectionSetTimeouts,
-                    CoreIoNullaryOp::ConnectionRecycle => HostOpId::ConnectionRecycle,
-                    CoreIoNullaryOp::NetworkConnectUnix => HostOpId::NetworkConnectUnix,
-                    CoreIoNullaryOp::ConnectionWsHandshakeKey => HostOpId::ConnectionWsHandshakeKey,
-                    CoreIoNullaryOp::ConnectionWsEncodeFrame => HostOpId::ConnectionWsEncodeFrame,
-                    CoreIoNullaryOp::ConnectionWsDecodeFrame => HostOpId::ConnectionWsDecodeFrame,
-                    CoreIoNullaryOp::CommandWithEnv => HostOpId::CommandWithEnv,
-                    CoreIoNullaryOp::CommandAllowWorkspacePaths => {
-                        HostOpId::CommandAllowWorkspacePaths
-                    }
-                    CoreIoNullaryOp::CommandAllowReadPath => HostOpId::CommandAllowReadPath,
-                    CoreIoNullaryOp::CommandProcessWriteStdin => HostOpId::CommandProcessWriteStdin,
-                    CoreIoNullaryOp::CommandProcessCloseStdin => HostOpId::CommandProcessCloseStdin,
-                    CoreIoNullaryOp::ClockMonotonic => HostOpId::ClockMonotonic,
-                    CoreIoNullaryOp::FilesInMemoryBytes => HostOpId::FilesInMemoryBytes,
-                    CoreIoNullaryOp::FilesStat => HostOpId::FilesStat,
-                    CoreIoNullaryOp::ReadfilesStat => HostOpId::ReadfilesStat,
-                    CoreIoNullaryOp::FilesRemoveFolder => HostOpId::FilesRemoveFolder,
-                    CoreIoNullaryOp::FilesRemoveAll => HostOpId::FilesRemoveAll,
-                    CoreIoNullaryOp::FilesTempFolder => HostOpId::FilesTempFolder,
-                    CoreIoNullaryOp::FilesInMemory => HostOpId::FilesInMemory,
-                    CoreIoNullaryOp::FilesCrash => HostOpId::FilesCrash,
-                    CoreIoNullaryOp::ClockFixed => HostOpId::ClockFixed,
-                    CoreIoNullaryOp::ClockWithJitter => HostOpId::ClockWithJitter,
-                    CoreIoNullaryOp::RandomSeeded => HostOpId::RandomSeeded,
-                    CoreIoNullaryOp::ArgsOf => HostOpId::ArgsOf,
-                    CoreIoNullaryOp::EnvOf => HostOpId::EnvOf,
-                    CoreIoNullaryOp::Connect => HostOpId::NetworkConnect,
-                    CoreIoNullaryOp::ConnectSecure => HostOpId::NetworkConnectSecure,
-                    CoreIoNullaryOp::Send => HostOpId::ConnectionSend,
-                    CoreIoNullaryOp::Receive => HostOpId::ConnectionReceive,
-                    CoreIoNullaryOp::NetworkFake => HostOpId::NetworkFake,
-                    CoreIoNullaryOp::NetworkWithChaos => HostOpId::NetworkWithChaos,
-                    CoreIoNullaryOp::AllowHosts => HostOpId::NetworkAllowHosts,
-                    CoreIoNullaryOp::SqliteOpen => HostOpId::SqliteOpen,
-                    CoreIoNullaryOp::SqliteFake => HostOpId::SqliteFake,
-                    CoreIoNullaryOp::SqliteWithChaos => HostOpId::SqliteWithChaos,
-                    CoreIoNullaryOp::SqliteRun => HostOpId::SqliteRun,
-                    CoreIoNullaryOp::SqliteQuery => HostOpId::SqliteQuery,
-                    CoreIoNullaryOp::SqliteExecute => HostOpId::SqliteExecute,
-                    CoreIoNullaryOp::SqliteExecBatch => HostOpId::SqliteExecBatch,
-                    CoreIoNullaryOp::CommandRunExec => HostOpId::CommandRunExec,
-                    CoreIoNullaryOp::CommandWithin => HostOpId::CommandWithin,
-                    CoreIoNullaryOp::CommandAllowPrograms => HostOpId::CommandAllowPrograms,
-                    CoreIoNullaryOp::CommandFake => HostOpId::CommandFake,
-                    CoreIoNullaryOp::SecureRandomBytes => HostOpId::SecurerandomBytes,
-                    CoreIoNullaryOp::SecureRandomSeeded => HostOpId::SecurerandomSeeded,
-                    CoreIoNullaryOp::WriteBytes => HostOpId::FilesWriteBytes,
-                    CoreIoNullaryOp::Rename => HostOpId::FilesRename,
-                    CoreIoNullaryOp::FileOpen => HostOpId::FilesOpen,
-                    CoreIoNullaryOp::FileReadAt => HostOpId::FilesReadAt,
-                    CoreIoNullaryOp::FileWriteAt => HostOpId::FilesWriteAt,
-                    CoreIoNullaryOp::FileSize => HostOpId::FilesSize,
-                    CoreIoNullaryOp::FileTruncate => HostOpId::FilesTruncate,
-                    CoreIoNullaryOp::FileSync => HostOpId::FilesSync,
-                    CoreIoNullaryOp::FileLockShared => HostOpId::FilesLockShared,
-                    CoreIoNullaryOp::FileLockExclusive => HostOpId::FilesLockExclusive,
-                    CoreIoNullaryOp::FileUnlock => HostOpId::FilesUnlock,
-                    CoreIoNullaryOp::ReadFileOpen => HostOpId::ReadfilesOpen,
-                    CoreIoNullaryOp::NetworkFakeScripted => HostOpId::NetworkFakeScripted,
-                    CoreIoNullaryOp::NetworkRecordedCalls => HostOpId::NetworkRecordedCalls,
-                    CoreIoNullaryOp::SqliteStats => HostOpId::SqliteStats,
-                    CoreIoNullaryOp::SqliteResetStats => HostOpId::SqliteResetStats,
-                    CoreIoNullaryOp::CommandAllowLoopback => HostOpId::CommandAllowLoopback,
-                    CoreIoNullaryOp::CommandSpawnExec => HostOpId::CommandSpawnExec,
-                    CoreIoNullaryOp::CommandProcessPid => HostOpId::CommandProcessPid,
-                    CoreIoNullaryOp::CommandProcessAlive => HostOpId::CommandProcessAlive,
-                    CoreIoNullaryOp::CommandProcessKill => HostOpId::CommandProcessKill,
-                    CoreIoNullaryOp::CommandProcessWait => HostOpId::CommandProcessWait,
-                    CoreIoNullaryOp::CommandProcessPoll => HostOpId::CommandProcessPoll,
-                },
+                IoOp::Nullary(n) => n.host_op_id(),
                 IoOp::ReadText { ro: false } => HostOpId::FilesReadText,
                 IoOp::ReadText { ro: true } => HostOpId::ReadfilesReadText,
                 IoOp::ReadBytes { ro: false } => HostOpId::FilesReadBytes,

@@ -5,6 +5,7 @@ pub mod diag;
 pub mod path;
 pub mod render;
 pub mod source;
+pub mod toml;
 pub mod utf8;
 
 #[cfg(test)]
@@ -21,3 +22,7 @@ pub use render::{
     render_diagnostic, render_diagnostic_default, render_totals_json, render_version_json,
 };
 pub use source::{LineCol, NO_FILE, SourceError, SourceFile, SourceMap, Span};
+pub use toml::{
+    TomlDocument, TomlError, TomlSection, TomlValue, is_forbidden_exec_key, parse_toml_bytes,
+    parse_toml_str,
+};

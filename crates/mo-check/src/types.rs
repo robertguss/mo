@@ -4,54 +4,19 @@ use mo_def::limits::MO_LIMIT_TYPE_PARAMETERS;
 
 use crate::ids::{ModuleId, NativeSigId, SymRef, TypeId};
 
-pub const CAPABILITY_NAMES: [&str; 27] = [
-    "Args",
-    "Env",
-    "Console",
-    "Files",
-    "ReadFiles",
-    "Clock",
-    "Random",
-    "Network",
-    "Connection",
-    "Sqlite",
-    "Sqlite.Database",
-    "Command",
-    "SecureRandom",
-    "Files.File",
-    "Command.Process",
-    "Processes",
-    "Pid",
-    "Mailbox",
-    "MonitorRef",
-    "ProcessId",
-    "HttpServer",
-    "HttpServer.Listener",
-    "HttpServer.Exchange",
-    "HttpServer.BodyReader",
-    "HttpServer.BodyWriter",
-    "HttpServer.SseStream",
-    "HttpServer.WebSocket",
-];
+pub const CAPABILITY_NAMES: [&str; 27] = mo_def::Capability::USER_NAMES;
 
 #[must_use]
 pub fn is_capability_name(name: &str) -> bool {
-    CAPABILITY_NAMES.contains(&name)
+    mo_def::Capability::from_name(name).is_some_and(mo_def::Capability::is_user_capability)
 }
 
 #[must_use]
 pub fn capability_allowed<S: AsRef<str>>(allowed: &[S], capability: &str) -> bool {
-    if capability == "Files.File" {
-        return allowed
-            .iter()
-            .any(|name| matches!(name.as_ref(), "Files.File" | "Files" | "ReadFiles"));
+    if let Some(cap) = mo_def::Capability::from_name(capability) {
+        return (mo_def::Capability::allow_list_to_mask(allowed) & cap.mask_bit()) != 0;
     }
-    let opener = match capability {
-        "Connection" => "Network",
-        "Pid" | "Mailbox" | "MonitorRef" | "ProcessId" => "Processes",
-        "ReadFiles" => "Files",
-        other => other.split('.').next().unwrap_or(other),
-    };
+    let opener = capability.split('.').next().unwrap_or(capability);
     allowed
         .iter()
         .any(|name| name.as_ref() == capability || name.as_ref() == opener)
