@@ -221,6 +221,10 @@ impl HybridCoordinator {
             .clone()
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "spawning an actor host takes bundle, context, bytecode, service index, names, and shared native handle"
+    )]
     fn spawn_new_actor_host(
         &self,
         bundle: &[u8],
@@ -229,6 +233,7 @@ impl HybridCoordinator {
         svc_idx: u32,
         name: &str,
         module_name: &str,
+        shared_native: Option<mo_vm::SharedNativeCode>,
     ) -> Result<(Arc<DurableActorHost>, PathBuf), String> {
         validate_actor_name(name)?;
         let actors_dir = self.runtime.data_dir.join("actors");
@@ -260,6 +265,7 @@ impl HybridCoordinator {
         let cfg = DurableActorStartConfig {
             bundle_spec: OwnedDurableBundleSpec {
                 engine: self.runtime.engine,
+                shared_native,
                 candidate: Some((bundle.to_vec(), cand_digest)),
                 initial_context: new_actor_ctx,
                 actor: Some(name.to_string()),
@@ -394,8 +400,16 @@ impl UpgradeSync for HybridCoordinator {
         }
     }
 
+    fn pending_shared_native(&self) -> Option<mo_vm::SharedNativeCode> {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .pending
+            .as_ref()
+            .map(|p| p.prepared.shared_native_code())
+    }
+
     fn prepare_activation(&self) -> Result<(), String> {
-        let (bundle, context, driving_actor, migration, generation) = {
+        let (bundle, context, driving_actor, migration, generation, shared_native) = {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(ref p) = guard.pending else {
                 return Err("no staged candidate generation".to_string());
@@ -406,6 +420,7 @@ impl UpgradeSync for HybridCoordinator {
                 p.driving_actor.clone(),
                 p.migration.clone(),
                 p.generation.clone(),
+                p.prepared.shared_native_code(),
             )
         };
 
@@ -424,6 +439,7 @@ impl UpgradeSync for HybridCoordinator {
                 migration.clone(),
                 self.runtime.library.clone(),
                 self.runtime.build_digest,
+                Some(shared_native.clone()),
             ) {
                 for peer in staged_peers {
                     peer.abort_staged_upgrade();
@@ -447,6 +463,7 @@ impl UpgradeSync for HybridCoordinator {
                 *svc_idx,
                 name,
                 module_name,
+                Some(shared_native.clone()),
             ) {
                 Ok(pair) => new_hosts.push(pair),
                 Err(err) => {
@@ -1191,6 +1208,15 @@ pub fn run_serve_hybrid(
         Arc::clone(&listener_pool),
     );
 
+    let scheduler_image = match load_generation_image(&initial_gen.wire, opts.engine) {
+        Ok(img) => img,
+        Err(msg) => {
+            let _ = writeln!(errors, "error E1409: {msg}");
+            return 70;
+        }
+    };
+    let shared_native = scheduler_image.shared_native_code();
+
     let mut initial_hosts = Vec::with_capacity(resolved_stores.len());
     for ((svc_idx, name, db_path), (_, _, module_name)) in
         resolved_stores.into_iter().zip(durable_actors)
@@ -1217,6 +1243,7 @@ pub fn run_serve_hybrid(
         let cfg = DurableActorStartConfig {
             bundle_spec: OwnedDurableBundleSpec {
                 engine: opts.engine,
+                shared_native: Some(shared_native.clone()),
                 candidate: candidate_bundle.clone(),
                 initial_context: initial_context.clone(),
                 actor: selector.clone(),
@@ -1251,6 +1278,7 @@ pub fn run_serve_hybrid(
             }
         }
     }
+    drop(shared_native);
     coord.set_actor_hosts(initial_hosts);
 
     let _multi_admin_mux = if let Some(sock_path) = opts.admin_socket {
@@ -1341,48 +1369,42 @@ pub fn run_serve_hybrid(
                 }
             }));
 
-            match load_generation_image(&initial_gen.wire, opts.engine) {
-                Err(msg) => {
-                    let _ = writeln!(errors, "error E1409: {msg}");
-                    exit_code = 70;
-                }
-                Ok(image) => {
-                    let mut external_actors: HashMap<u32, Arc<dyn ActorBackend>> = HashMap::new();
-                    for actor in coord.actor_hosts() {
-                        if let Some(&svc_idx) = initial_gen.actors_by_name.get(actor.actor_name()) {
-                            external_actors.insert(svc_idx, actor as Arc<dyn ActorBackend>);
-                        }
+            let image = scheduler_image;
+            {
+                let mut external_actors: HashMap<u32, Arc<dyn ActorBackend>> = HashMap::new();
+                for actor in coord.actor_hosts() {
+                    if let Some(&svc_idx) = initial_gen.actors_by_name.get(actor.actor_name()) {
+                        external_actors.insert(svc_idx, actor as Arc<dyn ActorBackend>);
                     }
-                    let stopped_ref = Arc::clone(&coord.actor_stopped);
-                    let outcome = Process::run_main_upgradable(
-                        UpgradableMainConfig {
-                            image,
-                            main_fn: initial_gen.main_fn,
-                            actors_by_name: initial_gen.actors_by_name,
-                            external_actors,
-                            limits: opts.limits,
-                            scheduler_workers: opts
-                                .schedulers
-                                .unwrap_or_else(mo_vm::default_scheduler_workers),
-                            actor_call_timeout: None,
-                        },
-                        &mut host,
-                        upgrade_rx,
-                        Some(&mut || !stopped_ref.load(Ordering::Acquire) && !is_signalled()),
-                    );
-                    if !is_signalled() && !coord.actor_stopped.load(Ordering::Acquire) {
-                        match outcome {
-                            ControlledOutcome::Cancelled | ControlledOutcome::Returned(_) => {}
-                            ControlledOutcome::Failed(defect)
-                            | ControlledOutcome::Stopped(defect) => {
-                                let wire = coord.active_wire();
-                                let rendered = load_bytecode(&wire)
-                                    .map(|bc| render_defect(&bc, &defect))
-                                    .unwrap_or_else(|_| defect.reason.clone());
-                                let _ = writeln!(errors, "mo serve: main failed:\n{rendered}");
-                                let _ = errors.flush();
-                                exit_code = 70;
-                            }
+                }
+                let stopped_ref = Arc::clone(&coord.actor_stopped);
+                let outcome = Process::run_main_upgradable(
+                    UpgradableMainConfig {
+                        image,
+                        main_fn: initial_gen.main_fn,
+                        actors_by_name: initial_gen.actors_by_name,
+                        external_actors,
+                        limits: opts.limits,
+                        scheduler_workers: opts
+                            .schedulers
+                            .unwrap_or_else(mo_vm::default_scheduler_workers),
+                        actor_call_timeout: None,
+                    },
+                    &mut host,
+                    upgrade_rx,
+                    Some(&mut || !stopped_ref.load(Ordering::Acquire) && !is_signalled()),
+                );
+                if !is_signalled() && !coord.actor_stopped.load(Ordering::Acquire) {
+                    match outcome {
+                        ControlledOutcome::Cancelled | ControlledOutcome::Returned(_) => {}
+                        ControlledOutcome::Failed(defect) | ControlledOutcome::Stopped(defect) => {
+                            let wire = coord.active_wire();
+                            let rendered = load_bytecode(&wire)
+                                .map(|bc| render_defect(&bc, &defect))
+                                .unwrap_or_else(|_| defect.reason.clone());
+                            let _ = writeln!(errors, "mo serve: main failed:\n{rendered}");
+                            let _ = errors.flush();
+                            exit_code = 70;
                         }
                     }
                 }
@@ -1488,12 +1510,14 @@ end
 
     fn setup_two_actor_coordinator(
         tag: &str,
+        engine: mo_vm::Engine,
     ) -> (
         PathBuf,
         Arc<HybridCoordinator>,
         mo_vm::CodeUpgradeReceiver,
         Vec<u8>,
         Vec<u8>,
+        usize,
     ) {
         let dir =
             std::env::temp_dir().join(format!("mo-hybrid-coord-{tag}-{}", std::process::id()));
@@ -1522,12 +1546,16 @@ end
         let actors = extract_durable_actors(&v1_bundle, compiled.image.file());
         assert_eq!(actors.len(), 2);
 
+        let sched_v1 = load_generation_image(&v1_wire, engine).expect("sched v1");
+        let shared_v1 = sched_v1.shared_native_code();
+        let v1_ptr = shared_v1.ptr_id();
+
         let (upgrade_handle, upgrade_rx) = code_upgrade_channel();
         let listener_pool = Arc::new(HttpListenerPool::new());
         let coord = HybridCoordinator::new(
             initial_gen,
             HybridRuntimeEnv {
-                engine: mo_vm::Engine::Vm,
+                engine,
                 data_dir: dir.clone(),
                 library: None,
                 unconfined: true,
@@ -1545,7 +1573,8 @@ end
             let db_path = dir.join("actors").join(format!("{name}.sqlite"));
             let cfg = DurableActorStartConfig {
                 bundle_spec: OwnedDurableBundleSpec {
-                    engine: mo_vm::Engine::Vm,
+                    engine,
+                    shared_native: Some(shared_v1.clone()),
                     candidate: Some((v1_bundle.clone(), v1_digest)),
                     initial_context: None,
                     actor: Some(name.clone()),
@@ -1576,13 +1605,13 @@ end
             hosts.push(host);
         }
         coord.set_actor_hosts(hosts);
-        (dir, coord, upgrade_rx, v1_wire, v2_bundle)
+        (dir, coord, upgrade_rx, v1_wire, v2_bundle, v1_ptr)
     }
 
     #[test]
     fn peer_commit_failure_records_split_brain_and_does_not_promote_active() {
-        let (dir, coord, _upgrade_rx, v1_wire, v2_bundle) =
-            setup_two_actor_coordinator("peer-fail");
+        let (dir, coord, _upgrade_rx, v1_wire, v2_bundle, _) =
+            setup_two_actor_coordinator("peer-fail", mo_vm::Engine::Vm);
         coord
             .prepare(&v2_bundle, None, &[], Some("Alpha"), None)
             .expect("prepare v2");
@@ -1613,8 +1642,8 @@ end
 
     #[test]
     fn scheduler_activation_failure_records_split_brain_and_does_not_promote_active() {
-        let (dir, coord, upgrade_rx, v1_wire, v2_bundle) =
-            setup_two_actor_coordinator("sched-fail");
+        let (dir, coord, upgrade_rx, v1_wire, v2_bundle, _) =
+            setup_two_actor_coordinator("sched-fail", mo_vm::Engine::Vm);
         coord
             .prepare(&v2_bundle, None, &[], Some("Alpha"), None)
             .expect("prepare v2");
@@ -1631,6 +1660,47 @@ end
         assert!(coord.split_brain_error().is_some());
         assert_eq!(coord.active_wire(), v1_wire);
 
+        for host in coord.actor_hosts() {
+            host.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_startup_and_push_share_single_native_code_across_scheduler_and_actors() {
+        if !mo_vm::Engine::Jit.is_available() {
+            return;
+        }
+        let (dir, coord, upgrade_rx, v1_wire, v2_bundle, v1_ptr) =
+            setup_two_actor_coordinator("shared-native", mo_vm::Engine::Jit);
+        assert_ne!(v1_ptr, 0);
+        for host in coord.actor_hosts() {
+            assert_eq!(host.native_ptr_id(), v1_ptr);
+        }
+
+        coord
+            .prepare(&v2_bundle, None, &[], Some("Alpha"), None)
+            .expect("prepare v2");
+        let v2_shared = coord
+            .pending_shared_native()
+            .expect("pending shared native");
+        let v2_ptr = v2_shared.ptr_id();
+        assert_ne!(v2_ptr, 0);
+        assert_ne!(v2_ptr, v1_ptr);
+
+        let mut mismatch_img = load_generation_image(&v1_wire, mo_vm::Engine::Jit).expect("v1 img");
+        assert!(!mismatch_img.attach_shared_native(&v2_shared));
+
+        coord.prepare_activation().expect("stage peer Beta");
+        let beta = coord
+            .actor_hosts()
+            .into_iter()
+            .find(|h| h.actor_name() == "Beta")
+            .expect("Beta host");
+        beta.commit_staged_upgrade().expect("commit Beta");
+        assert_eq!(beta.native_ptr_id(), v2_ptr);
+
+        drop(upgrade_rx);
         for host in coord.actor_hosts() {
             host.shutdown();
         }

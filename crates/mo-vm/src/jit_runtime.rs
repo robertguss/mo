@@ -26,7 +26,18 @@ const _: () = assert!(jit_frame_size_bytes(17) == frame_size_bytes(17));
 
 pub(crate) type NativeCode = Arc<OnceLock<Result<Option<CompiledJitImage>, Arc<JitError>>>>;
 
-pub(crate) fn compile(file: &VerifiedBytecode) -> Result<Option<CompiledJitImage>, Arc<JitError>> {
+pub(crate) fn compile_lazy(
+    file: &VerifiedBytecode,
+) -> Result<Option<CompiledJitImage>, Arc<JitError>> {
+    match CompiledJitImage::new_lazy(file.clone()) {
+        Ok(image) => Ok(Some(image)),
+        Err(e) => Err(Arc::new(e)),
+    }
+}
+
+pub(crate) fn compile_eager(
+    file: &VerifiedBytecode,
+) -> Result<Option<CompiledJitImage>, Arc<JitError>> {
     match CompiledJitImage::compile(file) {
         Ok(image) if image.compiled_functions() == 0 => Ok(None),
         Ok(image) => Ok(Some(image)),
@@ -1273,7 +1284,7 @@ impl State<'_, '_, '_, '_> {
 
 impl ExecCtx<'_, '_, '_> {
     pub(crate) fn run_loop_jit(&mut self, jit: &CompiledJitImage) -> StepOutcome {
-        if jit.compiled_functions() == 0 && self.keep_running.is_none() {
+        if !jit.is_lazy() && jit.compiled_functions() == 0 && self.keep_running.is_none() {
             return self.run_loop_fast();
         }
         loop {
@@ -1286,20 +1297,20 @@ impl ExecCtx<'_, '_, '_> {
             if budget == 0 {
                 return self.exhausted_jit_budget();
             }
+            let frame = self.cur_frame();
+            let (function, pc, base, frame_bytes) =
+                (frame.function, frame.pc, frame.base, frame.frame_bytes);
+            if !jit.can_enter(function) && !jit.record_call(function) {
+                if let Some(outcome) = self.run_fast_for_jit() {
+                    return outcome;
+                }
+                continue;
+            }
             let credit = if self.keep_running.is_some() {
                 budget.min(MO_LIMIT_PROCESS_REDUCTIONS)
             } else {
                 budget.min(i64::MAX as u64)
             } as i64;
-            let frame = self.cur_frame();
-            let (function, pc, base, frame_bytes) =
-                (frame.function, frame.pc, frame.base, frame.frame_bytes);
-            if !jit.can_enter(function) {
-                if let Some(outcome) = self.step_one_slow() {
-                    return outcome;
-                }
-                continue;
-            }
             let mut state = State {
                 base_depth: self.stack.frames.len(),
                 native_frame_bytes: frame_bytes,

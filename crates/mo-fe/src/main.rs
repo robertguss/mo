@@ -1370,7 +1370,7 @@ fn run_core_exec(
         }
     };
     let mut proc = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
-    if let Err(error) = proc.set_engine(engine) {
+    if let Err(error) = proc.set_engine_eager(engine) {
         let _ = writeln!(err, "error: {error}");
         return 2;
     }

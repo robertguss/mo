@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -30,6 +30,7 @@ enum DurableActorMsg {
         migration: Option<String>,
         library: Option<PathBuf>,
         build_digest: [u8; 32],
+        shared_native: Option<mo_vm::SharedNativeCode>,
         reply: mpsc::SyncSender<Result<(), String>>,
     },
     CommitUpgrade {
@@ -75,6 +76,7 @@ fn handle_actor_msg(
     server: &mut ProtocolServer,
     stop_requested: &mut bool,
     actor_name: &str,
+    native_ptr_id: &AtomicUsize,
 ) {
     match msg {
         DurableActorMsg::Call {
@@ -103,6 +105,7 @@ fn handle_actor_msg(
             migration,
             library,
             build_digest,
+            shared_native,
             reply,
         } => {
             let res = server.stage_peer_upgrade(
@@ -112,11 +115,13 @@ fn handle_actor_msg(
                 migration.as_deref(),
                 library.as_deref(),
                 build_digest,
+                shared_native.as_ref(),
             );
             let _ = reply.send(res);
         }
         DurableActorMsg::CommitUpgrade { reply } => {
             let res = server.commit_staged_peer_upgrade();
+            native_ptr_id.store(server.native_ptr_id(), Ordering::Release);
             let _ = reply.send(res);
         }
         DurableActorMsg::AbortUpgrade { reply } => {
@@ -136,13 +141,14 @@ fn drain_actor_messages(
     server: &mut ProtocolServer,
     stop_requested: &mut bool,
     actor_name: &str,
+    native_ptr_id: &AtomicUsize,
     wait_timeout: Option<Duration>,
 ) -> bool {
     let mut processed = 0usize;
     while processed < MAX_ACTOR_BATCH {
         match rx.try_recv() {
             Ok(msg) => {
-                handle_actor_msg(msg, server, stop_requested, actor_name);
+                handle_actor_msg(msg, server, stop_requested, actor_name, native_ptr_id);
                 processed += 1;
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -157,7 +163,7 @@ fn drain_actor_messages(
     }
     if let Some(timeout) = wait_timeout {
         match rx.recv_timeout(timeout) {
-            Ok(msg) => handle_actor_msg(msg, server, stop_requested, actor_name),
+            Ok(msg) => handle_actor_msg(msg, server, stop_requested, actor_name, native_ptr_id),
             Err(mpsc::RecvTimeoutError::Disconnected) => *stop_requested = true,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -189,6 +195,7 @@ pub struct DurableActorHost {
     admin_inject: Option<ListenerInjectHandle>,
     stopped: Arc<AtomicBool>,
     exit_code: Arc<AtomicI32>,
+    native_ptr_id: Arc<AtomicUsize>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -228,6 +235,7 @@ impl DurableActorHost {
 
         let stopped = Arc::new(AtomicBool::new(false));
         let exit_code = Arc::new(AtomicI32::new(0));
+        let native_ptr_id = Arc::new(AtomicUsize::new(0));
 
         let actor_name = cfg.actor_name;
         let module_name = cfg.module_name;
@@ -237,6 +245,7 @@ impl DurableActorHost {
         let thread_actor_name = actor_name.clone();
         let thread_stopped = Arc::clone(&stopped);
         let thread_exit_code = Arc::clone(&exit_code);
+        let thread_native_ptr_id = Arc::clone(&native_ptr_id);
         let wake_clone = primary_wake.clone();
         let stop_wake = cfg.on_stop_wake;
 
@@ -310,6 +319,7 @@ impl DurableActorHost {
                         return;
                     }
                 };
+                thread_native_ptr_id.store(server.native_ptr_id(), Ordering::Release);
                 if ready_tx.send(Ok((out_buf, err_buf))).is_err() {
                     return;
                 }
@@ -321,6 +331,7 @@ impl DurableActorHost {
                         &mut server,
                         &mut stop_requested,
                         &thread_actor_name,
+                        &thread_native_ptr_id,
                         None,
                     );
 
@@ -346,6 +357,7 @@ impl DurableActorHost {
                             srv,
                             &mut stop_requested,
                             &thread_actor_name,
+                            &thread_native_ptr_id,
                             Some(Duration::from_micros(500)),
                         );
                     };
@@ -354,6 +366,7 @@ impl DurableActorHost {
                         thread_exit_code.store(70, Ordering::Relaxed);
                         break;
                     }
+                    thread_native_ptr_id.store(server.native_ptr_id(), Ordering::Release);
                 }
 
                 if server.store_unsafe() || server.split_brain_shutdown() {
@@ -405,6 +418,7 @@ impl DurableActorHost {
                     admin_inject,
                     stopped,
                     exit_code,
+                    native_ptr_id,
                     handle: Mutex::new(Some(handle)),
                 }))
             }
@@ -490,6 +504,11 @@ impl DurableActorHost {
         Ok(client_end)
     }
 
+    #[must_use]
+    pub fn native_ptr_id(&self) -> usize {
+        self.native_ptr_id.load(Ordering::Acquire)
+    }
+
     pub fn stage_peer_upgrade(
         &self,
         bundle: Vec<u8>,
@@ -497,6 +516,7 @@ impl DurableActorHost {
         migration: Option<String>,
         library: Option<PathBuf>,
         build_digest: [u8; 32],
+        shared_native: Option<mo_vm::SharedNativeCode>,
     ) -> Result<(), String> {
         if self.stopped.load(Ordering::Relaxed) {
             return Err(format!("durable actor `{}` has stopped", self.actor_name));
@@ -514,6 +534,7 @@ impl DurableActorHost {
                 migration,
                 library,
                 build_digest,
+                shared_native,
                 reply: reply_tx,
             })
             .map_err(|_| format!("durable actor `{}` channel disconnected", self.actor_name))?;
@@ -766,6 +787,7 @@ end
         let cfg = DurableActorStartConfig {
             bundle_spec: OwnedDurableBundleSpec {
                 engine: mo_vm::Engine::Vm,
+                shared_native: None,
                 candidate: Some((bundle, digest)),
                 initial_context: None,
                 actor: Some("Counter".to_string()),

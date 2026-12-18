@@ -1,19 +1,27 @@
 #![forbid(unsafe_code)]
 
-use std::sync::Mutex;
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::{AbiParam, Signature, UserFuncName, types};
 use cranelift_codegen::isa::{OwnedTargetIsa, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
-use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{FuncId, Module, ModuleError, ModuleReloc};
+use cranelift_jit::{JITBuilder, JITMemoryProvider, JITModule};
+use cranelift_module::{FuncId, Linkage, Module, ModuleError, ModuleReloc};
 use mo_bytecode::{BytecodeFile, ConstantValue, FunctionKind, LoadError, VerifiedBytecode};
 use mo_def::Opcode;
-use mo_def::limits::{MO_LIMIT_JIT_CODE_BYTES, MO_LIMIT_JIT_FUNCTIONS};
+use mo_def::limits::{
+    MO_LIMIT_JIT_CALL_THRESHOLD, MO_LIMIT_JIT_CODE_BYTES, MO_LIMIT_JIT_FUNCTIONS,
+    MO_LIMIT_JIT_LOOP_THRESHOLD,
+};
 
 use crate::safepoint::{self, Scalar};
 use crate::{Executable, JitExit, JitHelperTable, call_entry, lower};
+
+const UNCOMPILED: usize = 0;
+const NOT_COMPILABLE: usize = 1;
 
 #[derive(Debug, thiserror::Error)]
 pub enum JitError {
@@ -44,11 +52,26 @@ pub const fn host_supports_jit() -> bool {
     ))
 }
 
+struct CompiledEntry {
+    fn_idx: usize,
+    std_ptr: usize,
+    fast_ptr: Option<usize>,
+}
+
+struct LazyCompilerState {
+    fast_eligible: Option<Vec<bool>>,
+    fast_ptrs: Vec<usize>,
+    exhausted: bool,
+}
+
 pub struct CompiledJitImage {
-    _module: Executable,
-    code_ptrs: Box<[usize]>,
-    code_bytes: usize,
-    compiled_functions: usize,
+    memory: Executable,
+    file: Option<VerifiedBytecode>,
+    code_ptrs: Box<[AtomicUsize]>,
+    hot_counts: Box<[AtomicU32]>,
+    code_bytes: AtomicUsize,
+    compiled_functions: AtomicUsize,
+    compiler: Mutex<LazyCompilerState>,
 }
 
 impl CompiledJitImage {
@@ -62,45 +85,219 @@ impl CompiledJitImage {
         if compiled_functions > MO_LIMIT_JIT_FUNCTIONS as usize {
             return Err(JitError::TooManyFunctions(compiled_functions));
         }
+        let memory = Executable::new();
         if compiled_functions == 0 {
             return Ok(Self {
-                _module: Executable(Mutex::new(None)),
+                memory,
+                file: None,
                 code_ptrs: Box::new([]),
-                code_bytes: 0,
-                compiled_functions: 0,
+                hot_counts: Box::new([]),
+                code_bytes: AtomicUsize::new(0),
+                compiled_functions: AtomicUsize::new(0),
+                compiler: Mutex::new(LazyCompilerState {
+                    fast_eligible: None,
+                    fast_ptrs: Vec::new(),
+                    exhausted: true,
+                }),
             });
         }
 
         let fast = fast_call_eligible(file, &worth)?;
-        let mut owned = Executable(Mutex::new(Some(create_module()?)));
-        let module = owned
-            .0
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-            .ok_or(JitError::UnsupportedTarget)?;
-        let (code_ptrs, code_bytes) = compile_functions(file, module, &worth, &fast)?;
+        let mut module = create_module(memory.memory_handle(), &[])?;
+        let (ptrs, code_bytes) = compile_functions(file, &mut module, &worth, &fast)?;
+        drop(module);
+        let code_ptrs = ptrs
+            .into_iter()
+            .map(|addr| AtomicUsize::new(if addr == 0 { NOT_COMPILABLE } else { addr }))
+            .collect();
         Ok(Self {
-            _module: owned,
+            memory,
+            file: None,
             code_ptrs,
-            code_bytes,
-            compiled_functions,
+            hot_counts: Box::new([]),
+            code_bytes: AtomicUsize::new(code_bytes),
+            compiled_functions: AtomicUsize::new(compiled_functions),
+            compiler: Mutex::new(LazyCompilerState {
+                fast_eligible: None,
+                fast_ptrs: Vec::new(),
+                exhausted: true,
+            }),
+        })
+    }
+
+    pub fn new_lazy(file: VerifiedBytecode) -> Result<Self, JitError> {
+        if !host_supports_jit() {
+            return Err(JitError::UnsupportedTarget);
+        }
+        let n = file.functions.len();
+        let code_ptrs: Box<[AtomicUsize]> = file
+            .functions
+            .iter()
+            .map(|def| {
+                let initial = if eligible(def.kind) && !def.spec_code {
+                    UNCOMPILED
+                } else {
+                    NOT_COMPILABLE
+                };
+                AtomicUsize::new(initial)
+            })
+            .collect();
+        let hot_counts: Box<[AtomicU32]> = (0..n).map(|_| AtomicU32::new(0)).collect();
+        Ok(Self {
+            memory: Executable::new(),
+            file: Some(file),
+            code_ptrs,
+            hot_counts,
+            code_bytes: AtomicUsize::new(0),
+            compiled_functions: AtomicUsize::new(0),
+            compiler: Mutex::new(LazyCompilerState {
+                fast_eligible: None,
+                fast_ptrs: vec![0; n],
+                exhausted: false,
+            }),
         })
     }
 
     #[must_use]
-    pub const fn code_bytes(&self) -> usize {
-        self.code_bytes
+    pub const fn is_lazy(&self) -> bool {
+        self.file.is_some()
     }
 
     #[must_use]
-    pub const fn compiled_functions(&self) -> usize {
-        self.compiled_functions
+    pub fn code_bytes(&self) -> usize {
+        self.code_bytes.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn compiled_functions(&self) -> usize {
+        self.compiled_functions.load(Ordering::Relaxed)
     }
 
     #[must_use]
     pub fn can_enter(&self, function: u32) -> bool {
         self.address(function).is_some()
+    }
+
+    #[inline]
+    pub fn record_call(&self, function: u32) -> bool {
+        let Some(slot) = self.code_ptrs.get(function as usize) else {
+            return false;
+        };
+        match slot.load(Ordering::Acquire) {
+            UNCOMPILED => {
+                let prev = self.hot_counts[function as usize].fetch_add(1, Ordering::Relaxed);
+                if prev.saturating_add(1) >= MO_LIMIT_JIT_CALL_THRESHOLD as u32 {
+                    self.compile_hot(function)
+                } else {
+                    false
+                }
+            }
+            NOT_COMPILABLE => false,
+            _ => true,
+        }
+    }
+
+    #[inline]
+    pub fn record_backedge(&self, function: u32) -> bool {
+        let Some(slot) = self.code_ptrs.get(function as usize) else {
+            return false;
+        };
+        match slot.load(Ordering::Acquire) {
+            UNCOMPILED => {
+                let prev = self.hot_counts[function as usize].fetch_add(1, Ordering::Relaxed);
+                if prev.saturating_add(1) >= MO_LIMIT_JIT_LOOP_THRESHOLD as u32 {
+                    self.compile_hot(function)
+                } else {
+                    false
+                }
+            }
+            NOT_COMPILABLE => false,
+            _ => true,
+        }
+    }
+
+    pub fn compile_hot(&self, function: u32) -> bool {
+        let idx = function as usize;
+        let Some(file) = self.file.as_ref() else {
+            return self.can_enter(function);
+        };
+        if idx >= self.code_ptrs.len() {
+            return false;
+        }
+        let mut state = self.compiler.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.code_ptrs[idx].load(Ordering::Acquire) {
+            UNCOMPILED => {}
+            NOT_COMPILABLE => return false,
+            _ => return true,
+        }
+        if state.exhausted {
+            self.code_ptrs[idx].store(NOT_COMPILABLE, Ordering::Release);
+            return false;
+        }
+        if state.fast_eligible.is_none() {
+            let all_eligible: Vec<bool> = file
+                .functions
+                .iter()
+                .map(|def| eligible(def.kind) && !def.spec_code)
+                .collect();
+            match fast_call_eligible(file, &all_eligible) {
+                Ok(fast) => state.fast_eligible = Some(fast),
+                Err(_) => {
+                    state.exhausted = true;
+                    self.code_ptrs[idx].store(NOT_COMPILABLE, Ordering::Release);
+                    return false;
+                }
+            }
+        }
+        let Some(fast_eligible) = state.fast_eligible.as_deref() else {
+            return false;
+        };
+        let Ok(batch) = collect_lazy_batch(file, idx, fast_eligible, &self.code_ptrs) else {
+            self.code_ptrs[idx].store(NOT_COMPILABLE, Ordering::Release);
+            return false;
+        };
+        let compiled_so_far = self.compiled_functions.load(Ordering::Relaxed);
+        if compiled_so_far.saturating_add(batch.len()) > MO_LIMIT_JIT_FUNCTIONS as usize {
+            state.exhausted = true;
+            self.code_ptrs[idx].store(NOT_COMPILABLE, Ordering::Release);
+            return false;
+        }
+        let existing_bytes = self.code_bytes.load(Ordering::Relaxed);
+        match compile_lazy_batch(
+            file,
+            &self.memory,
+            &batch,
+            fast_eligible,
+            &self.code_ptrs,
+            &state.fast_ptrs,
+            existing_bytes,
+        ) {
+            Ok((entries, new_total_bytes)) => {
+                for entry in entries {
+                    if let Some(fp) = entry.fast_ptr {
+                        state.fast_ptrs[entry.fn_idx] = fp;
+                    }
+                    self.code_ptrs[entry.fn_idx].store(entry.std_ptr, Ordering::Release);
+                }
+                self.code_bytes.store(new_total_bytes, Ordering::Relaxed);
+                self.compiled_functions
+                    .fetch_add(batch.len(), Ordering::Relaxed);
+                self.can_enter(function)
+            }
+            Err(JitError::CodeBudgetExceeded(_) | JitError::TooManyFunctions(_)) => {
+                state.exhausted = true;
+                for &fn_idx in &batch {
+                    self.code_ptrs[fn_idx].store(NOT_COMPILABLE, Ordering::Release);
+                }
+                false
+            }
+            Err(_) => {
+                for &fn_idx in &batch {
+                    self.code_ptrs[fn_idx].store(NOT_COMPILABLE, Ordering::Release);
+                }
+                false
+            }
+        }
     }
 
     pub fn enter<C>(
@@ -120,8 +317,8 @@ impl CompiledJitImage {
     fn address(&self, function: u32) -> Option<usize> {
         self.code_ptrs
             .get(function as usize)
-            .copied()
-            .filter(|&address| address != 0)
+            .map(|slot| slot.load(Ordering::Acquire))
+            .filter(|&address| address > NOT_COMPILABLE)
     }
 }
 
@@ -525,12 +722,180 @@ fn build_isa(opt_level: &str, regalloc: &str) -> Result<OwnedTargetIsa, JitError
         .map_err(|e| JitError::from(ModuleError::from(e)))
 }
 
-fn create_module() -> Result<JITModule, JitError> {
+fn create_module(
+    memory_provider: Box<dyn JITMemoryProvider + Send>,
+    imports: &[(String, usize)],
+) -> Result<JITModule, JitError> {
     let isa = build_isa("none", "single_pass")?;
-    Ok(JITModule::new(JITBuilder::with_isa(
-        isa,
-        cranelift_module::default_libcall_names(),
-    )))
+    let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+    builder.memory_provider(memory_provider);
+    for (name, addr) in imports {
+        builder.symbol(
+            name.as_str(),
+            std::ptr::with_exposed_provenance::<u8>(*addr),
+        );
+    }
+    Ok(JITModule::new(builder))
+}
+
+fn collect_lazy_batch(
+    file: &BytecodeFile,
+    root: usize,
+    fast_eligible: &[bool],
+    code_ptrs: &[AtomicUsize],
+) -> Result<Vec<usize>, LoadError> {
+    let mut seen = BTreeSet::new();
+    let mut pending = Vec::new();
+    seen.insert(root);
+    pending.push(root);
+    while let Some(fn_idx) = pending.pop() {
+        let def = &file.functions[fn_idx];
+        let mut pc = 0;
+        while (pc as usize) < def.code.len() {
+            let inst = safepoint::instruction(def, pc)?;
+            if inst.opcode == Opcode::Call {
+                let callee = inst.operands[1] as usize;
+                if callee < file.functions.len()
+                    && fast_eligible[callee]
+                    && code_ptrs[callee].load(Ordering::Acquire) == UNCOMPILED
+                    && seen.insert(callee)
+                {
+                    pending.push(callee);
+                }
+            }
+            pc = inst.next;
+        }
+    }
+    Ok(seen.into_iter().collect())
+}
+
+fn compile_lazy_batch(
+    file: &BytecodeFile,
+    memory: &Executable,
+    batch: &[usize],
+    fast_eligible: &[bool],
+    code_ptrs: &[AtomicUsize],
+    fast_ptrs: &[usize],
+    existing_bytes: usize,
+) -> Result<(Vec<CompiledEntry>, usize), JitError> {
+    let batch_set: BTreeSet<usize> = batch.iter().copied().collect();
+    let mut imported_fast = BTreeSet::new();
+    let mut imported_std = BTreeSet::new();
+    for &fn_idx in batch {
+        let def = &file.functions[fn_idx];
+        let mut pc = 0;
+        while (pc as usize) < def.code.len() {
+            let inst = safepoint::instruction(def, pc)?;
+            if inst.opcode == Opcode::Call {
+                let callee = inst.operands[1] as usize;
+                if callee < file.functions.len() && !batch_set.contains(&callee) {
+                    if fast_ptrs[callee] > NOT_COMPILABLE {
+                        imported_fast.insert(callee);
+                    } else if code_ptrs[callee].load(Ordering::Acquire) > NOT_COMPILABLE {
+                        imported_std.insert(callee);
+                    }
+                }
+            }
+            pc = inst.next;
+        }
+    }
+    let mut imports = Vec::with_capacity(imported_fast.len() + imported_std.len());
+    for &callee in &imported_fast {
+        imports.push((format!("mo_fast_{callee}"), fast_ptrs[callee]));
+    }
+    for &callee in &imported_std {
+        imports.push((
+            format!("mo_fn_{callee}"),
+            code_ptrs[callee].load(Ordering::Acquire),
+        ));
+    }
+
+    let mut module = create_module(memory.memory_handle(), &imports)?;
+    let mut signature = module.make_signature();
+    let pointer = module.target_config().pointer_type();
+    signature
+        .params
+        .extend([pointer, pointer, types::I32, types::I64].map(AbiParam::new));
+    signature.returns.push(AbiParam::new(types::I32));
+
+    let n = file.functions.len();
+    let mut ids = vec![None; n];
+    let mut fast_ids = vec![None; n];
+    for &callee in &imported_fast {
+        let fast_sig = fast_call_signature(file, callee as u32, &module);
+        let id =
+            module.declare_function(&format!("mo_fast_{callee}"), Linkage::Import, &fast_sig)?;
+        fast_ids[callee] = Some(id);
+    }
+    for &callee in &imported_std {
+        let id =
+            module.declare_function(&format!("mo_fn_{callee}"), Linkage::Import, &signature)?;
+        ids[callee] = Some(id);
+    }
+    for &fn_idx in batch {
+        ids[fn_idx] = Some(module.declare_anonymous_function(&signature)?);
+        if fast_eligible[fn_idx] {
+            let fast_sig = fast_call_signature(file, fn_idx as u32, &module);
+            fast_ids[fn_idx] = Some(module.declare_anonymous_function(&fast_sig)?);
+        }
+    }
+
+    let mut compute_isa: Option<OwnedTargetIsa> = None;
+    let mut context = module.make_context();
+    let mut code_bytes = existing_bytes;
+    for &fn_idx in batch {
+        let id = ids[fn_idx].ok_or_else(|| LoadError::invalid(0, "missing batch id"))?;
+        let fast_id = fast_ids[fn_idx];
+        let use_speed =
+            is_compute_function(&file.functions[fn_idx], fn_idx as u32, fast_id.is_some())?;
+        if use_speed && compute_isa.is_none() {
+            compute_isa = Some(build_isa("speed", "backtracking")?);
+        }
+        let opt_isa = if use_speed {
+            compute_isa.as_deref()
+        } else {
+            None
+        };
+        context.func.name = UserFuncName::user(0, id.as_u32());
+        context.func.signature = signature.clone();
+        lower::function(
+            &mut context.func,
+            file,
+            fn_idx as u32,
+            &mut module,
+            &ids,
+            &fast_ids,
+        )?;
+        define_function(&mut module, opt_isa, &mut context, id, &mut code_bytes)?;
+        module.clear_context(&mut context);
+        if let Some(fast_id) = fast_id {
+            context.func.name = UserFuncName::user(1, fast_id.as_u32());
+            context.func.signature = fast_call_signature(file, fn_idx as u32, &module);
+            lower::fast_function(
+                &mut context.func,
+                file,
+                fn_idx as u32,
+                &mut module,
+                &fast_ids,
+            )?;
+            define_function(&mut module, opt_isa, &mut context, fast_id, &mut code_bytes)?;
+            module.clear_context(&mut context);
+        }
+    }
+    module.finalize_definitions()?;
+    let mut results = Vec::with_capacity(batch.len());
+    for &fn_idx in batch {
+        let id = ids[fn_idx].ok_or_else(|| LoadError::invalid(0, "missing finalized id"))?;
+        let std_ptr = module.get_finalized_function(id) as usize;
+        let fast_ptr = fast_ids[fn_idx].map(|fid| module.get_finalized_function(fid) as usize);
+        results.push(CompiledEntry {
+            fn_idx,
+            std_ptr,
+            fast_ptr,
+        });
+    }
+    drop(module);
+    Ok((results, code_bytes))
 }
 
 fn is_compute_function(

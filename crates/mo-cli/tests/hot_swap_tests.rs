@@ -56,6 +56,10 @@ impl ChildGuard {
         Self(Some(child))
     }
 
+    fn pid(&self) -> Option<u32> {
+        self.0.as_ref().map(Child::id)
+    }
+
     fn terminate_and_wait(&mut self) -> TestResult<ExitStatus> {
         let mut child = self.0.take().ok_or("child already waited")?;
         if let Some(pid) = Pid::from_raw(child.id() as i32) {
@@ -1297,6 +1301,157 @@ fn live_mo_serve_jit_survives_three_generations_with_http_and_pubsub() -> TestRe
     if Engine::Jit.is_available() {
         run_live_three_push_soak(Some(4), Engine::Jit)?;
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn read_vm_rss_kib(pid: u32) -> Option<u64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+fn hot_rss_program(generation: usize) -> String {
+    format!(
+        r##"module Main
+use HttpServer
+use Web
+
+struct CounterState
+  hits: Int
+end
+
+durable actor Counter
+  state CounterState = CounterState(hits: 0)
+  calls bump
+end
+
+fn bump(s: CounterState, _t: Time) : (CounterState, Int)
+  var acc = 0
+  for i in 0..200
+    acc += i
+  end
+  next = CounterState(hits: s.hits + 1)
+  (next, next.hits + acc - 19900)
+end
+
+struct Ctx
+  counter: Counter
+end
+
+fn main(env: Env, http: HttpServer, procs: Processes, counter: Counter)
+  port = case env.get("PORT")
+    Some(text): text.to_int or 0
+    None: 0
+  end
+  listener = HttpServer.listen(http, HttpServer.config("127.0.0.1", port)) or stop "listen"
+  router = Web.new[Ctx]().get("/hot", fn(c, _w)
+    var sum = 0
+    for i in 0..200
+      sum += i
+    end
+    n = c.counter.bump
+    HttpServer.text(200, "v{generation}:#{{n}}:#{{sum}}")
+  end)
+  case Web.serve(router, Ctx(counter: counter), listener, procs)
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+"##
+    )
+}
+
+#[test]
+fn live_mo_serve_jit_ten_pushes_keep_rss_bounded() -> TestResult<()> {
+    if !Engine::Jit.is_available() {
+        return Ok(());
+    }
+    let dir = TempDir::new("jit-rss-10push")?;
+    let data_dir = dir.path().join("data");
+    fs::create_dir_all(&data_dir)?;
+    let src_path = dir.path().join("main.mo");
+    fs::write(&src_path, hot_rss_program(0))?;
+
+    let admin_socket = dir.path().join("admin.sock");
+    let ready_file = dir.path().join("ready.json");
+    let mut cmd = Command::new(mo_bin());
+    cmd.args([
+        "serve",
+        src_path.to_str().ok_or("src path")?,
+        "--data",
+        data_dir.to_str().ok_or("data path")?,
+        "--port",
+        "0",
+        "--bind",
+        "127.0.0.1",
+        "--admin-socket",
+        admin_socket.to_str().ok_or("sock path")?,
+        "--ready-file",
+        ready_file.to_str().ok_or("ready path")?,
+        "--schedulers",
+        "2",
+        "--engine",
+        "jit",
+        "--unconfined",
+    ]);
+    let mut serve = ChildGuard::new(cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?);
+    let port = wait_for_ready_port(&ready_file, &mut serve)?;
+    let _ = wait_for_http_prefix(port, "/hot", "v0:")?;
+
+    #[cfg(target_os = "linux")]
+    let mut baseline_rss_kib: Option<u64> = None;
+
+    for generation in 1..=10 {
+        let gen_dir = dir.path().join(format!("v{generation}"));
+        fs::create_dir_all(&gen_dir)?;
+        let gen_src = gen_dir.join("main.mo");
+        fs::write(&gen_src, hot_rss_program(generation))?;
+        let push = Command::new(mo_bin())
+            .args([
+                "push",
+                gen_src.to_str().ok_or("gen src")?,
+                "--admin-socket",
+                admin_socket.to_str().ok_or("sock path")?,
+            ])
+            .output()?;
+        assert!(
+            push.status.success(),
+            "push v{generation} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&push.stdout),
+            String::from_utf8_lossy(&push.stderr)
+        );
+        let body = wait_for_http_prefix(port, "/hot", &format!("v{generation}:"))?;
+        assert!(body.ends_with(":19900"), "unexpected hot body: {body}");
+        for _ in 0..3 {
+            let (st, rep) = http_get_text(port, "/hot")?;
+            assert_eq!(st, 200);
+            assert!(rep.starts_with(&format!("v{generation}:")), "{rep}");
+        }
+        #[cfg(target_os = "linux")]
+        if generation == 2
+            && let Some(pid) = serve.pid()
+        {
+            baseline_rss_kib = read_vm_rss_kib(pid);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if let (Some(base_kib), Some(pid)) = (baseline_rss_kib, serve.pid())
+        && let Some(final_kib) = read_vm_rss_kib(pid)
+    {
+        assert!(
+            final_kib <= base_kib + 32_768,
+            "JIT RSS grew excessively across 10 mo push swaps: baseline={base_kib} KiB, final={final_kib} KiB"
+        );
+    }
+
+    let exit = serve.terminate_and_wait()?;
+    assert!(exit.success(), "mo serve should exit 0 on SIGTERM");
     Ok(())
 }
 
