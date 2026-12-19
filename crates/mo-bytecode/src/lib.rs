@@ -13,6 +13,7 @@ mod verify_tests;
 mod write_tests;
 
 pub use disassemble::{disassemble, disassemble_file};
+pub use verify::called_actor_tools;
 pub use write::{WriteError, encode, write};
 
 pub const BYTECODE_MAGIC: [u8; 4] = *b"MOBC";

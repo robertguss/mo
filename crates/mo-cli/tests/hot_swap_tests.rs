@@ -2565,3 +2565,396 @@ fn live_mo_serve_wakes_old_http_accept_immediately_on_upgrade() -> TestResult<()
     assert!(exit.success(), "mo serve should exit 0 on SIGTERM");
     Ok(())
 }
+
+#[test]
+fn live_mo_serve_refuses_breaking_actor_rpc_abi_and_allows_expand_contract() -> TestResult<()> {
+    let dir = TempDir::new("hybrid-actor-abi-guard")?;
+    let v1_dir = dir.path().join("v1");
+    let bad_schema_dir = dir.path().join("bad-schema");
+    let bad_remove_dir = dir.path().join("bad-remove");
+    let bad_mut_dir = dir.path().join("bad-mut");
+    let v2_dir = dir.path().join("v2-expand");
+    let v3_dir = dir.path().join("v3-contract");
+    let data_dir = dir.path().join("data");
+    for d in [
+        &v1_dir,
+        &bad_schema_dir,
+        &bad_remove_dir,
+        &bad_mut_dir,
+        &v2_dir,
+        &v3_dir,
+        &data_dir,
+    ] {
+        fs::create_dir_all(d)?;
+    }
+
+    fs::write(
+        v1_dir.join("main.mo"),
+        r##"module Main
+use HttpServer
+use Web
+
+struct LedgerState
+  count: Int
+end
+
+struct StatusV1
+  count: Int
+end
+
+durable actor Ledger
+  state LedgerState = LedgerState(count: 1)
+  calls status
+end
+
+fn status(s: LedgerState, _t: Time) : StatusV1
+  StatusV1(count: s.count)
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, ledger: Ledger)
+  port_text = env.get("MO_TEST_PORT") or "0"
+  port = port_text.to_int or 0
+  router = Web.new[Ledger]().get("/status", fn(l, _w)
+    st = l.status
+    HttpServer.text(200, "v1:#{st.count}")
+  end)
+  listener = HttpServer.listen(http, HttpServer.config("127.0.0.1", port)) or stop "listen"
+  case Web.serve(router, ledger, listener, procs)
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+"##,
+    )?;
+
+    fs::write(
+        bad_schema_dir.join("main.mo"),
+        r##"module Main
+use HttpServer
+use Web
+
+struct LedgerState
+  count: Int
+end
+
+struct StatusV1
+  count: Int
+  tag: Text
+end
+
+durable actor Ledger
+  state LedgerState = LedgerState(count: 1)
+  calls status
+end
+
+fn status(s: LedgerState, _t: Time) : StatusV1
+  StatusV1(count: s.count, tag: "broken")
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, ledger: Ledger)
+  port_text = env.get("MO_TEST_PORT") or "0"
+  port = port_text.to_int or 0
+  router = Web.new[Ledger]().get("/status", fn(l, _w)
+    st = l.status
+    HttpServer.text(200, "bad:#{st.count}:#{st.tag}")
+  end)
+  listener = HttpServer.listen(http, HttpServer.config("127.0.0.1", port)) or stop "listen"
+  case Web.serve(router, ledger, listener, procs)
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+"##,
+    )?;
+
+    fs::write(
+        bad_remove_dir.join("main.mo"),
+        r##"module Main
+use HttpServer
+use Web
+
+struct LedgerState
+  count: Int
+end
+
+struct StatusV2
+  count: Int
+  tag: Text
+end
+
+durable actor Ledger
+  state LedgerState = LedgerState(count: 1)
+  calls status_v2
+end
+
+fn status_v2(s: LedgerState, _t: Time) : StatusV2
+  StatusV2(count: s.count, tag: "v2")
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, ledger: Ledger)
+  port_text = env.get("MO_TEST_PORT") or "0"
+  port = port_text.to_int or 0
+  router = Web.new[Ledger]().get("/status", fn(l, _w)
+    st = l.status_v2
+    HttpServer.text(200, "bad-rem:#{st.count}:#{st.tag}")
+  end)
+  listener = HttpServer.listen(http, HttpServer.config("127.0.0.1", port)) or stop "listen"
+  case Web.serve(router, ledger, listener, procs)
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+"##,
+    )?;
+
+    fs::write(
+        bad_mut_dir.join("main.mo"),
+        r##"module Main
+use HttpServer
+use Web
+
+struct LedgerState
+  count: Int
+end
+
+struct StatusV1
+  count: Int
+end
+
+durable actor Ledger
+  state LedgerState = LedgerState(count: 1)
+  calls status
+end
+
+fn status(s: LedgerState, _t: Time) : (LedgerState, StatusV1)
+  (LedgerState(count: s.count + 1), StatusV1(count: s.count + 1))
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, ledger: Ledger)
+  port_text = env.get("MO_TEST_PORT") or "0"
+  port = port_text.to_int or 0
+  router = Web.new[Ledger]().get("/status", fn(l, _w)
+    st = l.status
+    HttpServer.text(200, "bad-mut:#{st.count}")
+  end)
+  listener = HttpServer.listen(http, HttpServer.config("127.0.0.1", port)) or stop "listen"
+  case Web.serve(router, ledger, listener, procs)
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+"##,
+    )?;
+
+    fs::write(
+        v2_dir.join("main.mo"),
+        r##"module Main
+use HttpServer
+use Web
+
+struct LedgerState
+  count: Int
+end
+
+struct StatusV1
+  count: Int
+end
+
+struct StatusV2
+  count: Int
+  tag: Text
+end
+
+durable actor Ledger
+  state LedgerState = LedgerState(count: 1)
+  calls status, status_v2
+end
+
+fn status(s: LedgerState, _t: Time) : StatusV1
+  StatusV1(count: s.count)
+end
+
+fn status_v2(s: LedgerState, _t: Time) : StatusV2
+  StatusV2(count: s.count, tag: "v2")
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, ledger: Ledger)
+  port_text = env.get("MO_TEST_PORT") or "0"
+  port = port_text.to_int or 0
+  router = Web.new[Ledger]().get("/status", fn(l, _w)
+    st = l.status_v2
+    HttpServer.text(200, "v2:#{st.count}:#{st.tag}")
+  end)
+  listener = HttpServer.listen(http, HttpServer.config("127.0.0.1", port)) or stop "listen"
+  case Web.serve(router, ledger, listener, procs)
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+"##,
+    )?;
+
+    fs::write(
+        v3_dir.join("main.mo"),
+        r##"module Main
+use HttpServer
+use Web
+
+struct LedgerState
+  count: Int
+end
+
+struct StatusV2
+  count: Int
+  tag: Text
+end
+
+durable actor Ledger
+  state LedgerState = LedgerState(count: 1)
+  calls status_v2
+end
+
+fn status_v2(s: LedgerState, _t: Time) : StatusV2
+  StatusV2(count: s.count, tag: "v3")
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, ledger: Ledger)
+  port_text = env.get("MO_TEST_PORT") or "0"
+  port = port_text.to_int or 0
+  router = Web.new[Ledger]().get("/status", fn(l, _w)
+    st = l.status_v2
+    HttpServer.text(200, "v3:#{st.count}:#{st.tag}")
+  end)
+  listener = HttpServer.listen(http, HttpServer.config("127.0.0.1", port)) or stop "listen"
+  case Web.serve(router, ledger, listener, procs)
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+"##,
+    )?;
+
+    let admin_socket = dir.path().join("admin.sock");
+    let ready_file = dir.path().join("ready.json");
+    let mut cmd = Command::new(mo_bin());
+    cmd.args([
+        "serve",
+        v1_dir.join("main.mo").to_str().ok_or("v1 path")?,
+        "--data",
+        data_dir.to_str().ok_or("data path")?,
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--schedulers",
+        "2",
+        "--admin-socket",
+        admin_socket.to_str().ok_or("sock path")?,
+        "--ready-file",
+        ready_file.to_str().ok_or("ready path")?,
+    ]);
+    cmd.env("MO_TEST_PORT", "0");
+    let mut serve = ChildGuard(Some(cmd.spawn()?));
+    let port = wait_for_ready_port(&ready_file, &mut serve)?;
+    let _ = wait_for_http_prefix(port, "/status", "v1:1")?;
+
+    let push_bad_schema = Command::new(mo_bin())
+        .args([
+            "push",
+            bad_schema_dir
+                .join("main.mo")
+                .to_str()
+                .ok_or("bad schema")?,
+            "--admin-socket",
+            admin_socket.to_str().ok_or("sock")?,
+        ])
+        .output()?;
+    assert!(
+        !push_bad_schema.status.success(),
+        "in-place return-struct ABI break must be refused live"
+    );
+    let err_schema = String::from_utf8_lossy(&push_bad_schema.stderr);
+    assert!(
+        err_schema.contains("Ledger")
+            && err_schema.contains("status")
+            && err_schema.contains("expand-contract"),
+        "expected actionable ABI refusal, got: {err_schema}"
+    );
+    let _ = wait_for_http_prefix(port, "/status", "v1:1")?;
+
+    let push_bad_remove = Command::new(mo_bin())
+        .args([
+            "push",
+            bad_remove_dir
+                .join("main.mo")
+                .to_str()
+                .ok_or("bad remove")?,
+            "--admin-socket",
+            admin_socket.to_str().ok_or("sock")?,
+        ])
+        .output()?;
+    assert!(
+        !push_bad_remove.status.success(),
+        "removing a tool still called by active generation must be refused live"
+    );
+    let err_remove = String::from_utf8_lossy(&push_bad_remove.stderr);
+    assert!(
+        err_remove.contains("removed tool `status`"),
+        "expected tool removal refusal, got: {err_remove}"
+    );
+
+    let push_bad_mut = Command::new(mo_bin())
+        .args([
+            "push",
+            bad_mut_dir.join("main.mo").to_str().ok_or("bad mut")?,
+            "--admin-socket",
+            admin_socket.to_str().ok_or("sock")?,
+        ])
+        .output()?;
+    assert!(
+        !push_bad_mut.status.success(),
+        "changing read-only/mutating mode of a called tool must be refused live"
+    );
+    let err_mut = String::from_utf8_lossy(&push_bad_mut.stderr);
+    assert!(
+        err_mut.contains("changed read-only/mutating mode"),
+        "expected mutability refusal, got: {err_mut}"
+    );
+    let _ = wait_for_http_prefix(port, "/status", "v1:1")?;
+
+    let push_v2 = Command::new(mo_bin())
+        .args([
+            "push",
+            v2_dir.join("main.mo").to_str().ok_or("v2")?,
+            "--admin-socket",
+            admin_socket.to_str().ok_or("sock")?,
+        ])
+        .output()?;
+    assert!(
+        push_v2.status.success(),
+        "expand push v2 must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&push_v2.stdout),
+        String::from_utf8_lossy(&push_v2.stderr)
+    );
+    let _ = wait_for_http_prefix(port, "/status", "v2:1:v2")?;
+
+    let push_v3 = Command::new(mo_bin())
+        .args([
+            "push",
+            v3_dir.join("main.mo").to_str().ok_or("v3")?,
+            "--admin-socket",
+            admin_socket.to_str().ok_or("sock")?,
+        ])
+        .output()?;
+    assert!(
+        push_v3.status.success(),
+        "contract push v3 removing unused status tool must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&push_v3.stdout),
+        String::from_utf8_lossy(&push_v3.stderr)
+    );
+    let _ = wait_for_http_prefix(port, "/status", "v3:1:v3")?;
+
+    let exit = serve.terminate_and_wait()?;
+    assert!(exit.success(), "mo serve should exit 0 on SIGTERM");
+    Ok(())
+}

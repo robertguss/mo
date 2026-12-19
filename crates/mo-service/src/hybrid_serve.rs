@@ -28,7 +28,9 @@ use mo_vm::{
 };
 
 use crate::binary::sha256_bytes;
-use crate::durable_actors::{DurableActorHost, DurableActorStartConfig, actor_call_abi};
+use crate::durable_actors::{
+    DurableActorHost, DurableActorStartConfig, actor_call_abi, actor_tool_abi_map,
+};
 use crate::json::{JsonValue, parse_json_strict};
 use crate::listener::signals::{install_signal_handlers, is_signalled, reset_signal};
 use crate::mcp::UpgradeSync;
@@ -331,6 +333,80 @@ fn cleanup_aborted_pending(pending: PendingUpgrade) {
     }
 }
 
+fn check_live_actor_abi_compatibility(
+    active: &Generation,
+    candidate: &Generation,
+    cand_bc: &BytecodeFile,
+) -> Result<(), String> {
+    let active_bc = mo_bytecode::read::decode(&active.wire)
+        .map_err(|e| format!("failed to decode active generation bytecode: {e}"))?;
+    let active_svc_to_name: HashMap<u32, &str> = active
+        .actors_by_name
+        .iter()
+        .map(|(name, &idx)| (idx, name.as_str()))
+        .collect();
+    let mut old_abis: HashMap<&str, crate::durable_actors::ActorToolAbiMap> = HashMap::new();
+    let mut new_abis: HashMap<&str, crate::durable_actors::ActorToolAbiMap> = HashMap::new();
+    for (old_svc_idx, old_tool_idx) in mo_bytecode::called_actor_tools(&active_bc) {
+        let Some(&actor_name) = active_svc_to_name.get(&old_svc_idx) else {
+            continue;
+        };
+        let Some(old_svc) = active_bc.services.get(old_svc_idx as usize) else {
+            continue;
+        };
+        let Some(old_tool) = old_svc.tools.get(old_tool_idx as usize) else {
+            continue;
+        };
+        let tool_name = active_bc.string(old_tool.name);
+        if tool_name.starts_with('%') {
+            continue;
+        }
+        let Some(&new_svc_idx) = candidate.actors_by_name.get(actor_name) else {
+            return Err(format!(
+                "candidate program removed durable actor `{actor_name}`"
+            ));
+        };
+        if !old_abis.contains_key(actor_name) {
+            let map = actor_tool_abi_map(&active_bc, old_svc_idx).ok_or_else(|| {
+                format!("could not inspect active durable actor `{actor_name}` call ABI")
+            })?;
+            old_abis.insert(actor_name, map);
+        }
+        if !new_abis.contains_key(actor_name) {
+            let map = actor_tool_abi_map(cand_bc, new_svc_idx).ok_or_else(|| {
+                format!("could not inspect candidate durable actor `{actor_name}` call ABI")
+            })?;
+            new_abis.insert(actor_name, map);
+        }
+        let Some((old_ro, old_is_res, old_schemas)) =
+            old_abis.get(actor_name).and_then(|m| m.get(tool_name))
+        else {
+            continue;
+        };
+        match new_abis.get(actor_name).and_then(|m| m.get(tool_name)) {
+            None => {
+                return Err(format!(
+                    "durable actor `{actor_name}` removed tool `{tool_name}` still called by the active generation; switch callers off `{tool_name}` in a prior push (expand-contract) or upgrade offline with `mo serve --upgrade`"
+                ));
+            }
+            Some((new_ro, _, _)) if new_ro != old_ro => {
+                return Err(format!(
+                    "durable actor `{actor_name}` tool `{tool_name}` changed read-only/mutating mode while still called by the active generation; add a new tool first (expand-contract) or upgrade offline with `mo serve --upgrade`"
+                ));
+            }
+            Some((_, new_is_res, new_schemas))
+                if new_is_res != old_is_res || new_schemas != old_schemas =>
+            {
+                return Err(format!(
+                    "durable actor `{actor_name}` tool `{tool_name}` changed its argument or return wire schema while still called by the active generation; add a new tool first (expand-contract) or upgrade offline with `mo serve --upgrade`"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 impl UpgradeSync for HybridCoordinator {
     fn prepare(
         &self,
@@ -354,7 +430,6 @@ impl UpgradeSync for HybridCoordinator {
                 ));
             }
         }
-        let prepared = mo_vm::PreparedUpgrade::compile(&generation.wire, self.runtime.engine)?;
         let hosts = self.actor_hosts();
         for host in &hosts {
             if !generation.actors_by_name.contains_key(host.actor_name()) {
@@ -364,6 +439,12 @@ impl UpgradeSync for HybridCoordinator {
                 ));
             }
         }
+        let active_gen = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.active.clone()
+        };
+        check_live_actor_abi_compatibility(&active_gen, &generation, &bc_file)?;
+        let prepared = mo_vm::PreparedUpgrade::compile(&generation.wire, self.runtime.engine)?;
         let prev = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.pending.replace(PendingUpgrade {
