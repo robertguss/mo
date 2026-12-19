@@ -251,3 +251,174 @@ fn mo_test_chaos_finds_fragile_handler_and_shrinks_faults() -> Result<(), Box<dy
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn chaos_injects_typed_file_handle_errors_read_errors_and_clock_jumps() -> Result<(), Box<dyn Error>>
+{
+    let dir = temp_dir("file-clock-chaos")?;
+    let file_handle_src = r#"module Main
+
+test "write_at read_at sync return typed Text path on chaos"
+  files = Files.in_memory({"wal.bin": "seed"})
+  case files.open("wal.bin")
+    Ok(f):
+      case f.write_at(0, "ABCD".bytes)
+        Ok(_): assert true
+        Error(FileError.Failed(path: p, reason: _)): assert p == "wal.bin"
+        Error(_): assert false
+      end
+      case f.read_at(0, 4)
+        Ok(_): assert true
+        Error(FileError.Failed(path: p, reason: _)): assert p == "wal.bin"
+        Error(_): assert false
+      end
+      case f.sync
+        Ok(_): assert true
+        Error(FileError.Failed(path: p, reason: _)): assert p == "wal.bin"
+        Error(_): assert false
+      end
+    Error(FileError.Failed(path: p, reason: _)):
+      assert p == "wal.bin"
+    Error(_):
+      assert false
+  end
+  case files.read_text("wal.bin")
+    Ok(_): assert true
+    Error(FileError.Failed(path: p, reason: _)): assert p == "wal.bin"
+    Error(_): assert false
+  end
+end
+"#;
+    let file = write_main(&dir, file_handle_src)?;
+    let out = run_mo(&[
+        "test",
+        "--chaos",
+        "--seed",
+        "1",
+        "--chaos-runs",
+        "8",
+        "--sim-rate",
+        "50",
+        "--jobs",
+        "4",
+        file.to_str().ok_or("utf8")?,
+    ])?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "typed FileError paths under chaos must pass: {stdout} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let clock_src = r#"module Main
+
+test "fragile frozen clock assumption"
+  t0 = Time.parse("2026-01-01T00:00:00Z") or stop "t"
+  clock = Clock.fixed(t0)
+  assert clock.now == t0
+end
+"#;
+    let cfile = write_main(&dir, clock_src)?;
+    let plain = run_mo(&["test", cfile.to_str().ok_or("utf8")?])?;
+    assert!(plain.status.success());
+
+    let clock_chaos = run_mo(&[
+        "test",
+        "--chaos",
+        "--seed",
+        "1",
+        "--chaos-runs",
+        "4",
+        "--sim-rate",
+        "100",
+        cfile.to_str().ok_or("utf8")?,
+    ])?;
+    let cstdout = String::from_utf8_lossy(&clock_chaos.stdout);
+    assert!(
+        !clock_chaos.status.success(),
+        "clock jump chaos should catch frozen clock assumption: {cstdout}"
+    );
+    assert!(
+        cstdout.contains("Clock.jump"),
+        "expected shrunk Clock.jump fault: {cstdout}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn parallel_sim_runs_match_serial_lowest_failing_seed_deterministically()
+-> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("parallel-sim-det")?;
+    let src = r#"module Main
+use Process
+
+test "parallel seed scan finds exact lowest failing seed"
+  procs = Processes.simulated(1)
+  (reply_pid, reply_box) = Processes.open_mailbox[Int](procs, 16) or stop "mb"
+  w1 = Process.spawn[Unit](procs, fn(_inbox)
+    case reply_pid.send(1)
+      Ok(_): Unit
+      Error(_): Unit
+    end
+  end) or stop "w1"
+  w2 = Process.spawn[Unit](procs, fn(_inbox)
+    case reply_pid.send(2)
+      Ok(_): Unit
+      Error(_): Unit
+    end
+  end) or stop "w2"
+  first = reply_box.receive(5.seconds) or stop "r1"
+  second = reply_box.receive(5.seconds) or stop "r2"
+  assert first == 1
+  assert second == 2
+  _ = w1
+  _ = w2
+  reply_box.close
+end
+"#;
+    let file = write_main(&dir, src)?;
+    let path_str = file.to_str().ok_or("utf8")?;
+    let serial = run_mo(&[
+        "test",
+        "--sim",
+        "--seed",
+        "1",
+        "--sim-runs",
+        "32",
+        "--jobs",
+        "1",
+        path_str,
+    ])?;
+    let parallel = run_mo(&[
+        "test",
+        "--sim",
+        "--seed",
+        "1",
+        "--sim-runs",
+        "32",
+        "--jobs",
+        "4",
+        path_str,
+    ])?;
+    assert!(!serial.status.success());
+    assert!(!parallel.status.success());
+    let s_out = String::from_utf8_lossy(&serial.stdout);
+    let p_out = String::from_utf8_lossy(&parallel.stdout);
+    let s_sim = s_out
+        .lines()
+        .find(|l| l.contains("sim seed "))
+        .ok_or("serial sim line")?;
+    let p_sim = p_out
+        .lines()
+        .find(|l| l.contains("sim seed "))
+        .ok_or("parallel sim line")?;
+    assert_eq!(
+        s_sim, p_sim,
+        "parallel --jobs 4 must report exact same lowest failing seed and shrunk faults as --jobs 1"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

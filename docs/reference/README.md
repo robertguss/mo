@@ -1913,7 +1913,7 @@ and `Sqlite`, unless `--state-dir` names another folder for `Sqlite`.
 `mo run --sandbox [--root DIR] [--read-only] [--allow-hosts HOSTS]
 [--timeout SECONDS] [--max-work N] [--json] FILE.mo [ARGS...]` runs source under
 fail-closed capability and OS limits. It does not take `--record` or `--state-dir`.
-`mo test [--sim [--sim-runs N] [--sim-duplicates] [--sim-crashes] [--sim-code-swaps]] [--chaos [--chaos-runs N]] [--seed N] [--black-box] [--upgrade-from OLD [--migrate Module.fn]] [--receipt] FILE` checks its examples,
+`mo test [--sim [--sim-runs N] [--sim-duplicates] [--sim-crashes] [--sim-code-swaps] [--sim-rate PCT]] [--chaos [--chaos-runs N]] [--seed N] [--black-box] [--upgrade-from OLD [--migrate Module.fn]] [--receipt] FILE` checks its examples,
 promises and tests (`--sim` explores deterministic VOPR process schedules and fault shrinking across `N` seeds, `16` by default or `1` with `--seed`; `--chaos` injects host I/O faults, and `--sim --chaos` activates full VOPR jitter, reorder, duplicate delivery, crash, and timer-storm chaos; `--black-box` runs only `*_test.mo` boundary modules; `--upgrade-from OLD [--migrate Module.fn]` synthesizes `UpgradeOld` from `OLD` and loads `Module` on demand so separate migration modules and their tests run offline without polluting `FILE`; `--receipt` prints a deterministic Trust Receipt summarizing verified counts, vacuity warnings, VOPR fault counters, and mutation results). `mo test --record DIR FILE` writes a private `.motrace`
 for each failing test and shrunk promise counterexample. `mo diff [OLD] NEW [--migrate Module.fn] [--data DIR] [--allow-alarms] [--json]`
 compares `NEW` against `OLD`, or against Git `HEAD` when `OLD` is omitted. It reports authority changes (capability
