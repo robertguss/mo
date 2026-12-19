@@ -57,6 +57,7 @@ pub struct TestConfig {
     pub sim_duplicates: bool,
     pub sim_crashes: bool,
     pub sim_code_swaps: bool,
+    pub sim_rate: Option<u8>,
     pub recording: Option<TestRecording>,
     pub coverage: bool,
     pub lcov: Option<std::path::PathBuf>,
@@ -88,6 +89,7 @@ impl Default for TestConfig {
             sim_duplicates: false,
             sim_crashes: false,
             sim_code_swaps: false,
+            sim_rate: None,
             recording: None,
             coverage: false,
             lcov: None,
@@ -804,19 +806,19 @@ pub(crate) fn build_sim_config(
 ) -> SimConfig {
     let mut sim = SimConfig::vopr(seed);
     if config.sim_duplicates || (config.sim && config.chaos) {
-        sim.duplicate_rate_pct = 25;
+        sim.duplicate_rate_pct = config.sim_rate.unwrap_or(25);
     }
     if config.sim_crashes || (config.sim && config.chaos) {
-        sim.crash_rate_pct = 20;
+        sim.crash_rate_pct = config.sim_rate.unwrap_or(20);
     }
     if config.sim_code_swaps || (config.sim && config.chaos) {
-        sim.code_swap_rate_pct = 15;
+        sim.code_swap_rate_pct = config.sim_rate.unwrap_or(15);
     }
     sim.active_faults = active_faults;
     sim
 }
 
-pub(crate) fn format_sim_reproduce(sim: &SimConfig, chaos: bool) -> String {
+pub(crate) fn format_sim_reproduce(sim: &SimConfig, chaos: bool, sim_rate: Option<u8>) -> String {
     let mut repro = format!("mo test --sim --seed {}", sim.seed);
     if chaos {
         repro.push_str(" --chaos");
@@ -831,7 +833,185 @@ pub(crate) fn format_sim_reproduce(sim: &SimConfig, chaos: bool) -> String {
             repro.push_str(" --sim-code-swaps");
         }
     }
+    if let Some(rate) = sim_rate {
+        repro.push_str(&format!(" --sim-rate {rate}"));
+    }
     repro
+}
+
+fn chaos_rate_for_seed(config: &TestConfig, seed: u64) -> u8 {
+    config
+        .sim_rate
+        .unwrap_or_else(|| chaos::CHAOS_RATES[(seed as usize) % chaos::CHAOS_RATES.len()])
+}
+
+type RunOnceOutput = (
+    Option<Outcome>,
+    Option<mo_host::chaos::ChaosController>,
+    Option<SimReport>,
+    Option<(mo_host::trace::TraceRecorder, u64)>,
+);
+
+fn run_once_on(
+    config: &TestConfig,
+    image: &Image,
+    function: u32,
+    chaos: Option<(u64, u8, Option<BTreeSet<usize>>)>,
+    sim: Option<SimConfig>,
+    record: bool,
+) -> RunOnceOutput {
+    let mut host = HostContext::stdio(Vec::new(), Vec::new());
+    let controller = chaos.map(|(seed, rate, allowed)| {
+        mo_host::chaos::ChaosController::new(mo_host::chaos::ChaosConfig {
+            seed,
+            fault_rate_percent: rate,
+            max_clock_jitter_us: 50_000,
+            allowed_faults: allowed,
+        })
+    });
+    if let Some(c) = &controller {
+        host.set_chaos(c.clone());
+    }
+    let recorder = if record {
+        config
+            .recording
+            .as_ref()
+            .map(|cfg| cfg.start(function, &mut host))
+    } else {
+        None
+    };
+    let mut process = Process::new(image, config.limits, host);
+    if let Some(sim_cfg) = sim {
+        process.set_sim_config(Some(sim_cfg));
+    }
+    let (controlled, steps) = if !config.door_plan || config.gated {
+        process.call_controlled_counted(function, Vec::new(), None)
+    } else {
+        match Deadline::start(u32::try_from(config.seconds).unwrap_or(u32::MAX)) {
+            Ok(mut deadline) => {
+                let mut keep = || deadline.running();
+                process.call_controlled_counted(function, Vec::new(), Some(&mut keep))
+            }
+            Err(_) => (ControlledOutcome::Cancelled, 0),
+        }
+    };
+    let sim_report: Option<SimReport> = process.take_sim_report();
+    let outcome = match controlled {
+        ControlledOutcome::Cancelled => None,
+        ControlledOutcome::Returned(v) => Some(Outcome::Returned(v)),
+        ControlledOutcome::Failed(d) => Some(Outcome::Failed(d)),
+        ControlledOutcome::Stopped(d) => Some(Outcome::Stopped(d)),
+    };
+    (
+        outcome,
+        controller,
+        sim_report,
+        recorder.map(|recorder| (recorder, steps)),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "parallel seed fan-out needs the execution context to instantiate worker images"
+)]
+fn scan_seeds_parallel(
+    config: &TestConfig,
+    image: &Image,
+    wire: &[u8],
+    anchors: bool,
+    coverage: Option<&CoverageCollector>,
+    function: u32,
+    runs: usize,
+    base_seed: u64,
+    is_sim: bool,
+    seed_jobs: usize,
+    totals: &mut TestTotals,
+) -> Option<usize> {
+    let worker_count = seed_jobs.max(1).min(runs);
+    let next_idx = AtomicUsize::new(0);
+    let lowest_fail = AtomicUsize::new(usize::MAX);
+    let stats_lock: Mutex<
+        Vec<(
+            crate::render::SimReceiptStats,
+            crate::render::ChaosReceiptStats,
+        )>,
+    > = Mutex::new(Vec::new());
+    let clock_mode = thread_clock_mode();
+
+    let run_worker = |worker_image: &Image| {
+        let mut local_sim = crate::render::SimReceiptStats::default();
+        let mut local_chaos = crate::render::ChaosReceiptStats::default();
+        loop {
+            let i = next_idx.fetch_add(1, Ordering::Relaxed);
+            if i >= runs || i >= lowest_fail.load(Ordering::Acquire) {
+                break;
+            }
+            let seed = base_seed.wrapping_add(i as u64);
+            let rate = chaos_rate_for_seed(config, seed);
+            let chaos_opt = if is_sim {
+                config.chaos.then_some((seed, rate, None))
+            } else {
+                Some((seed, rate, None))
+            };
+            let sim_opt = is_sim.then(|| build_sim_config(config, seed, None));
+            let (out, controller, sim_report, _) =
+                run_once_on(config, worker_image, function, chaos_opt, sim_opt, false);
+            if is_sim {
+                record_sim_report(&mut local_sim, config, sim_report.as_ref());
+            }
+            if config.chaos {
+                record_chaos_report(&mut local_chaos, config, controller.as_ref());
+            }
+            if !matches!(out, Some(Outcome::Returned(_))) {
+                lowest_fail.fetch_min(i, Ordering::AcqRel);
+                break;
+            }
+        }
+        if let Ok(mut guard) = stats_lock.lock() {
+            guard.push((local_sim, local_chaos));
+        }
+    };
+
+    std::thread::scope(|s| {
+        for _ in 1..worker_count {
+            let _ = std::thread::Builder::new()
+                .name("mo-sim-worker".to_string())
+                .stack_size(MO_SOURCE_STACK_SIZE as usize)
+                .spawn_scoped(s, || {
+                    set_thread_clock_mode(clock_mode);
+                    let Ok(bc_file) = load_bytecode(wire) else {
+                        return;
+                    };
+                    let init = if anchors {
+                        Image::init_bounded(bc_file, config.limits, MO_CLI_ANCHOR_INSTRUCTIONS)
+                    } else {
+                        Image::init(bc_file, config.limits)
+                    };
+                    let Ok(mut worker_image) = init else {
+                        return;
+                    };
+                    if let Some(cov) = coverage {
+                        worker_image.enable_coverage(cov.clone());
+                    }
+                    run_worker(&worker_image);
+                });
+        }
+        run_worker(image);
+    });
+
+    if let Ok(entries) = stats_lock.into_inner() {
+        for (sim_st, chaos_st) in entries {
+            let tmp = crate::render::ReceiptMetrics {
+                sim: sim_st,
+                chaos: chaos_st,
+                ..Default::default()
+            };
+            totals.receipt.merge(&tmp);
+        }
+    }
+
+    let min_fail = lowest_fail.load(Ordering::Acquire);
+    (min_fail < usize::MAX).then_some(min_fail)
 }
 
 #[expect(
@@ -842,6 +1022,10 @@ fn run_one(
     config: &TestConfig,
     program: &CheckedProgram,
     image: &Image,
+    wire: &[u8],
+    anchors: bool,
+    coverage: Option<&CoverageCollector>,
+    seed_jobs: usize,
     sources: &SourceMap,
     items: &[Observation],
     function: u32,
@@ -876,50 +1060,7 @@ fn run_one(
     let start = Instant::now();
 
     let run_once = |chaos: Option<(u64, u8, Option<BTreeSet<usize>>)>, sim: Option<SimConfig>| {
-        let mut host = HostContext::stdio(Vec::new(), Vec::new());
-        let controller = chaos.map(|(seed, rate, allowed)| {
-            mo_host::chaos::ChaosController::new(mo_host::chaos::ChaosConfig {
-                seed,
-                fault_rate_percent: rate,
-                max_clock_jitter_us: 50_000,
-                allowed_faults: allowed,
-            })
-        });
-        if let Some(c) = &controller {
-            host.set_chaos(c.clone());
-        }
-        let recorder = config
-            .recording
-            .as_ref()
-            .map(|config| config.start(function, &mut host));
-        let mut process = Process::new(image, config.limits, host);
-        if let Some(sim_cfg) = sim {
-            process.set_sim_config(Some(sim_cfg));
-        }
-        let (controlled, steps) = if !config.door_plan || config.gated {
-            process.call_controlled_counted(function, Vec::new(), None)
-        } else {
-            match Deadline::start(u32::try_from(config.seconds).unwrap_or(u32::MAX)) {
-                Ok(mut deadline) => {
-                    let mut keep = || deadline.running();
-                    process.call_controlled_counted(function, Vec::new(), Some(&mut keep))
-                }
-                Err(_) => (ControlledOutcome::Cancelled, 0),
-            }
-        };
-        let sim_report: Option<SimReport> = process.take_sim_report();
-        let outcome = match controlled {
-            ControlledOutcome::Cancelled => None,
-            ControlledOutcome::Returned(v) => Some(Outcome::Returned(v)),
-            ControlledOutcome::Failed(d) => Some(Outcome::Failed(d)),
-            ControlledOutcome::Stopped(d) => Some(Outcome::Stopped(d)),
-        };
-        (
-            outcome,
-            controller,
-            sim_report,
-            recorder.map(|recorder| (recorder, steps)),
-        )
+        run_once_on(config, image, function, chaos, sim, true)
     };
 
     let mut chaos_note: Option<String> = None;
@@ -927,17 +1068,48 @@ fn run_one(
     let mut recorded = None;
     let outcome_opt = if config.sim {
         let runs = config.sim_runs.max(1);
-        let mut outcome_acc = None;
-        for i in 0..runs {
+        let parallel_first_fail = if runs > 1 && seed_jobs > 1 && !wire.is_empty() {
+            match scan_seeds_parallel(
+                config,
+                image,
+                wire,
+                anchors,
+                coverage,
+                function,
+                runs,
+                config.sim_seed,
+                true,
+                seed_jobs,
+                totals,
+            ) {
+                Some(idx) => Some(idx),
+                None => Some(usize::MAX),
+            }
+        } else {
+            None
+        };
+        let mut outcome_acc = if parallel_first_fail == Some(usize::MAX) {
+            Some(Some(Outcome::Returned(mo_heap::Value::Unit)))
+        } else {
+            None
+        };
+        let iter_range = match parallel_first_fail {
+            Some(usize::MAX) => 0..0,
+            Some(idx) => idx..(idx + 1),
+            None => 0..runs,
+        };
+        for i in iter_range {
             let seed = config.sim_seed.wrapping_add(i as u64);
-            let rate = chaos::CHAOS_RATES[(seed as usize) % chaos::CHAOS_RATES.len()];
+            let rate = chaos_rate_for_seed(config, seed);
             let chaos_opt = config.chaos.then_some((seed, rate, None));
             let sim_cfg = build_sim_config(config, seed, None);
             let (out, controller, sim_report, recording) =
                 run_once(chaos_opt.clone(), Some(sim_cfg.clone()));
-            record_sim_report(&mut totals.receipt.sim, config, sim_report.as_ref());
-            if config.chaos {
-                record_chaos_report(&mut totals.receipt.chaos, config, controller.as_ref());
+            if parallel_first_fail.is_none() {
+                record_sim_report(&mut totals.receipt.sim, config, sim_report.as_ref());
+                if config.chaos {
+                    record_chaos_report(&mut totals.receipt.chaos, config, controller.as_ref());
+                }
             }
             let Some(out) = out else {
                 outcome_acc = None;
@@ -950,7 +1122,7 @@ fn run_one(
             if config.first_failure {
                 let total = sim_report.as_ref().map_or(0, |r| r.faults.len());
                 let trace_desc = sim_report.map_or_else(String::new, |r| r.short_trace(12));
-                let repro = format_sim_reproduce(&sim_cfg, config.chaos);
+                let repro = format_sim_reproduce(&sim_cfg, config.chaos, config.sim_rate);
                 sim_note = Some(format!(
                     "sim seed {seed}; minimal faults ({total} of {total}): unshrunk; trace: {trace_desc}; reproduce: {repro}"
                 ));
@@ -1095,7 +1267,8 @@ fn run_one(
                     .join(", ")
             };
             let trace_desc = active_report.map_or_else(String::new, |r| r.short_trace(12));
-            let repro = format_sim_reproduce(&final_cfg, final_chaos_opt.is_some());
+            let repro =
+                format_sim_reproduce(&final_cfg, final_chaos_opt.is_some(), config.sim_rate);
             sim_note = Some(format!(
                 "sim seed {seed}; minimal faults ({} of {}): {fault_desc}; trace: {trace_desc}; reproduce: {repro}",
                 actual_faults.len(),
@@ -1113,12 +1286,43 @@ fn run_one(
         outcome_acc.unwrap_or_default()
     } else if config.chaos {
         let runs = config.chaos_runs.max(1);
-        let mut outcome_acc = None;
-        for i in 0..runs {
+        let parallel_first_fail = if runs > 1 && seed_jobs > 1 && !wire.is_empty() {
+            match scan_seeds_parallel(
+                config,
+                image,
+                wire,
+                anchors,
+                coverage,
+                function,
+                runs,
+                config.chaos_seed,
+                false,
+                seed_jobs,
+                totals,
+            ) {
+                Some(idx) => Some(idx),
+                None => Some(usize::MAX),
+            }
+        } else {
+            None
+        };
+        let mut outcome_acc = if parallel_first_fail == Some(usize::MAX) {
+            Some(Some(Outcome::Returned(mo_heap::Value::Unit)))
+        } else {
+            None
+        };
+        let iter_range = match parallel_first_fail {
+            Some(usize::MAX) => 0..0,
+            Some(idx) => idx..(idx + 1),
+            None => 0..runs,
+        };
+        for i in iter_range {
             let seed = config.chaos_seed.wrapping_add(i as u64);
-            let rate = chaos::CHAOS_RATES[(seed as usize) % chaos::CHAOS_RATES.len()];
+            let rate = chaos_rate_for_seed(config, seed);
             let (out, controller, _, recording) = run_once(Some((seed, rate, None)), None);
-            record_chaos_report(&mut totals.receipt.chaos, config, controller.as_ref());
+            if parallel_first_fail.is_none() {
+                record_chaos_report(&mut totals.receipt.chaos, config, controller.as_ref());
+            }
             let Some(out) = out else {
                 outcome_acc = None;
                 break;
@@ -1510,6 +1714,10 @@ fn test_program(
                 config,
                 program,
                 &image,
+                wire,
+                anchors,
+                coverage.as_ref(),
+                1,
                 sources,
                 &selection.items[sel_idx..=sel_idx],
                 functions[sel_idx],
@@ -1559,11 +1767,16 @@ fn test_program(
 
         let workers = config.jobs.max(1).min(groups.len().max(1));
         if workers <= 1 || groups.len() <= 1 {
+            let seed_jobs = config.jobs.max(1);
             for &(start, end) in &groups {
                 if !run_one(
                     config,
                     program,
                     &image,
+                    wire,
+                    anchors,
+                    coverage.as_ref(),
+                    seed_jobs,
                     sources,
                     &selection.items[start..end],
                     functions[start],
@@ -1666,10 +1879,15 @@ fn run_groups_parallel(
         let mut output_buf = Vec::new();
         let mut group_diags = DiagBag::new();
         let mut group_totals = TestTotals::default();
+        let seed_jobs = (config.jobs / workers).max(1);
         let ok = run_one(
             config,
             program,
             worker_image,
+            wire,
+            anchors,
+            coverage,
+            seed_jobs,
             sources,
             &selection.items[start..end],
             functions[start],

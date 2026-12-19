@@ -163,6 +163,7 @@ pub struct TestOpts {
     pub sim_duplicates: bool,
     pub sim_crashes: bool,
     pub sim_code_swaps: bool,
+    pub sim_rate: Option<u8>,
     pub recipe: Option<Vec<u8>>,
     pub black_box: bool,
     pub changed: bool,
@@ -189,6 +190,7 @@ impl Default for TestOpts {
             sim_duplicates: false,
             sim_crashes: false,
             sim_code_swaps: false,
+            sim_rate: None,
             recipe: None,
             black_box: false,
             changed: false,
@@ -686,6 +688,7 @@ enum FlagId {
     SimDuplicates,
     SimCrashes,
     SimCodeSwaps,
+    SimRate,
     ForcePurge,
     Actor,
     DryRun,
@@ -974,6 +977,17 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         commands: cmd_mask(&[Command::Test]),
         placeholder: "",
         help: "inject CodeSwap signals into simulated processes under --sim (implies --sim)",
+    },
+    FlagSpec {
+        id: FlagId::SimRate,
+        name: b"--sim-rate",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Count,
+        maximum: 100,
+        commands: cmd_mask(&[Command::Test]),
+        placeholder: "PCT",
+        help: "fault injection percentage (1..100) for --sim / --chaos",
     },
     FlagSpec {
         id: FlagId::ForcePurge,
@@ -1947,6 +1961,7 @@ fn set_flag(
         FlagId::SimDuplicates => out.test.sim_duplicates = true,
         FlagId::SimCrashes => out.test.sim_crashes = true,
         FlagId::SimCodeSwaps => out.test.sim_code_swaps = true,
+        FlagId::SimRate => out.test.sim_rate = Some(n as u8),
         FlagId::ForcePurge => out.serve.force_purge = true,
         FlagId::Jobs => out.test.jobs = n as u32,
         FlagId::Engine => {
@@ -2549,7 +2564,8 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         || out.test.sim_runs.is_some()
         || out.test.sim_duplicates
         || out.test.sim_crashes
-        || out.test.sim_code_swaps;
+        || out.test.sim_code_swaps
+        || (out.test.sim_rate.is_some() && !out.test.chaos);
     if out.test.chaos_runs.is_some() && !out.test.chaos {
         return Err(refuse(
             "--chaos-runs requires --chaos",

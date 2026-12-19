@@ -71,6 +71,7 @@ pub struct SimReport {
     pub seed: u64,
     pub trace: Vec<SimTraceEvent>,
     pub faults: Vec<SimFaultEvent>,
+    pub exercised: bool,
 }
 
 impl SimReport {
@@ -99,6 +100,7 @@ impl SimReport {
 pub(crate) struct SimDriver {
     pub(crate) config: SimConfig,
     rng_state: u64,
+    rng_draws: u64,
     pub(crate) virtual_now_us: u64,
     pub(crate) sim_steps: u64,
     next_fault_index: usize,
@@ -115,6 +117,7 @@ impl SimDriver {
     pub(crate) fn with_config(config: SimConfig) -> Self {
         Self {
             rng_state: config.seed,
+            rng_draws: 0,
             config,
             virtual_now_us: 0,
             sim_steps: 0,
@@ -134,6 +137,7 @@ impl SimDriver {
     }
 
     pub(crate) fn next_u64(&mut self) -> u64 {
+        self.rng_draws += 1;
         self.rng_state = self.rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.rng_state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -184,6 +188,7 @@ impl SimDriver {
             seed: self.config.seed,
             trace: self.trace,
             faults: self.faults,
+            exercised: self.rng_draws > 0 || self.next_fault_index > 0,
         }
     }
 }

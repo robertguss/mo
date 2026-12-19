@@ -45,7 +45,8 @@ pub fn test_config_from_cli(cli: &Cli) -> TestConfig {
             || cli.test.sim_runs.is_some()
             || cli.test.sim_duplicates
             || cli.test.sim_crashes
-            || cli.test.sim_code_swaps,
+            || cli.test.sim_code_swaps
+            || (cli.test.sim_rate.is_some() && !cli.test.chaos),
         sim_seed: cli.test.seed.unwrap_or(1),
         sim_runs: cli.test.sim_runs.map_or_else(
             || if cli.test.seed.is_some() { 1 } else { 16 },
@@ -54,6 +55,7 @@ pub fn test_config_from_cli(cli: &Cli) -> TestConfig {
         sim_duplicates: cli.test.sim_duplicates,
         sim_crashes: cli.test.sim_crashes,
         sim_code_swaps: cli.test.sim_code_swaps,
+        sim_rate: cli.test.sim_rate,
         recording: None,
         coverage: cli.test.coverage,
         lcov: cli

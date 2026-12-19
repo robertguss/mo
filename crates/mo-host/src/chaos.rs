@@ -48,6 +48,7 @@ pub struct ChaosConfig {
 struct ChaosInner {
     rng: SplitMix64,
     rate: u8,
+    max_clock_jitter_us: i64,
     allowed: Option<BTreeSet<usize>>,
     next_index: usize,
     events: Vec<ChaosFaultEvent>,
@@ -77,10 +78,38 @@ impl ChaosController {
             inner: Arc::new(Mutex::new(ChaosInner {
                 rng: SplitMix64::new(config.seed),
                 rate: config.fault_rate_percent,
+                max_clock_jitter_us: config.max_clock_jitter_us.max(0),
                 allowed: config.allowed_faults,
                 next_index: 0,
                 events: Vec::new(),
             })),
+        }
+    }
+
+    pub fn offer_clock_jump(&self) -> Option<i64> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.max_clock_jitter_us <= 0 {
+            return None;
+        }
+        let idx = inner.next_index;
+        inner.next_index += 1;
+        let rate = inner.rate;
+        let max_jitter = inner.max_clock_jitter_us as u64;
+        let rolled = inner.rng.roll_percent(rate);
+        let jump_us = 1 + inner.rng.range_u64(max_jitter) as i64;
+        let fires = rolled && inner.allowed.as_ref().is_none_or(|set| set.contains(&idx));
+        if fires {
+            inner.events.push(ChaosFaultEvent {
+                index: idx,
+                kind: "Clock.jump".to_string(),
+                detail: format!("+{jump_us}us"),
+            });
+            Some(jump_us)
+        } else {
+            None
         }
     }
 

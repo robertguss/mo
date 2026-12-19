@@ -1183,7 +1183,8 @@ pub fn run_promise_test(
             known = false;
             break;
         }
-        if config.sim {
+        let sim_exercised = candidate.sim_report.as_ref().is_some_and(|r| r.exercised);
+        if config.sim && sim_exercised {
             crate::runner::record_sim_report(
                 &mut totals.receipt.sim,
                 config,
@@ -1197,7 +1198,7 @@ pub fn run_promise_test(
             break;
         }
         seen_mask |= candidate.seen_mask;
-        if sim_runs > 1 && candidate.sim_report.is_some() {
+        if sim_runs > 1 && sim_exercised {
             fakes.keep();
             let saved_input = candidate.input.clone();
             let saved_trace = candidate.trace.clone();
@@ -1403,7 +1404,10 @@ pub fn run_promise_test(
         let initial_report = best.sim_report.clone();
         let total_initial = initial_report.as_ref().map_or(0, |r| r.faults.len());
         let base_cfg = crate::runner::build_sim_config(config, best_sim_seed, None);
-        if !config.first_failure && initial_report.is_some() && deadline.borrow_mut().running() {
+        if !config.first_failure
+            && initial_report.as_ref().is_some_and(|r| r.exercised)
+            && deadline.borrow_mut().running()
+        {
             let saved_input = best.input.clone();
             let saved_trace = best.trace.clone();
             let target_outcome = best.outcome;
@@ -1525,14 +1529,16 @@ pub fn run_promise_test(
                     .join(", ")
             };
             let trace_desc = active_report.map_or_else(String::new, |r| r.short_trace(12));
-            let repro = crate::runner::format_sim_reproduce(&final_cfg, config.chaos);
+            let repro =
+                crate::runner::format_sim_reproduce(&final_cfg, config.chaos, config.sim_rate);
             sim_note = Some(format!(
                 "sim seed {best_sim_seed}; minimal faults ({} of {total_initial}): {fault_desc}; trace: {trace_desc}; reproduce: {repro}",
                 actual_faults.len()
             ));
         } else {
             let trace_desc = initial_report.map_or_else(String::new, |r| r.short_trace(12));
-            let repro = crate::runner::format_sim_reproduce(&base_cfg, config.chaos);
+            let repro =
+                crate::runner::format_sim_reproduce(&base_cfg, config.chaos, config.sim_rate);
             sim_note = Some(format!(
                 "sim seed {best_sim_seed}; minimal faults ({total_initial} of {total_initial}): no injected fault needed; trace: {trace_desc}; reproduce: {repro}"
             ));

@@ -716,3 +716,71 @@ end
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn vopr_pure_promise_skips_redundant_sim_runs_and_does_not_inflate_receipt()
+-> Result<(), Box<dyn Error>> {
+    let src = r#"module Main
+use Process
+
+fn sum_list(xs: List(Int)) : Int
+  promise "empty list sums to zero"
+    xs.size == 0 implies result == 0
+  end
+
+  var acc = 0
+  for x in xs
+    acc += x
+  end
+  acc
+end
+
+test "concurrent worker exercises sim"
+  processes = Processes.simulated(1)
+  (tx, rx) = Processes.open_mailbox[Int](processes, 4) or stop "open"
+  _ = Process.spawn[Unit](processes, fn(_in)
+    case tx.send(7)
+      Ok(_): Unit
+      Error(_): Unit
+    end
+  end) or stop "spawn"
+  assert rx.receive(5.seconds) == Ok(7)
+  rx.close
+end
+"#;
+    let (dir, path) = temp_program("pure-promise-sim", src)?;
+    let started = Instant::now();
+    let out = Command::new(mo_bin())
+        .args([
+            "test",
+            "--sim",
+            "--sim-runs",
+            "200",
+            "--calls",
+            "100",
+            "--seconds",
+            "5",
+            "--jobs",
+            "4",
+            "--receipt",
+        ])
+        .arg(&path)
+        .output()?;
+    let elapsed = started.elapsed();
+    let stdout = String::from_utf8(out.stdout)?;
+    assert!(
+        out.status.success(),
+        "pure promise timed out or failed under --sim-runs 200: stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        elapsed.as_secs() < 5,
+        "pure promise under --sim-runs 200 took {elapsed:?}"
+    );
+    assert!(
+        stdout.contains("vopr_sim:") && stdout.contains("runs=200"),
+        "expected only the 200 concurrent test sim runs in receipt, got: {stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

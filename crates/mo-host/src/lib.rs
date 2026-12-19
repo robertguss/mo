@@ -827,6 +827,27 @@ impl HostContext {
         res
     }
 
+    fn chaos_file_error_path(
+        heap: &Heap,
+        op: HostOpId,
+        args: &[Value],
+    ) -> Result<Value, HostError> {
+        match op {
+            HostOpId::FilesReadAt | HostOpId::FilesWriteAt | HostOpId::FilesSync => {
+                let target = if let Some(wrapped) = try_downcast_cap::<chaos::ChaosCap>(&args[0]) {
+                    &wrapped.inner
+                } else {
+                    &args[0]
+                };
+                if let Some(OpenFileCap::Fake(fake)) = try_downcast_cap::<OpenFileCap>(target) {
+                    return Ok(fake.path.clone());
+                }
+                Ok(heap.alloc_text(String::new())?)
+            }
+            _ => Ok(args[1].clone()),
+        }
+    }
+
     fn chaos_error_value(
         heap: &Heap,
         types: &TypeTable,
@@ -843,13 +864,16 @@ impl HostContext {
             | HostOpId::SqliteQuery
             | HostOpId::SqliteExecute
             | HostOpId::SqliteExecBatch => sqlite::chaos_sqlite_error(heap, types, result_ty),
-            _ => files_common::make_file_error(
-                heap,
-                types,
-                result_ty,
-                &args[1],
-                files_common::FileProblem::failed("chaos injected I/O error"),
-            ),
+            _ => {
+                let path_val = Self::chaos_file_error_path(heap, op, args)?;
+                files_common::make_file_error(
+                    heap,
+                    types,
+                    result_ty,
+                    &path_val,
+                    files_common::FileProblem::failed("chaos injected I/O error"),
+                )
+            }
         }
     }
 
@@ -863,14 +887,18 @@ impl HostContext {
             | HostOpId::SqliteQuery
             | HostOpId::SqliteExecute
             | HostOpId::SqliteExecBatch => sqlite::chaos_sqlite_fake(args, op),
-            HostOpId::FilesWriteText
+            HostOpId::FilesReadText
+            | HostOpId::FilesReadBytes
+            | HostOpId::FilesWriteText
             | HostOpId::FilesAppendText
             | HostOpId::FilesWriteBytes
-            | HostOpId::FilesOpen => matches!(
+            | HostOpId::FilesOpen
+            | HostOpId::ReadfilesReadText
+            | HostOpId::ReadfilesReadBytes => matches!(
                 args[0].as_capability().inner.downcast_ref::<FolderCap>(),
                 Some(FolderCap::Fake(_))
             ),
-            HostOpId::FilesWriteAt => matches!(
+            HostOpId::FilesReadAt | HostOpId::FilesWriteAt | HostOpId::FilesSync => matches!(
                 args[0].as_capability().inner.downcast_ref::<OpenFileCap>(),
                 Some(OpenFileCap::Fake(_))
             ),
@@ -889,11 +917,17 @@ impl HostContext {
                 | HostOpId::SqliteQuery
                 | HostOpId::SqliteExecute
                 | HostOpId::SqliteExecBatch
+                | HostOpId::FilesReadText
+                | HostOpId::FilesReadBytes
                 | HostOpId::FilesWriteText
                 | HostOpId::FilesAppendText
                 | HostOpId::FilesWriteBytes
                 | HostOpId::FilesOpen
+                | HostOpId::FilesReadAt
                 | HostOpId::FilesWriteAt
+                | HostOpId::FilesSync
+                | HostOpId::ReadfilesReadText
+                | HostOpId::ReadfilesReadBytes
         )
     }
 
@@ -930,6 +964,14 @@ impl HostContext {
                 return Ok(heap.make_case(types, result_ty, *tag, vec![wrapped_db])?);
             }
             return Ok(inner_result);
+        }
+        if matches!(op, HostOpId::ClockNow | HostOpId::ClockMonotonic)
+            && let Some(controller) = self.chaos.clone()
+            && !args.is_empty()
+            && clock_random::clock_is_fake_val(&args[0])
+            && let Some(jump_us) = controller.offer_clock_jump()
+        {
+            let _ = clock_random::clock_advance_fake(&args[0], jump_us);
         }
         if Self::chaos_injectable(op)
             && let Some(controller) = self.chaos.clone()
