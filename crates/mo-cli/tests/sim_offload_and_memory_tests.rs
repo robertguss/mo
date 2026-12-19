@@ -386,7 +386,7 @@ fn main(procs: Processes, clock: Clock, vault: Vault)
       Unit
     end
   ) or stop "spawn hang"
-  clock.sleep(20.milliseconds)
+  clock.sleep(50.milliseconds)
 
   timeout_worker = procs.spawn[Int](
     Process.default_options(),
@@ -423,7 +423,7 @@ end
 
     let backend = QueuedSlowActor::start(
         Duration::from_millis(160),
-        Duration::from_millis(350),
+        Duration::from_millis(1000),
         ok_text_bytes,
         slow_ty,
         mutate_reply_ty,
