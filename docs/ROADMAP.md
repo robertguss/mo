@@ -16,8 +16,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 
 ## Current Position
 
-- **Active Phase:** Phase 5 — Pre-1.0 Security, Hardening, Honesty & macOS CI (`5.0`–`5.1` complete; `5.2` Honest Formal & Security Claims next)
-- **Next Required Action:** Merge PR `#511` (5.1a) and PR 5.1b, then `/plan` **Phase 5.2 — Honest Formal & Security Claims** before advancing to 5.3 and the **Phase 4.3 External Production Bar**.
+- **Active Phase:** Phase 5 — Pre-1.0 Security, Hardening, Honesty & macOS CI (`5.0`–`5.2` complete; `5.3` macOS CI & Adversarial Soak Verification next)
+- **Next Required Action:** Merge Phase 5.2 PR, then `/plan` **Phase 5.3 — macOS CI & Adversarial Soak Verification** before advancing to the **Phase 4.3 External Production Bar**.
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -37,7 +37,7 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 | **Phase 2** | Architectural Subtraction (~25k+ LOC of duplicate/dead layers) | Done (`#495`–`#498`) |
 | **Phase 3** | Honest JIT Tiering, Stdlib Performance & Verification Quality | Done (`#499`–`#502`) |
 | **Phase 4** | Dogfood DX Hardening (`7.2`–`7.3`) & VOPR/Chaos | `4.1`–`4.2` Done (`#503`–`#508`); `4.3` Gated Behind Phase 5 |
-| **Phase 5** | Pre-1.0 Security, Hardening, Honesty & macOS CI | In Progress (`5.0`–`5.1` Done; `5.2`–`5.3` Next) |
+| **Phase 5** | Pre-1.0 Security, Hardening, Honesty & macOS CI | In Progress (`5.0`–`5.2` Done; `5.3` Next) |
 
 ---
 
@@ -317,7 +317,7 @@ dogfooding or any `1.0` evaluation.
     reads and `Image::init_bounded`; cleaned SQLite sidecars (`-journal`/`-wal`/`-shm`) on abort;
     hardened `MultiAdminMux` onto `crate::mcp::http`, `parse_json_strict`, `?actor=` support, and
     escaped `rpc_error`; gated `build_generation_env` on `Capability::Env`.
-- [x] **5.1 Runtime Hardening & Bounded Resources (`#511` + PR 5.1b)**
+- [x] **5.1 Runtime Hardening & Bounded Resources (`#511`, `#513`)**
   - **Bounded init, reload, scheduler & JIT isolation (`#511`):** Switched `UpgradeInput::init`,
     `Image::init_worker` (upgrade generations), `mo query`, `load_revised_service`, `run_replay`, and
     `compile_trace_image` onto `Image::init_bounded` / `init_bounded_remaining` with active service
@@ -340,10 +340,20 @@ dogfooding or any `1.0` evaluation.
     MCP `ProtocolServer` (`MO_LIMIT_MCP_STREAMS`, `DELETE /mcp`, idle session eviction, phase
     deadlines, stalled SSE stream expiry & shutdown), and `MultiAdminMux` (monotonic deadline,
     bounded response copy, `poll(2)` wakeup).
-- [ ] **5.2 Honest Formal & Security Claims**
-  - Reconcile `docs/design/sandbox-properties.md`, `docs/CONSTITUTION.md`, `docs/agent-guide.md`, and
-    `README.md` with verified code truth (documenting exact Lean Core vs full-language scope, TLA+
-    abstraction boundaries, macOS Seatbelt vs Linux Landlock/Seccomp guarantees, and known gaps).
+- [x] **5.2 Honest Formal & Security Claims `[GATE]`**
+  - Reconciled `docs/design/sandbox-properties.md` with post-Phase-5.0/5.1 code truth: exact TCB
+    and 79-line `trampoline.rs` unsafe boundary, removed unused `MO_LIMIT_VERIFY_BYTES_PER_WORD`
+    claim and nonexistent `Command.start`/`reactor_http_network_tests.rs` references, updated P6
+    indirect closure-init verification, P7 SQLite/`Command`/`HttpServer` hardening, P9/P10 bounded
+    resources and lazy+OSR Cranelift JIT isolation, exact 5-rlimit Linux vs. 4-rlimit Apple Silicon
+    Seatbelt table and Seatbelt/CI limitations, and exact Lean 4 (`44` modules / `258` theorems /
+    `28` of `148` `IoOp`s, `7` unmodeled primitive families) and TLA+ (`4` specs / `27` configs,
+    only `ProcessScheduler.cfg` enabling `CHECK_DEADLOCK TRUE` with `MaxSwaps=1`) boundaries.
+  - Reconciled `docs/CONSTITUTION.md` Decisions 1–6 (Governance Gate #5 approved) and removed stale
+    `core.h` from `AGENTS.md`.
+  - Fixed stale JIT/confinement/MCP prose in `docs/agent-guide.md`, `docs/agent-operations.md`, and
+    `README.md` (lazy+OSR JIT, pure-Rust `crates/mo-service/src/mcp/`, macOS Seatbelt confinement
+    and current Linux-only PR/nightly CI coverage).
 - [ ] **5.3 macOS CI & Adversarial Soak Verification**
   - Add real `macos-latest` (Apple Silicon) GitHub Actions CI coverage running `rust` tests,
     Seatbelt confinement tests, and `mo-jit` AArch64 differential tests; run multi-seed VOPR/chaos

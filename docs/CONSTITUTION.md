@@ -34,16 +34,16 @@ pillar below is cleanly implemented, verified, and pressure-tested on real-world
 
 ### Decision 1 — Scope & Eviction
 
-- Evict Desktop GUI completely from Mo Core: remove `Display`, `crates/mo-gui`, `lib/display.mo`,
-  all 17 `DISPLAY_*` hostops, `mo install --app`, and `--inspect-socket`.
-- Remove vestigial `Simulation` capability/type entries and obsolete `service` remnants.
+- Desktop GUI is permanently out of Mo Core (`Display`, `crates/mo-gui`, `lib/display.mo`,
+  `DISPLAY_*` hostops, `mo install --app`, and `--inspect-socket` are evicted).
+- Legacy `service` syntax remains evicted; deterministic `Actor.start` in-memory simulation is kept
+  exclusively for `durable actor` tests, examples, and recovery checks.
 - Keep general-purpose binary `Files.File` handles and endian `Bytes` primitives, which serve CLIs,
   storage engines, and network protocols.
 
 ### Decision 2 — Two-Role BEAM Concurrency Model
 
-Mo commits to two clean, complementary concurrency primitives and deletes `Task`'s VM magic-string
-hook:
+Mo commits to two clean, complementary concurrency primitives with zero `Task` VM magic hooks:
 
 1. **`process` (dynamic BEAM actors):**
    - Lightweight green threads with isolated heaps (zero shared mutable state, zero tracing GC pauses).
@@ -53,7 +53,7 @@ hook:
      capabilities you grant it, giving Mo fault isolation *and* authority isolation in one primitive.
    - Mandatory bounded mailboxes and explicit deadlines on blocking receives/calls.
    - Deterministic seeded scheduling in `mo test` for reproducible concurrency testing.
-   - Two-version bytecode hot code swap in a later milestone.
+   - Two-version `CodeServer` bytecode hot code swap without dropping listeners or in-flight work.
    - Standard concurrency helpers (`Task` fan-out/fan-in, pools, workers) are written as ordinary Mo
      libraries on top of `process`, with zero VM magic hooks.
 
@@ -64,25 +64,25 @@ hook:
 
 ### Decision 3 — Thin `HttpServer` Brick & Pure-Mo Web Frameworks
 
-- Replace the compiler-hardcoded `api ... end` DSL (`crates/mo-check/src/apis.rs`,
-  `crates/mo-lower/src/apis.rs`) and hardcoded Rust server machinery (`ws_hub`, `sse_broker`,
-  `sse_relay`, `SpawnJob` in `crates/mo-service`) with one thin, capability-confined `HttpServer`
-  transport brick in Mo Core.
+- Keep one thin, capability-confined `HttpServer` transport brick in Mo Core (no compiler-hardcoded
+  `api ... end` DSL or hardcoded Rust web/WebSocket/SSE hub machinery in `crates/mo-service`).
 - `HttpServer` owns low-level transport only: HTTP/1.1, TLS, streaming bodies, WebSocket framing,
   SSE framing, and an in-memory zero-socket fake for `mo test`.
 - Routing, middleware, FastAPI-style OpenAPI generation (via `Json.schema[T]()`), exhaustive `case`
   error-to-status mapping, WebSocket/SSE hubs, background job workers, MCP endpoints, and the Arvo
   web framework are built in pure Mo on top of Decision 2's processes.
 
-### Decision 4 — Bytecode VM Now, Cranelift Later
+### Decision 4 — Bytecode VM Reference + Lazy Tiered Cranelift JIT
 
 - Keep the pure-Rust bytecode VM as Mo's canonical reference runtime.
-- Be honest in CLI and docs: `mo build` produces a standalone single-binary bytecode bundle, not AOT
-  native machine code.
-- Optimize VM dispatch and persistent collection hot paths (`List`, `Map`, `Text`) to comfortably
-  beat Python on real workloads.
-- Add a pure-Rust Cranelift load-time JIT/AOT backend (`BeamAsm`-style) only after Processes and
-  Web foundations are solid, preserving exact behavioral parity with the bytecode VM.
+- Be honest in CLI and docs: `mo build` produces a standalone single-binary verified bytecode bundle
+  paired with the Mo runtime, not AOT native machine code.
+- Keep VM dispatch and persistent collection hot paths (`List`, `Map`, `Text`) fast so cold code
+  stays snappy.
+- Run the pure-Rust Cranelift JIT (`crates/mo-jit`, default on JIT-enabled `x86_64` and `aarch64`
+  builds) lazily per hot function (`MO_LIMIT_JIT_CALL_THRESHOLD`) with loop-backedge OSR
+  (`MO_LIMIT_JIT_LOOP_THRESHOLD`), bounded page-rounded code memory (`MO_LIMIT_JIT_CODE_BYTES`),
+  `catch_unwind` fallback isolation, and strict behavioral parity with the bytecode VM.
 
 ### Decision 5 — Stdlib, Adapted Tiger Style, Zero-Trust Supply Chain & Governance
 
@@ -104,8 +104,8 @@ through four explicit layers:
 
 - **Layer 0 (Zero build-time execution):** No macros, no build scripts, no install hooks.
 - **Layer 1 — Bricks (`lib/`):** A robust, audited, Go-style batteries-included standard library
-  owning all security-critical, cryptographic, protocol, codec, and OS primitives. Audit recent
-  `lib/` additions and eliminate all `*_raw` string-error seams in favor of typed `enum` errors.
+  owning all security-critical, cryptographic, protocol, codec, and OS primitives, with zero `*_raw`
+  string-error seams and typed `enum` errors across every stdlib surface.
 - **Layer 2 — Owned Kits:** Copy-into-your-repo scaffolds (Phoenix-auth / shadcn model) for app
   infrastructure (auth, sessions, admin, Arvo starters) that the project's agents own and inspect
   directly.
@@ -157,11 +157,16 @@ negative-space fuzzing; every stateful collection/data-structure Brick requires 
 against a simple reference model.
 
 #### Layer B — Verifying Mo's own Rust compiler and VM
-- Lean 4 Core (`formal/MoCore/`) + randomized Rust-VM-vs-Lean differential testing.
-- Unambiguous LR(1) grammar check (`grammar/mo.y` via Bison).
-- Corpus replay (`fuzz/corpus/`) + structure-aware fuzzing (target bar tracked in `ROADMAP.md`).
-- Rust-level VOPR simulation for the BEAM scheduler + synced TLA+ `models/`.
-- High-value audited tests only (target >= 85% coverage; delete redundant or mock-heavy tests).
+- Lean 4 Core (`formal/MoCore/`) + randomized pure-Core Rust-VM-vs-Lean differential testing
+  (honest scope: pure sequential Mo Core + 28 of 148 `IoOp`s, plus standalone acyclic `Saved.lean`
+  and `Verdict.lean`; 120 `IoOp`s, 7 primitive families, BEAM processes, Perceus RC, and JIT are
+  outside Lean — see [sandbox-properties.md](design/sandbox-properties.md)).
+- Unambiguous LR(1) grammar check (`grammar/mo.y` via Bison) + Bison-vs-`mo-syntax` corpus parity.
+- Corpus replay (`fuzz/corpus/`) + structure-aware fuzzing + rotating VM-vs-JIT differential testing.
+- Rust-level VOPR simulation for the BEAM scheduler + 4 finite abstract TLA+ `models/` (27 configs;
+  explicitly bounded abstractions omitting multi-actor hybrid upgrades and multi-core threading).
+- High-value audited tests only (target >= 85% coverage; delete redundant or mock-heavy tests);
+  platform CI coverage (Linux + Apple Silicon macOS) is tracked in [ROADMAP.md](ROADMAP.md).
 
 #### Agent Workflow Layer (kept OUT of the compiler)
 - Cross-model adversarial review (`interrogate` / `arena` — only run-proven findings survive).
