@@ -18,13 +18,17 @@ use mo_host::HostContext;
 use mo_host::chaos::{ChaosConfig, ChaosController, ChaosFaultEvent};
 use mo_lower::LoweredPromise;
 use mo_syntax::{SyntaxKind, TokenKind};
-use mo_vm::{CallObserver, ControlledOutcome, Defect, Image, Process, SimConfig, SimReport};
+use mo_vm::{
+    CallObserver, ControlledOutcome, CoverageCollector, Defect, Image, Process, SimConfig,
+    SimReport,
+};
 
 use crate::builders::{BuildTrace, BuilderShrinker, Builders};
 use crate::chaos;
-use crate::deadline::{Deadline, DeadlineState};
+use crate::deadline::{ClockMode, Deadline, DeadlineState, thread_clock_mode};
 use crate::fakes::Fakes;
 use crate::inputs::{InputFactory, InputKind, InputLimits, InputResult, InputShrinker, Inputs};
+use crate::promise_pool::{PromisePoolSpec, PromiseSeedPool, ScanJob};
 use crate::render::{
     Observation, PromiseResultReport, TestOutcome, TestResult, TestTotals, VacuityKind,
     runtime_span, write_test_result,
@@ -627,20 +631,20 @@ pub fn vacuity_missing_line(required: u64, seen: u64) -> u32 {
     missing.trailing_zeros() + 1
 }
 
-struct Trial<'a> {
-    process: Option<Process<'a>>,
-    trace: BuildTrace,
-    input: Vec<Value>,
-    value: Option<Value>,
-    defect: Option<Defect>,
-    outcome: TestOutcome,
-    condition: u32,
-    seen_mask: u64,
-    has_input: bool,
-    returned: bool,
-    recording: Option<(mo_host::TraceRecorder, u64, u32)>,
-    sim_report: Option<SimReport>,
-    chaos_controller: Option<ChaosController>,
+pub(crate) struct Trial<'a> {
+    pub(crate) process: Option<Process<'a>>,
+    pub(crate) trace: BuildTrace,
+    pub(crate) input: Vec<Value>,
+    pub(crate) value: Option<Value>,
+    pub(crate) defect: Option<Defect>,
+    pub(crate) outcome: TestOutcome,
+    pub(crate) condition: u32,
+    pub(crate) seen_mask: u64,
+    pub(crate) has_input: bool,
+    pub(crate) returned: bool,
+    pub(crate) recording: Option<(mo_host::TraceRecorder, u64, u32)>,
+    pub(crate) sim_report: Option<SimReport>,
+    pub(crate) chaos_controller: Option<ChaosController>,
 }
 
 impl<'a> Default for Trial<'a> {
@@ -663,7 +667,7 @@ impl<'a> Default for Trial<'a> {
     }
 }
 
-fn make_promise_process<'a>(
+pub(crate) fn make_promise_process<'a>(
     image: &'a Image,
     config: &TestConfig,
     sim_cfg: Option<SimConfig>,
@@ -703,6 +707,16 @@ fn format_host_fault_desc(
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+pub(crate) fn evaluate_promise_trial(
+    trial: &mut Trial<'_>,
+    file: &BytecodeFile,
+    promise_fn: u32,
+    deadline: &Rc<RefCell<Deadline>>,
+    recording: Option<&crate::TestRecording>,
+) -> bool {
+    evaluate(trial, file, promise_fn, deadline, recording)
 }
 
 fn evaluate(
@@ -1042,6 +1056,10 @@ pub fn run_promise_test(
     config: &TestConfig,
     program: &CheckedProgram,
     image: &Image,
+    wire: &[u8],
+    anchors: bool,
+    coverage: Option<&CoverageCollector>,
+    seed_jobs: usize,
     sources: &SourceMap,
     observation: &Observation,
     function: u32,
@@ -1166,189 +1184,307 @@ pub fn run_promise_test(
         1
     };
 
-    while calls < config.calls && deadline.borrow_mut().running() {
-        let trial_sim_seed = config.sim_seed;
-        let trial_chaos_seed = base_fault_seed;
-        let trial_chaos_rate = crate::runner::chaos_rate_for_seed(config, trial_chaos_seed);
-        let sim_cfg = config
-            .sim
-            .then(|| crate::runner::build_sim_config(config, trial_sim_seed, None));
-        let chaos_opt = config
-            .chaos
-            .then_some((trial_chaos_seed, trial_chaos_rate, None));
-        let proc = make_promise_process(image, config, sim_cfg, chaos_opt);
-        let mut candidate = Trial {
-            process: Some(proc),
-            ..Trial::default()
-        };
-        let mut kind = InputKind::Boundary;
-        let generated = if let Some(proc) = candidate.process.as_mut() {
-            fakes.reset_pending();
-            builders.begin(inputs.ordinal());
-            let mut fac_muts: Vec<&mut (dyn InputFactory + '_)> =
-                factories.iter_mut().map(Box::as_mut).collect();
-            let res = match inputs.next(proc.heap(), &mut fac_muts) {
-                Ok((vals, k)) => {
-                    candidate.input = vals;
-                    kind = k;
-                    InputResult::Ok
+    let can_parallel = fault_runs > 1
+        && seed_jobs > 1
+        && !wire.is_empty()
+        && thread_clock_mode() == ClockMode::System;
+
+    std::thread::scope(|scope| {
+        let mut pool: Option<PromiseSeedPool> = None;
+
+        while calls < config.calls && deadline.borrow_mut().running() {
+            let trial_sim_seed = config.sim_seed;
+            let trial_chaos_seed = base_fault_seed;
+            let trial_chaos_rate = crate::runner::chaos_rate_for_seed(config, trial_chaos_seed);
+            let sim_cfg = config
+                .sim
+                .then(|| crate::runner::build_sim_config(config, trial_sim_seed, None));
+            let chaos_opt = config
+                .chaos
+                .then_some((trial_chaos_seed, trial_chaos_rate, None));
+            let proc = make_promise_process(image, config, sim_cfg, chaos_opt);
+            let mut candidate = Trial {
+                process: Some(proc),
+                ..Trial::default()
+            };
+            let input_ordinal = inputs.ordinal();
+            let mut kind = InputKind::Boundary;
+            let mut relate = false;
+            let generated = if let Some(proc) = candidate.process.as_mut() {
+                fakes.reset_pending();
+                builders.begin(input_ordinal);
+                let mut fac_muts: Vec<&mut (dyn InputFactory + '_)> =
+                    factories.iter_mut().map(Box::as_mut).collect();
+                let res = match inputs.next(proc.heap(), &mut fac_muts) {
+                    Ok((vals, k)) => {
+                        candidate.input = vals;
+                        kind = k;
+                        InputResult::Ok
+                    }
+                    Err(err) => err,
+                };
+                let ok = res == InputResult::Ok;
+                relate = ok && kind == InputKind::Random && {
+                    let r = random_trials;
+                    random_trials += 1;
+                    r % 2 == 1
+                };
+                if ok {
+                    candidate.trace = builders.relate(&mut candidate.input, &parameters, relate);
+                } else {
+                    let mut empty = Vec::new();
+                    let _ = builders.relate(&mut empty, &[], false);
                 }
-                Err(err) => err,
-            };
-            let ok = res == InputResult::Ok;
-            let relate = ok && kind == InputKind::Random && {
-                let r = random_trials;
-                random_trials += 1;
-                r % 2 == 1
-            };
-            if ok {
-                candidate.trace = builders.relate(&mut candidate.input, &parameters, relate);
+                res
             } else {
-                let mut empty = Vec::new();
-                let _ = builders.relate(&mut empty, &[], false);
-            }
-            res
-        } else {
-            InputResult::NoMemory
-        };
-        candidate.has_input = generated == InputResult::Ok;
-        if generated == InputResult::Done {
-            exhausted_inputs = true;
-            break;
-        }
-        if generated != InputResult::Ok {
-            if !deadline.borrow_mut().running() {
+                InputResult::NoMemory
+            };
+            candidate.has_input = generated == InputResult::Ok;
+            if generated == InputResult::Done {
+                exhausted_inputs = true;
                 break;
             }
-            inability(
-                diags,
-                observation,
-                "promise input could not be generated",
-                None,
-            );
-            known = false;
-            break;
-        }
-        calls += 1;
-        let resolved = evaluate(
-            &mut candidate,
-            file,
-            function,
-            &deadline,
-            config.recording.as_ref(),
-        );
-        if !resolved {
-            interrupted(diags, observation, &deadline.borrow(), totals);
-            known = false;
-            break;
-        }
-        let sim_exercised = candidate.sim_report.as_ref().is_some_and(|r| r.exercised);
-        let chaos_exercised = candidate
-            .chaos_controller
-            .as_ref()
-            .is_some_and(ChaosController::exercised);
-        if config.sim && sim_exercised {
-            crate::runner::record_sim_report(
-                &mut totals.receipt.sim,
-                config,
-                candidate.sim_report.as_ref(),
-            );
-        }
-        if config.chaos && chaos_exercised {
-            crate::runner::record_chaos_report(
-                &mut totals.receipt.chaos,
-                config,
-                candidate.chaos_controller.as_ref(),
-            );
-        }
-        if candidate.outcome != TestOutcome::Passed {
-            best = candidate;
-            best_sim_seed = trial_sim_seed;
-            best_chaos_seed = trial_chaos_seed;
-            best_chaos_rate = trial_chaos_rate;
-            fakes.keep();
-            break;
-        }
-        seen_mask |= candidate.seen_mask;
-        if fault_runs > 1 && (sim_exercised || chaos_exercised) {
-            fakes.keep();
-            let saved_input = candidate.input.clone();
-            let saved_trace = candidate.trace.clone();
-            let mut failed_schedule = false;
-            for s in 1..fault_runs {
+            if generated != InputResult::Ok {
                 if !deadline.borrow_mut().running() {
                     break;
                 }
-                let s_seed = base_fault_seed.wrapping_add(s as u64);
-                let s_rate = crate::runner::chaos_rate_for_seed(config, s_seed);
-                let s_sim_cfg = config
-                    .sim
-                    .then(|| crate::runner::build_sim_config(config, s_seed, None));
-                let s_chaos_opt = config.chaos.then_some((s_seed, s_rate, None));
-                let s_proc = make_promise_process(image, config, s_sim_cfg, s_chaos_opt);
-                fakes.reset_pending();
-                let mut copy_lim = limits;
-                let mut fac_muts: Vec<&mut (dyn InputFactory + '_)> =
-                    factories.iter_mut().map(Box::as_mut).collect();
-                let Ok(copied_vals) =
-                    inputs.copy(s_proc.heap(), &saved_input, &mut copy_lim, &mut fac_muts)
-                else {
-                    break;
-                };
-                let mut next_cand = Trial {
-                    process: Some(s_proc),
-                    trace: saved_trace.clone(),
-                    input: copied_vals,
-                    has_input: true,
-                    ..Trial::default()
-                };
-                if !evaluate(
-                    &mut next_cand,
-                    file,
-                    function,
-                    &deadline,
-                    config.recording.as_ref(),
-                ) {
-                    interrupted(diags, observation, &deadline.borrow(), totals);
-                    known = false;
-                    failed_schedule = true;
-                    break;
-                }
-                if config.sim && next_cand.sim_report.as_ref().is_some_and(|r| r.exercised) {
-                    crate::runner::record_sim_report(
-                        &mut totals.receipt.sim,
-                        config,
-                        next_cand.sim_report.as_ref(),
-                    );
-                }
-                if config.chaos
-                    && next_cand
-                        .chaos_controller
-                        .as_ref()
-                        .is_some_and(ChaosController::exercised)
-                {
-                    crate::runner::record_chaos_report(
-                        &mut totals.receipt.chaos,
-                        config,
-                        next_cand.chaos_controller.as_ref(),
-                    );
-                }
-                if next_cand.outcome != TestOutcome::Passed {
-                    best = next_cand;
-                    best_sim_seed = s_seed;
-                    best_chaos_seed = s_seed;
-                    best_chaos_rate = s_rate;
-                    fakes.keep();
-                    failed_schedule = true;
-                    break;
-                }
-                seen_mask |= next_cand.seen_mask;
-            }
-            if failed_schedule {
+                inability(
+                    diags,
+                    observation,
+                    "promise input could not be generated",
+                    None,
+                );
+                known = false;
                 break;
             }
+            calls += 1;
+            let resolved = evaluate(
+                &mut candidate,
+                file,
+                function,
+                &deadline,
+                config.recording.as_ref(),
+            );
+            if !resolved {
+                interrupted(diags, observation, &deadline.borrow(), totals);
+                known = false;
+                break;
+            }
+            let sim_exercised = candidate.sim_report.as_ref().is_some_and(|r| r.exercised);
+            let chaos_exercised = candidate
+                .chaos_controller
+                .as_ref()
+                .is_some_and(ChaosController::exercised);
+            if config.sim && sim_exercised {
+                crate::runner::record_sim_report(
+                    &mut totals.receipt.sim,
+                    config,
+                    candidate.sim_report.as_ref(),
+                );
+            }
+            if config.chaos && chaos_exercised {
+                crate::runner::record_chaos_report(
+                    &mut totals.receipt.chaos,
+                    config,
+                    candidate.chaos_controller.as_ref(),
+                );
+            }
+            if candidate.outcome != TestOutcome::Passed {
+                best = candidate;
+                best_sim_seed = trial_sim_seed;
+                best_chaos_seed = trial_chaos_seed;
+                best_chaos_rate = trial_chaos_rate;
+                fakes.keep();
+                break;
+            }
+            seen_mask |= candidate.seen_mask;
+            if fault_runs > 1 && (sim_exercised || chaos_exercised) {
+                fakes.keep();
+                let saved_input = candidate.input.clone();
+                let saved_trace = candidate.trace.clone();
+                let mut failed_schedule = false;
+                let iter_range = if can_parallel {
+                    let extra_workers = seed_jobs.min(fault_runs).saturating_sub(1);
+                    let active_pool = pool.get_or_insert_with(|| {
+                        PromiseSeedPool::spawn(
+                            scope,
+                            PromisePoolSpec {
+                                config,
+                                program,
+                                wire,
+                                anchors,
+                                coverage,
+                                function,
+                                parameters: &parameters,
+                                obs_name: observation.name.as_bytes(),
+                                limits,
+                            },
+                            extra_workers,
+                        )
+                    });
+                    let remaining_us = deadline.borrow_mut().remaining_microseconds();
+                    let scan = active_pool.scan(
+                        ScanJob {
+                            input_ordinal,
+                            relate,
+                            fault_runs,
+                            base_fault_seed,
+                            remaining_us,
+                        },
+                        &mut totals.receipt,
+                        |s, local_sim, local_chaos| {
+                            if !deadline.borrow_mut().running() {
+                                return None;
+                            }
+                            let s_seed = base_fault_seed.wrapping_add(s as u64);
+                            let s_rate = crate::runner::chaos_rate_for_seed(config, s_seed);
+                            let s_sim_cfg = config
+                                .sim
+                                .then(|| crate::runner::build_sim_config(config, s_seed, None));
+                            let s_chaos_opt = config.chaos.then_some((s_seed, s_rate, None));
+                            let s_proc =
+                                make_promise_process(image, config, s_sim_cfg, s_chaos_opt);
+                            fakes.reset_pending();
+                            let mut copy_lim = limits;
+                            let mut fac_muts: Vec<&mut (dyn InputFactory + '_)> =
+                                factories.iter_mut().map(Box::as_mut).collect();
+                            let Ok(copied_vals) = inputs.copy(
+                                s_proc.heap(),
+                                &saved_input,
+                                &mut copy_lim,
+                                &mut fac_muts,
+                            ) else {
+                                return Some((TestOutcome::Passed, 0));
+                            };
+                            let mut next_cand = Trial {
+                                process: Some(s_proc),
+                                trace: saved_trace.clone(),
+                                input: copied_vals,
+                                has_input: true,
+                                ..Trial::default()
+                            };
+                            if !evaluate(&mut next_cand, file, function, &deadline, None) {
+                                return None;
+                            }
+                            if config.sim
+                                && next_cand.sim_report.as_ref().is_some_and(|r| r.exercised)
+                            {
+                                crate::runner::record_sim_report(
+                                    local_sim,
+                                    config,
+                                    next_cand.sim_report.as_ref(),
+                                );
+                            }
+                            if config.chaos
+                                && next_cand
+                                    .chaos_controller
+                                    .as_ref()
+                                    .is_some_and(ChaosController::exercised)
+                            {
+                                crate::runner::record_chaos_report(
+                                    local_chaos,
+                                    config,
+                                    next_cand.chaos_controller.as_ref(),
+                                );
+                            }
+                            Some((next_cand.outcome, next_cand.seen_mask))
+                        },
+                    );
+                    seen_mask |= scan.seen_mask;
+                    if let Some(fail_idx) = scan.lowest_fail {
+                        Some((fail_idx..(fail_idx + 1), false))
+                    } else if scan.timed_out && !deadline.borrow_mut().running() {
+                        interrupted(diags, observation, &deadline.borrow(), totals);
+                        known = false;
+                        break;
+                    } else {
+                        None
+                    }
+                } else {
+                    Some((1..fault_runs, true))
+                };
+                if let Some((range, record_receipt)) = iter_range {
+                    for s in range {
+                        if !deadline.borrow_mut().running() {
+                            break;
+                        }
+                        let s_seed = base_fault_seed.wrapping_add(s as u64);
+                        let s_rate = crate::runner::chaos_rate_for_seed(config, s_seed);
+                        let s_sim_cfg = config
+                            .sim
+                            .then(|| crate::runner::build_sim_config(config, s_seed, None));
+                        let s_chaos_opt = config.chaos.then_some((s_seed, s_rate, None));
+                        let s_proc = make_promise_process(image, config, s_sim_cfg, s_chaos_opt);
+                        fakes.reset_pending();
+                        let mut copy_lim = limits;
+                        let mut fac_muts: Vec<&mut (dyn InputFactory + '_)> =
+                            factories.iter_mut().map(Box::as_mut).collect();
+                        let Ok(copied_vals) =
+                            inputs.copy(s_proc.heap(), &saved_input, &mut copy_lim, &mut fac_muts)
+                        else {
+                            break;
+                        };
+                        let mut next_cand = Trial {
+                            process: Some(s_proc),
+                            trace: saved_trace.clone(),
+                            input: copied_vals,
+                            has_input: true,
+                            ..Trial::default()
+                        };
+                        if !evaluate(
+                            &mut next_cand,
+                            file,
+                            function,
+                            &deadline,
+                            config.recording.as_ref(),
+                        ) {
+                            interrupted(diags, observation, &deadline.borrow(), totals);
+                            known = false;
+                            failed_schedule = true;
+                            break;
+                        }
+                        if record_receipt {
+                            if config.sim
+                                && next_cand.sim_report.as_ref().is_some_and(|r| r.exercised)
+                            {
+                                crate::runner::record_sim_report(
+                                    &mut totals.receipt.sim,
+                                    config,
+                                    next_cand.sim_report.as_ref(),
+                                );
+                            }
+                            if config.chaos
+                                && next_cand
+                                    .chaos_controller
+                                    .as_ref()
+                                    .is_some_and(ChaosController::exercised)
+                            {
+                                crate::runner::record_chaos_report(
+                                    &mut totals.receipt.chaos,
+                                    config,
+                                    next_cand.chaos_controller.as_ref(),
+                                );
+                            }
+                        }
+                        if next_cand.outcome != TestOutcome::Passed {
+                            best = next_cand;
+                            best_sim_seed = s_seed;
+                            best_chaos_seed = s_seed;
+                            best_chaos_rate = s_rate;
+                            fakes.keep();
+                            failed_schedule = true;
+                            break;
+                        }
+                        seen_mask |= next_cand.seen_mask;
+                    }
+                }
+                if failed_schedule {
+                    break;
+                }
+            }
         }
-    }
+        drop(pool);
+    });
 
     if calls == config.calls {
         exhausted_inputs = true;

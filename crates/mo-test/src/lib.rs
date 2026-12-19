@@ -9,6 +9,7 @@ pub mod fakes;
 pub mod gates;
 pub mod inputs;
 pub mod mutants;
+mod promise_pool;
 pub mod promises;
 mod recording;
 pub mod recovery;

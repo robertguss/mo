@@ -248,4 +248,17 @@ impl Deadline {
         let _ = self.running();
         self.microseconds()
     }
+
+    pub fn remaining_microseconds(&mut self) -> Option<u64> {
+        if self.none || self.limit_ns == 0 {
+            return None;
+        }
+        if !self.running() {
+            return Some(0);
+        }
+        let elapsed = self.last_ns.saturating_sub(self.start_ns);
+        let rem_ns = self.limit_ns.saturating_sub(elapsed);
+        let rem_us = u64::try_from(rem_ns / 1_000).unwrap_or(u64::MAX).max(1);
+        Some(rem_us)
+    }
 }

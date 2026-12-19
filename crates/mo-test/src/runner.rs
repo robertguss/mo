@@ -1064,7 +1064,8 @@ fn run_one(
     }
     if obs.kind == ObservationKind::Promise {
         return run_promise_test(
-            config, program, image, sources, obs, function, output, diags, totals,
+            config, program, image, wire, anchors, coverage, seed_jobs, sources, obs, function,
+            output, diags, totals,
         );
     }
 
