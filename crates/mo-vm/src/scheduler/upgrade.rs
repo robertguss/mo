@@ -12,11 +12,28 @@ use crate::{ControlledOutcome, Image};
 use super::WorkerRuntime;
 use super::driver::ExecDriver;
 use super::types::{
-    ExitReason, LocalProc, LocalProcState, PendingDrain, ProcHeap, ProcMeta, SignalKind,
+    ExitReason, LocalProc, LocalProcState, LocalWait, PendingDrain, ProcHeap, ProcMeta, SignalKind,
     WorkerEvent,
 };
 
 impl WorkerRuntime<'_, '_, '_> {
+    fn wake_old_http_accepts(&self) {
+        let cur_id = self.code_server.current_id();
+        let mut woke = false;
+        for proc in self.procs.values() {
+            if proc.generation != cur_id
+                && let LocalProcState::Waiting(LocalWait::HttpAccept { upgrade_wake, .. }) =
+                    &proc.state
+            {
+                upgrade_wake.store(true, std::sync::atomic::Ordering::Release);
+                woke = true;
+            }
+        }
+        if woke && let ExecDriver::Real { ref hub } = self.driver {
+            hub.wake_io_reactor();
+        }
+    }
+
     pub(super) fn sync_code_server(&mut self) {
         let ExecDriver::Real { ref hub } = self.driver else {
             return;
@@ -90,6 +107,9 @@ impl WorkerRuntime<'_, '_, '_> {
             }
         };
         self.code_server.replace_slots(new_cur, new_old);
+        if need_cur {
+            self.wake_old_http_accepts();
+        }
     }
 
     pub(super) fn poll_upgrade_commands(&mut self) {
@@ -164,6 +184,7 @@ impl WorkerRuntime<'_, '_, '_> {
                     };
                     self.code_server.reclaim_old();
                     self.code_server.promote(new_gen);
+                    self.wake_old_http_accepts();
 
                     let active_workers = self.driver.active_workers();
                     let mut wakes = Vec::new();

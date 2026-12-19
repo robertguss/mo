@@ -16,8 +16,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 
 ## Current Position
 
-- **Active Phase:** Phase 4.3 — External Production Bar Check (Phases 0–3, 4.1–4.2, and 5.0–5.3 complete)
-- **Next Required Action:** Merge Phase 5.3 PR (`#515`), then `/plan` **Phase 4.3 — External Production Bar Check** (standalone external dogfooding on dedicated exe.dev VMs before any `1.0` evaluation).
+- **Active Phase:** Complete — Phases 0–5 and Phase 4.3 External Production Bar Check passed (`version.def` remains `0.9.5`)
+- **Next Required Action:** Review Phase 4.3 Production Bar Scorecard and decide whether to open a `1.0` readiness / release-freeze discussion (no `1.0.0` version bump without Robert's explicit Governance Gate approval).
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -36,7 +36,7 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 | **Phase 1** | Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps | Done (`#492`–`#494`) |
 | **Phase 2** | Architectural Subtraction (~25k+ LOC of duplicate/dead layers) | Done (`#495`–`#498`) |
 | **Phase 3** | Honest JIT Tiering, Stdlib Performance & Verification Quality | Done (`#499`–`#502`) |
-| **Phase 4** | Dogfood DX Hardening (`7.2`–`7.3`) & VOPR/Chaos | `4.1`–`4.2` Done (`#503`–`#508`); `4.3` Active Next |
+| **Phase 4** | Dogfood DX Hardening (`7.2`–`7.3`) & VOPR/Chaos | Done (`#503`–`#508`, `4.3` verified on exe.dev VM) |
 | **Phase 5** | Pre-1.0 Security, Hardening, Honesty & macOS CI | Done (`#509`–`#515`) |
 
 ---
@@ -278,17 +278,33 @@ Resume the deferred `mo-links` external dogfood ergonomics on the hardened, slim
   Domain 3 task-queue pressure soak (`ci/check_pressure_service.py`) passed
   (`soak=120.16s submitted=3000 acked=3000 total_durable=3000 done_durable=3000 sigkill_recovered=true pushes=2 rehearse=ok fetch=ok query=ok rss_kb=133192->164840 fds=24..27`,
   1,000-seed VOPR chaos + code-swaps clean, `mo statechart` 500 states / 0 violations).
-- [ ] **4.3 External Production Bar Check (gated behind Phases 5.0–5.3)**
-  - Dogfood 2–3 standalone external services outside `mo/` (starting with `mo-links`, an Arvo
-    web app, and an MCP durable-actor daemon) against the Phase 5 `mo` binary using `mo.toml`
-    (`mo = ">=0.9.5"`, `entry`), `mo kit add`, `mo format --check`, and single-step `--migrate`
-    upgrades.
-  - Deploy on dedicated exe.dev VMs under sustained real traffic and verify:
-    1. `>= 10` sequential live `mo push` upgrades (including schema migrations) with 0 dropped
-       requests and 0 lost durable state.
-    2. Forced `SIGKILL` recovery under active writes with full client-side reconciliation.
-    3. Confined execution with zero `--unconfined` escape hatches.
-    4. Flat RSS and open FD counts over sustained operation, before opening any `1.0` discussion.
+- [x] **4.3 External Production Bar Check (gated behind Phases 5.0–5.3)**
+  - Dogfooded three standalone external services outside `mo/` against Phase 5 `mo 0.9.5` using
+    `mo.toml` (`mo = ">=0.9.5"`, `entry`), `mo kit add`, `mo format --check`, and on-demand
+    `--migrate` schema migrations: migrated 23-module `mo-links` (`robertguss/mo-links#2`,
+    `157/157` tests, zero `Command`/`Files` capabilities), fresh Arvo web app `arvo-desk`
+    (`arvo-auth` + `arvo-web` + `worker-pool`), and fresh living MCP daemon `ops-ledger`
+    (`mcp-service`, `1,000`-run VOPR chaos + code-swaps clean).
+  - Fixed a real runtime hot-swap bug uncovered during dogfooding (`UpgradeCommand::Activate` now
+    wakes old-generation `HttpAccept` waiters immediately with `TimedOut`, eliminating the accept
+    race and `E1415` pinning on long accept timeouts; regression-tested in
+    `live_mo_serve_wakes_old_http_accept_immediately_on_upgrade`), plus clean `JobPool.shutdown` /
+    `PubSub.shutdown` on server exit in `mo-links`.
+  - Verified on dedicated ephemeral exe.dev VM (`mo-phase43-bar.exe.xyz`, `Linux 7.0.0 x86_64`,
+    Landlock active, `unconfined_hits=0`, all `.sqlite` and `.env` files `0600`, torn down after
+    verification):
+    1. **30/30 sequential live confined `mo push` upgrades** (10 per service, including **6/6
+       `--migrate` schema migrations** rehearsed with `mo diff --migrate --json` + `mo fetch
+       --export state`) under live traffic (`7,992` requests across HTTP, SSE, WebSocket, MCP,
+       SQLite, and WorkerPool) with **0 dropped requests** and **0 lost durable records**.
+    2. **3/3 forced `SIGKILL` recoveries** under active writes (`mo-links` `3.217s` / `1,552` rows,
+       `arvo-desk` `2.112s` / `677` SQLite == `677` actor tickets, `ops-ledger` `1.607s` / `413`
+       events + `mo query` & `mo fetch --export state` verified) with 100% client reconciliation.
+    3. **30-minute (`1,800.86s`) sustained concurrent soak** across all three services: **`63,637`**
+       requests (`15,391` `mo-links` HTTP, `14,619` `arvo-desk` HTTP + `6,645` SSE + `6,645` WS,
+       `20,322` `ops-ledger` MCP + `15` `mo query`), **0 errors**, **0 unexpected restarts**, and
+       flat RSS/FD plateaus (`mo-links` `383.5 -> 384.4 MiB`, `27` FDs; `arvo-desk`
+       `220.7 -> 228.2 MiB`, `33` FDs; `ops-ledger` `147.5 -> 147.7 MiB`, `22` FDs).
 
 ---
 

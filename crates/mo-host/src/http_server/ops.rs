@@ -51,10 +51,12 @@ pub(crate) fn into_reactor_op(work: AsyncHttpWork, on_done: DoneCallback) -> Box
             listener,
             deadline,
             cancel,
+            upgrade_wake,
         } => Box::new(AcceptOp {
             listener,
             deadline,
             cancel,
+            upgrade_wake,
             result: None,
             on_done: Some(on_done),
         }),
@@ -216,12 +218,17 @@ struct AcceptOp {
     listener: Arc<RealListenerInner>,
     deadline: Instant,
     cancel: Arc<AtomicBool>,
+    upgrade_wake: Arc<AtomicBool>,
     result: Option<Result<AcceptedExchange, HttpServerErr>>,
     on_done: Option<DoneCallback>,
 }
 
 impl ReactorOp for AcceptOp {
     fn step(&mut self, _reg: &mut OpReg<'_>, now: Instant) -> StepStatus {
+        if self.upgrade_wake.load(Ordering::Acquire) {
+            self.result = Some(Err(HttpServerErr::TimedOut));
+            return StepStatus::Done;
+        }
         match self.listener.try_accept_nonblocking(&self.cancel) {
             AcceptStep::Accepted(ex) => {
                 self.result = Some(Ok(AcceptedExchange {
@@ -252,7 +259,9 @@ impl ReactorOp for AcceptOp {
     }
 
     fn should_wake_on_control(&self) -> bool {
-        self.cancel.load(Ordering::Acquire) || self.listener.is_closed_or_draining()
+        self.cancel.load(Ordering::Acquire)
+            || self.upgrade_wake.load(Ordering::Acquire)
+            || self.listener.is_closed_or_draining()
     }
 
     fn finish_done(mut self: Box<Self>) {

@@ -238,6 +238,7 @@ pub(crate) enum AsyncHttpWorkInner {
         listener: Arc<RealListenerInner>,
         deadline: Instant,
         cancel: Arc<AtomicBool>,
+        upgrade_wake: Arc<AtomicBool>,
     },
     ReadRequest {
         exchange: Arc<Mutex<RealExchangeInner>>,
@@ -568,6 +569,7 @@ pub fn prepare_real_accept(
     listener_val: &Value,
     timeout: Duration,
     cancel: Arc<AtomicBool>,
+    upgrade_wake: Arc<AtomicBool>,
 ) -> Option<AsyncHttpWork> {
     let cap = try_downcast_cap::<HttpListenerCap>(listener_val)?;
     let ListenerImpl::Real(inner) = &cap.inner else {
@@ -577,6 +579,7 @@ pub fn prepare_real_accept(
         listener: Arc::clone(inner),
         deadline: Instant::now() + timeout,
         cancel,
+        upgrade_wake,
     }))
 }
 

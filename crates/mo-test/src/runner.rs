@@ -944,6 +944,7 @@ fn scan_seeds_parallel(
     let lowest_fail = AtomicUsize::new(usize::MAX);
     let stats_lock: Mutex<
         Vec<(
+            usize,
             crate::render::SimReceiptStats,
             crate::render::ChaosReceiptStats,
         )>,
@@ -951,8 +952,7 @@ fn scan_seeds_parallel(
     let clock_mode = thread_clock_mode();
 
     let run_worker = |worker_image: &Image| {
-        let mut local_sim = crate::render::SimReceiptStats::default();
-        let mut local_chaos = crate::render::ChaosReceiptStats::default();
+        let mut local_entries = Vec::new();
         loop {
             let i = next_idx.fetch_add(1, Ordering::Relaxed);
             if i >= runs || i >= lowest_fail.load(Ordering::Acquire) {
@@ -968,19 +968,22 @@ fn scan_seeds_parallel(
             let sim_opt = is_sim.then(|| build_sim_config(config, seed, None));
             let (out, controller, sim_report, _) =
                 run_once_on(config, worker_image, function, chaos_opt, sim_opt, false);
+            let mut one_sim = crate::render::SimReceiptStats::default();
+            let mut one_chaos = crate::render::ChaosReceiptStats::default();
             if is_sim {
-                record_sim_report(&mut local_sim, config, sim_report.as_ref());
+                record_sim_report(&mut one_sim, config, sim_report.as_ref());
             }
             if config.chaos {
-                record_chaos_report(&mut local_chaos, config, controller.as_ref());
+                record_chaos_report(&mut one_chaos, config, controller.as_ref());
             }
+            local_entries.push((i, one_sim, one_chaos));
             if !matches!(out, Some(Outcome::Returned(_))) {
                 lowest_fail.fetch_min(i, Ordering::AcqRel);
                 break;
             }
         }
         if let Ok(mut guard) = stats_lock.lock() {
-            guard.push((local_sim, local_chaos));
+            guard.extend(local_entries);
         }
     };
 
@@ -1011,8 +1014,13 @@ fn scan_seeds_parallel(
         run_worker(image);
     });
 
-    if let Ok(entries) = stats_lock.into_inner() {
-        for (sim_st, chaos_st) in entries {
+    let min_fail = lowest_fail.load(Ordering::Acquire);
+    if let Ok(mut entries) = stats_lock.into_inner() {
+        entries.sort_by_key(|(idx, _, _)| *idx);
+        for (idx, sim_st, chaos_st) in entries {
+            if idx > min_fail {
+                break;
+            }
             let tmp = crate::render::ReceiptMetrics {
                 sim: sim_st,
                 chaos: chaos_st,
@@ -1022,7 +1030,6 @@ fn scan_seeds_parallel(
         }
     }
 
-    let min_fail = lowest_fail.load(Ordering::Acquire);
     (min_fail < usize::MAX).then_some(min_fail)
 }
 

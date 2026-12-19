@@ -292,10 +292,12 @@ impl WorkerRuntime<'_, '_, '_> {
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let upgrade_wake = Arc::new(AtomicBool::new(false));
         let Some(work) = prepare_real_accept(
             &req.args[0],
             Duration::from_micros(timeout_us as u64),
             Arc::clone(&cancel),
+            Arc::clone(&upgrade_wake),
         ) else {
             self.finish_http_err_recorded(
                 pid,
@@ -312,6 +314,7 @@ impl WorkerRuntime<'_, '_, '_> {
             proc.state = LocalProcState::Waiting(LocalWait::HttpAccept {
                 io_id,
                 cancel,
+                upgrade_wake,
                 budget: Arc::clone(&cap.budget),
                 seed: seed_opt,
                 child_heap_limit,
