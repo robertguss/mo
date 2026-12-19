@@ -201,17 +201,20 @@ impl ServiceStore {
     pub fn read_head_snapshot_readonly(
         path: &Path,
     ) -> Result<Option<(u64, StoreRecord)>, StoreStatus> {
-        if !path.is_file() {
+        let meta = std::fs::symlink_metadata(path).map_err(|_| StoreStatus::Io)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(StoreStatus::Io);
         }
+        let canonical = super::canonical_store_path(path).map_err(|_| StoreStatus::Io)?;
         let conn = Connection::open_with_flags(
-            path,
+            &canonical,
             OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_FULL_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|e| map_sqlite_error(&e))?;
         let _ = conn.busy_timeout(std::time::Duration::ZERO);
+        super::configure_defensive(&conn)?;
         let _ = conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;");
         let head: Option<i64> = conn
             .query_row("SELECT seq FROM head WHERE id=1", [], |r| r.get(0))
@@ -819,6 +822,32 @@ mod tests {
             .expect("ro present");
         assert_eq!(ro_head, 1);
         assert_eq!(ro_snap.image, cur_prog.image);
+
+        #[cfg(unix)]
+        {
+            let parent_link = dir.with_file_name(format!(
+                "{}-symlink-parent",
+                dir.file_name().unwrap().to_string_lossy()
+            ));
+            let _ = std::fs::remove_file(&parent_link);
+            std::os::unix::fs::symlink(&dir, &parent_link).expect("symlink parent dir");
+            let (via_parent_head, via_parent_snap) =
+                ServiceStore::read_head_snapshot_readonly(&parent_link.join("svc.sqlite"))
+                    .expect("ro head via symlinked parent")
+                    .expect("ro present via symlinked parent");
+            assert_eq!(via_parent_head, 1);
+            assert_eq!(via_parent_snap.image, cur_prog.image);
+            let _ = std::fs::remove_file(&parent_link);
+
+            let leaf_link = dir.join("leaf-link.sqlite");
+            let _ = std::fs::remove_file(&leaf_link);
+            std::os::unix::fs::symlink(&db, &leaf_link).expect("symlink leaf file");
+            assert_eq!(
+                ServiceStore::read_head_snapshot_readonly(&leaf_link).err(),
+                Some(StoreStatus::Io)
+            );
+            let _ = std::fs::remove_file(&leaf_link);
+        }
 
         let hist = read_history(&db, false).expect("history after upgrades");
         assert_eq!(hist.upgrade_count, MO_LIMIT_UPGRADE_PREVIOUS + 2);

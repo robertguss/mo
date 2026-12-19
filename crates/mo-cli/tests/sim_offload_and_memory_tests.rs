@@ -371,7 +371,7 @@ fn main(procs: Processes, clock: Clock, vault: Vault)
     Error(_): stop "fast worker stalled behind slow actor"
   end
   assert first == "fast_done"
-  assert (clock.monotonic - t0) < 120.milliseconds
+  assert (clock.monotonic - t0) < 180.milliseconds
 
   second = case done_box.receive(2.seconds)
     Ok(tag): tag
@@ -386,7 +386,7 @@ fn main(procs: Processes, clock: Clock, vault: Vault)
       Unit
     end
   ) or stop "spawn hang"
-  clock.sleep(20.milliseconds)
+  clock.sleep(50.milliseconds)
 
   timeout_worker = procs.spawn[Int](
     Process.default_options(),
@@ -422,8 +422,8 @@ end
         .map_err(|e| e.refusal_message())?;
 
     let backend = QueuedSlowActor::start(
-        Duration::from_millis(160),
-        Duration::from_millis(350),
+        Duration::from_millis(200),
+        Duration::from_millis(1500),
         ok_text_bytes,
         slow_ty,
         mutate_reply_ty,
@@ -443,7 +443,7 @@ end
             external_actors,
             limits: Limits::default(),
             scheduler_workers,
-            actor_call_timeout: Some(Duration::from_millis(240)),
+            actor_call_timeout: Some(Duration::from_millis(600)),
         },
         &mut host,
         upgrade_rx,

@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,10 +14,10 @@ use mo_base::{
 use mo_bytecode::{BytecodeFile, FunctionKind, load as load_bytecode};
 use mo_def::Capability;
 use mo_def::limits::{
-    MO_LIMIT_MCP_BODY_BYTES, MO_LIMIT_MCP_BODY_US, MO_LIMIT_MCP_ENVELOPE_NODES,
-    MO_LIMIT_MCP_HEADER_BYTES, MO_LIMIT_MCP_HEADER_US, MO_LIMIT_MCP_RESPONSE_BYTES,
-    MO_LIMIT_MCP_WRITE_US, MO_LIMIT_UPGRADE_DRAIN_MS, MO_LIMIT_UPGRADE_RESTART_HEAP,
-    MO_LIMIT_UPGRADE_RESTART_WORK,
+    MO_LIMIT_MCP_BODY_BYTES, MO_LIMIT_MCP_BODY_US, MO_LIMIT_MCP_CONNECTIONS,
+    MO_LIMIT_MCP_ENVELOPE_NODES, MO_LIMIT_MCP_HEADER_BYTES, MO_LIMIT_MCP_HEADER_US,
+    MO_LIMIT_MCP_RESPONSE_BYTES, MO_LIMIT_MCP_WRITE_US, MO_LIMIT_UPGRADE_DRAIN_MS,
+    MO_LIMIT_UPGRADE_RESTART_HEAP, MO_LIMIT_UPGRADE_RESTART_WORK,
 };
 use mo_host::HostContext;
 use mo_host::http_server::{BindRule, HttpListenerPool};
@@ -937,18 +937,26 @@ struct TimedAdminStream<'a> {
 
 impl Read for TimedAdminStream<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.stop.load(Ordering::Acquire) {
-            return Err(std::io::Error::new(ErrorKind::Interrupted, "stopped"));
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(ErrorKind::Interrupted, "stopped"));
+            }
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "admin request deadline exceeded",
+                ));
+            }
+            let slice = remaining.min(Duration::from_millis(50));
+            let _ = self.stream.set_read_timeout(Some(slice));
+            match self.stream.read(buf) {
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    continue;
+                }
+                other => return other,
+            }
         }
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(std::io::Error::new(
-                ErrorKind::TimedOut,
-                "admin request deadline exceeded",
-            ));
-        }
-        let _ = self.stream.set_read_timeout(Some(remaining));
-        self.stream.read(buf)
     }
 }
 
@@ -962,27 +970,78 @@ impl Write for TimedAdminStream<'_> {
     }
 }
 
-fn copy_bounded_admin_response(
-    src: &mut dyn Read,
-    dst: &mut dyn Write,
+struct AdminSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for AdminSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn proxy_admin_stream(
+    backend: &mut UnixStream,
+    client: &mut UnixStream,
     max_bytes: usize,
+    is_stream: bool,
     stop: &AtomicBool,
 ) -> std::io::Result<usize> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let _ = backend.set_nonblocking(true);
+    let _ = client.set_nonblocking(false);
     let mut buf = [0u8; 8192];
     let mut copied = 0usize;
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 50_000_000,
+    };
     while copied < max_bytes {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let want = (max_bytes - copied).min(buf.len());
-        match src.read(&mut buf[..want]) {
-            Ok(0) => break,
-            Ok(n) => {
-                dst.write_all(&buf[..n])?;
-                copied += n;
+        let (backend_rev, client_rev) = if is_stream {
+            let mut fds = [
+                PollFd::new(&*backend, PollFlags::IN),
+                PollFd::new(&*client, PollFlags::IN),
+            ];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) => continue,
+                Ok(_) => (fds[0].revents(), fds[1].revents()),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(std::io::Error::from(e)),
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+        } else {
+            let mut fds = [PollFd::new(&*backend, PollFlags::IN)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) => continue,
+                Ok(_) => (fds[0].revents(), PollFlags::empty()),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(std::io::Error::from(e)),
+            }
+        };
+        if backend_rev.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+            let want = (max_bytes - copied).min(buf.len());
+            match backend.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    client.write_all(&buf[..n])?;
+                    let _ = client.flush();
+                    copied += n;
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if is_stream && client_rev.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) {
+            break;
+        }
+        if is_stream && client_rev.contains(PollFlags::IN) {
+            let _ = client.set_nonblocking(true);
+            let mut probe = [0u8; 1];
+            let closed = matches!(client.read(&mut probe), Ok(0));
+            let _ = client.set_nonblocking(false);
+            if closed {
+                break;
+            }
         }
     }
     Ok(copied)
@@ -992,6 +1051,7 @@ struct ParsedAdminRequest {
     forward_wire: Vec<u8>,
     body: Vec<u8>,
     actor_selector: Option<String>,
+    is_stream: bool,
 }
 
 fn query_actor_selector(target: &[u8]) -> Option<String> {
@@ -1104,12 +1164,28 @@ fn read_admin_http_request<R: Read + Write>(stream: &mut R) -> Result<ParsedAdmi
     let query_actor = query_actor_selector(head.target.slice(&buf[..header_len]));
     let actor_selector = header_actor.or(query_actor);
 
-    let is_get = head.method.slice(&buf[..header_len]) == b"GET";
+    let method = head.method.slice(&buf[..header_len]);
+    let is_get = method == b"GET";
+    let is_delete = method == b"DELETE";
     let mut body = Vec::new();
     if is_get {
         let status = stream_plan(&buf[..header_len], &head);
         if status != 0 {
             return Err(status);
+        }
+    } else if is_delete {
+        for field in &head.fields {
+            let name = field.name.slice(&buf[..header_len]);
+            if name.eq_ignore_ascii_case(b"transfer-encoding") {
+                return Err(400);
+            }
+            if name.eq_ignore_ascii_case(b"content-length") {
+                let raw = field.value.slice(&buf[..header_len]);
+                let trimmed = raw.trim_ascii();
+                if trimmed != b"0" {
+                    return Err(400);
+                }
+            }
         }
     } else {
         let (mut decoder, send_continue) =
@@ -1139,11 +1215,12 @@ fn read_admin_http_request<R: Read + Write>(stream: &mut R) -> Result<ParsedAdmi
         }
     }
 
-    let forward_wire = build_forward_wire(&buf[..header_len], &head, &body, is_get);
+    let forward_wire = build_forward_wire(&buf[..header_len], &head, &body, is_get || is_delete);
     Ok(ParsedAdminRequest {
         forward_wire,
         body,
         actor_selector,
+        is_stream: is_get,
     })
 }
 
@@ -1246,51 +1323,84 @@ fn start_multi_admin_mux(
     let max_resp_bytes = (MO_LIMIT_MCP_RESPONSE_BYTES + MO_LIMIT_MCP_HEADER_BYTES) as usize;
     let total_read_budget = Duration::from_micros(MO_LIMIT_MCP_HEADER_US + MO_LIMIT_MCP_BODY_US);
     let write_budget = Duration::from_micros(MO_LIMIT_MCP_WRITE_US);
+    let max_workers = MO_LIMIT_MCP_CONNECTIONS as usize;
+    let active_workers = Arc::new(AtomicUsize::new(0));
+    let pinned_upgrade = Arc::new(Mutex::new(None::<String>));
     let handle = thread::spawn(move || {
         use rustix::event::{PollFd, PollFlags, poll};
-        let mut pinned_upgrade: Option<String> = None;
+        let mut workers: Vec<JoinHandle<()>> = Vec::new();
         while !stop_flag.load(Ordering::Acquire) {
+            workers.retain(|h| !h.is_finished());
             match listener.accept() {
                 Ok((mut client, _)) => {
-                    let _ = client.set_nonblocking(false);
-                    let _ = client.set_write_timeout(Some(write_budget));
-                    let deadline = Instant::now() + total_read_budget;
-                    let req = {
-                        let mut timed = TimedAdminStream {
-                            stream: &mut client,
-                            deadline,
-                            stop: &stop_flag,
-                        };
-                        read_admin_http_request(&mut timed)
-                    };
-                    let req = match req {
-                        Ok(r) => r,
-                        Err(0) => continue,
-                        Err(status) => {
-                            let resp = http_response(status, "");
-                            let _ = client.write_all(&resp);
-                            let _ = client.flush();
-                            continue;
-                        }
-                    };
-                    let hosts = coord.actor_hosts();
-                    let target = select_admin_target(&req, &hosts, &mut pinned_upgrade);
-                    let Some(host) = target else {
-                        let names: Vec<&str> = hosts.iter().map(|h| h.actor_name()).collect();
-                        let resp =
-                            build_admin_actor_error_response(req.actor_selector.as_deref(), &names);
-                        let _ = client.write_all(&resp);
+                    let prev = active_workers.fetch_add(1, Ordering::AcqRel);
+                    if prev >= max_workers {
+                        active_workers.fetch_sub(1, Ordering::AcqRel);
+                        let _ = client.set_nonblocking(false);
+                        let _ = client.set_write_timeout(Some(Duration::from_secs(1)));
+                        let _ = client.write_all(&http_response(503, ""));
                         let _ = client.flush();
                         continue;
-                    };
-                    if let Ok(mut backend) = host.forward_admin_http(&req.forward_wire) {
-                        let _ = copy_bounded_admin_response(
-                            &mut backend,
-                            &mut client,
-                            max_resp_bytes,
-                            &stop_flag,
-                        );
-                        let _ = client.flush();
+                    }
+                    let guard = AdminSlotGuard(Arc::clone(&active_workers));
+                    let coord_ref = Arc::clone(&coord);
+                    let stop_ref = Arc::clone(&stop_flag);
+                    let pinned_ref = Arc::clone(&pinned_upgrade);
+                    if let Ok(worker) = thread::Builder::new()
+                        .name("mo-admin-mux".to_string())
+                        .spawn(move || {
+                            let _guard = guard;
+                            let _ = client.set_nonblocking(false);
+                            let _ = client.set_write_timeout(Some(write_budget));
+                            let deadline = Instant::now() + total_read_budget;
+                            let req = {
+                                let mut timed = TimedAdminStream {
+                                    stream: &mut client,
+                                    deadline,
+                                    stop: &stop_ref,
+                                };
+                                read_admin_http_request(&mut timed)
+                            };
+                            let req = match req {
+                                Ok(r) => r,
+                                Err(0) => return,
+                                Err(status) => {
+                                    let resp = http_response(status, "");
+                                    let _ = client.write_all(&resp);
+                                    let _ = client.flush();
+                                    return;
+                                }
+                            };
+                            let hosts = coord_ref.actor_hosts();
+                            let target = {
+                                let mut pinned =
+                                    pinned_ref.lock().unwrap_or_else(PoisonError::into_inner);
+                                select_admin_target(&req, &hosts, &mut pinned).cloned()
+                            };
+                            let Some(host) = target else {
+                                let names: Vec<&str> =
+                                    hosts.iter().map(|h| h.actor_name()).collect();
+                                let resp = build_admin_actor_error_response(
+                                    req.actor_selector.as_deref(),
+                                    &names,
+                                );
+                                let _ = client.write_all(&resp);
+                                let _ = client.flush();
+                                return;
+                            };
+                            if let Ok(mut backend) = host.forward_admin_http(&req.forward_wire) {
+                                let _ = proxy_admin_stream(
+                                    &mut backend,
+                                    &mut client,
+                                    max_resp_bytes,
+                                    req.is_stream,
+                                    &stop_ref,
+                                );
+                                let _ = client.flush();
+                            }
+                        })
+                    {
+                        workers.push(worker);
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -1302,6 +1412,9 @@ fn start_multi_admin_mux(
                 }
                 Err(_) => break,
             }
+        }
+        for w in workers {
+            let _ = w.join();
         }
     });
     Ok(MultiAdminMux {
@@ -2150,19 +2263,59 @@ end
         assert_eq!(err, Some(408));
         let _ = writer.join();
 
-        let big_src = vec![b'x'; 20_000];
-        let mut cursor = std::io::Cursor::new(big_src);
-        let mut out = Vec::new();
-        let copied = copy_bounded_admin_response(&mut cursor, &mut out, 4096, &stop).expect("copy");
+        let (mut back_tx, mut back_rx) = UnixStream::pair().expect("back pair");
+        let (mut cli_tx, mut cli_rx) = UnixStream::pair().expect("cli pair");
+        let feeder = thread::spawn(move || {
+            let _ = back_tx.write_all(&vec![b'x'; 20_000]);
+        });
+        let drain_stop = AtomicBool::new(false);
+        let reader = thread::spawn(move || {
+            let mut got = Vec::new();
+            let _ = cli_rx.read_to_end(&mut got);
+            got
+        });
+        let copied =
+            proxy_admin_stream(&mut back_rx, &mut cli_tx, 4096, false, &drain_stop).expect("copy");
+        drop(back_rx);
+        drop(cli_tx);
+        let out = reader.join().expect("reader");
+        let _ = feeder.join();
         assert_eq!(copied, 4096);
         assert_eq!(out.len(), 4096);
 
+        let (mut back2_tx, mut back2_rx) = UnixStream::pair().expect("back2 pair");
+        let (mut cli2_tx, _cli2_rx) = UnixStream::pair().expect("cli2 pair");
+        let _ = back2_tx.write_all(&vec![b'y'; 1024]);
         let stopped = AtomicBool::new(true);
-        let mut cursor2 = std::io::Cursor::new(vec![b'y'; 1024]);
-        let mut out2 = Vec::new();
         let copied2 =
-            copy_bounded_admin_response(&mut cursor2, &mut out2, 1024, &stopped).expect("stop");
+            proxy_admin_stream(&mut back2_rx, &mut cli2_tx, 1024, false, &stopped).expect("stop");
         assert_eq!(copied2, 0);
+
+        let (mut del_tx, mut del_rx) = UnixStream::pair().expect("delete pair");
+        let del_writer = thread::spawn(move || {
+            let _ = del_tx.write_all(
+                b"DELETE /mcp?actor=Alpha HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: abc\r\n\r\n",
+            );
+        });
+        let mut del_timed = TimedAdminStream {
+            stream: &mut del_rx,
+            deadline: Instant::now() + Duration::from_secs(2),
+            stop: &stop,
+        };
+        let del_req = read_admin_http_request(&mut del_timed).expect("DELETE /mcp accepted");
+        assert_eq!(del_req.actor_selector.as_deref(), Some("Alpha"));
+        assert!(
+            del_req
+                .forward_wire
+                .starts_with(b"DELETE /mcp HTTP/1.1\r\n")
+        );
+        assert!(
+            !del_req
+                .forward_wire
+                .windows(14)
+                .any(|w| w.eq_ignore_ascii_case(b"content-length"))
+        );
+        let _ = del_writer.join();
 
         let dir = std::env::temp_dir().join(format!("mo-mux-drop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2172,6 +2325,52 @@ end
         let mut err_buf = Vec::new();
         let mux = start_multi_admin_mux(&sock_path, Arc::clone(&s.coord), &mut err_buf)
             .expect("start mux");
+        let mut init_cli = UnixStream::connect(&sock_path).expect("connect init");
+        let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
+        let init_req = format!(
+            "POST /mcp?actor=Alpha HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{init_body}",
+            init_body.len()
+        );
+        init_cli.write_all(init_req.as_bytes()).expect("write init");
+        let _ = init_cli.shutdown(std::net::Shutdown::Write);
+        let mut init_resp = String::new();
+        init_cli.read_to_string(&mut init_resp).expect("read init");
+        let sid = init_resp
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("mcp-session-id")
+                    .then(|| v.trim().to_string())
+            })
+            .expect("session id in init response");
+
+        let mut sse_cli = UnixStream::connect(&sock_path).expect("connect sse");
+        let sse_req = format!(
+            "GET /mcp?actor=Alpha HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nMcp-Session-Id: {sid}\r\n\r\n"
+        );
+        sse_cli.write_all(sse_req.as_bytes()).expect("write sse");
+        let mut sse_head = [0u8; 64];
+        let n = sse_cli.read(&mut sse_head).expect("read sse head");
+        assert!(
+            std::str::from_utf8(&sse_head[..n])
+                .unwrap_or("")
+                .starts_with("HTTP/1.1 200 ")
+        );
+
+        let mut del_cli = UnixStream::connect(&sock_path).expect("connect del");
+        let del_wire = format!(
+            "DELETE /mcp?actor=Alpha HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {sid}\r\n\r\n"
+        );
+        del_cli.write_all(del_wire.as_bytes()).expect("write del");
+        let _ = del_cli.shutdown(std::net::Shutdown::Write);
+        let mut del_resp = String::new();
+        del_cli.read_to_string(&mut del_resp).expect("read del");
+        assert!(
+            del_resp.starts_with("HTTP/1.1 204 "),
+            "expected 204 on DELETE /mcp while SSE open, got: {del_resp}"
+        );
+        drop(sse_cli);
+
         let drop_start = Instant::now();
         drop(mux);
         assert!(

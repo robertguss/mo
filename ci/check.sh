@@ -103,10 +103,12 @@ report() {
 }
 stop_later() {
 	local pid
-	for pid in "${later_pids[@]}"; do
-		pkill -P "$pid" 2>/dev/null || true
-		kill "$pid" 2>/dev/null || true
-	done
+	if ((${#later_pids[@]})); then
+		for pid in "${later_pids[@]}"; do
+			pkill -P "$pid" 2>/dev/null || true
+			kill "$pid" 2>/dev/null || true
+		done
+	fi
 	if [[ -n "$later_dir" ]]; then rm -rf "$later_dir"; fi
 }
 # The marker can't use $?: a signal leaves it 0 here, so only the script's last line means pass.
