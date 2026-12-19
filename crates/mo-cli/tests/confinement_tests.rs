@@ -890,10 +890,10 @@ end
         String::from_utf8_lossy(&sandbox.stderr)
     );
 
-    let init_loop = workspace.join("init_loop.mo");
+    let init_loop = workspace.join("init-loop.mo");
     fs::write(
         &init_loop,
-        "module InitLoop\n\nfn spin() : Int\n  var n = 0\n  while true\n    n += 1\n  end\n  n\nend\n\nboom: Int = spin()\n\nfn main() : Int\n  boom\nend\n",
+        "module InitLoop\n\nboom = spin(0)\n\nfn spin(n: Int) : Int\n  var i = n\n  while i >= 0\n    i += 1\n  end\n  i\nend\n\nfn main() : Int\n  boom\nend\n",
     )
     .unwrap();
     let bounded = Command::new(mo)
@@ -911,8 +911,13 @@ end
         .arg(&init_loop)
         .output()
         .unwrap();
-    assert_eq!(bounded.status.code(), Some(70));
     let bounded_out = String::from_utf8_lossy(&bounded.stdout);
+    let bounded_err = String::from_utf8_lossy(&bounded.stderr);
+    assert_eq!(
+        bounded.status.code(),
+        Some(70),
+        "stdout={bounded_out}\nstderr={bounded_err}"
+    );
     assert!(bounded_out.contains("out of work"), "{bounded_out}");
 
     fs::remove_dir_all(folder).unwrap();
