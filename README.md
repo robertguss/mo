@@ -6,8 +6,7 @@
 > [Mo Constitution](docs/CONSTITUTION.md), [Master Roadmap](docs/ROADMAP.md), and
 > [Sandbox Properties](docs/design/sandbox-properties.md) for current scope, non-goals, and open
 > security/runtime gaps. The Rust toolchain targets Linux and Apple Silicon macOS (PR and nightly CI
-> currently run on Linux `ubuntu-24.04`, with release-build smoke checks on macOS; full Apple Silicon
-> CI is tracked in Phase 5.3). Report issues on
+> run on both Linux `ubuntu-24.04` and Apple Silicon `macos-latest`). Report issues on
 > [GitHub](https://github.com/robertguss/mo/issues).
 
 ---
