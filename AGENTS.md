@@ -10,7 +10,7 @@ toolchain is one pure-Rust program, `mo` (`check`, `run`, `test`, `format`, `fix
 `install`, `serve`, `diff`, `statechart`, `bench`, `fetch`, `push`, `rehearse`, `history`, `replay`,
 `rewind`, `query`, `deps`, `kit`, `mcp`, `lsp`, `guide`, `doc`), built from an 18-crate Cargo
 workspace (17 `#![forbid(unsafe_code)]` crates plus optional `mo-jit` quarantining two `unsafe`
-blocks to `crates/mo-jit/src/trampoline.rs`; zero OpenSSL, zero system `libsqlite3`) that compiles
+blocks and one empty `unsafe fn free_memory` to `crates/mo-jit/src/trampoline.rs`; zero OpenSSL, zero system `libsqlite3`) that compiles
 a whole program from source to bytecode and runs it on its VM or Cranelift JIT.
 Commit and PR titles say what the change does. Older commits and documents cite decisions as `D2xx`
 and tasks as `MO-NN`; neither numbering continues, and a decision is written as the rule itself in
@@ -35,7 +35,7 @@ alternatives, and how it will be verified) and wait for his explicit approval:
 
 1. Adding, removing, or changing language syntax, keywords, semantics, or `grammar/mo.y`.
 2. Modifying any contract under `crates/mo-def/defs/` (`opcodes.def`, `ops.def`, `prims.def`,
-   `hostops.def`, `core.h`, `limits.h`, `codes.h`, `version.def`).
+   `hostops.def`, `limits.h`, `codes.h`, `version.def`).
 3. Adding, removing, or reshaping modules in `lib/` or the capability surface.
 4. Adding or removing workspace crates, bumping versions, or making `1.0` readiness claims.
 5. Editing `docs/CONSTITUTION.md` or this Governance Gate.
@@ -160,7 +160,7 @@ The 18 workspace crates live under `crates/` (`mo-def`, `mo-base`, `mo-core`, `m
 Four shared contracts live in `crates/mo-def/defs/` (parsed at build time by `crates/mo-def/build.rs`);
 changing one means updating every side that reads it:
 
-- **Mo Core**: `formal/MoCore/` (Lean reference evaluator), `crates/mo-def/defs/{core.h,ops.def}`,
+- **Mo Core**: `formal/MoCore/` (Lean reference evaluator), `crates/mo-def/defs/ops.def`,
   and `crates/mo-core`.
 - **Bytecode**: `crates/mo-def/defs/opcodes.def` and `crates/mo-bytecode`.
 - **Primitives**: `crates/mo-def/defs/prims.def`. Every line needs a row in `docs/design/library.md`

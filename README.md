@@ -5,7 +5,9 @@
 > **Pre-release (`0.9.5`) and under active hardening.** There is no race to `1.0`. Read the
 > [Mo Constitution](docs/CONSTITUTION.md), [Master Roadmap](docs/ROADMAP.md), and
 > [Sandbox Properties](docs/design/sandbox-properties.md) for current scope, non-goals, and open
-> security/runtime gaps. The Rust toolchain targets Linux and Apple Silicon macOS. Report issues on
+> security/runtime gaps. The Rust toolchain targets Linux and Apple Silicon macOS (PR and nightly CI
+> currently run on Linux `ubuntu-24.04`, with release-build smoke checks on macOS; full Apple Silicon
+> CI is tracked in Phase 5.3). Report issues on
 > [GitHub](https://github.com/robertguss/mo/issues).
 
 ---
@@ -25,11 +27,14 @@
   SQLite logs, offline `mo replay`/`mo rewind`/`mo rehearse`, typed live upgrades (`mo push`),
   executable `examples`/`promise`s, VOPR `--sim --chaos`, `mo statechart`, `mo diff`, and
   `mo bench`.
-- **Verification status (honest scope):** Lean 4 (`formal/MoCore/`) proves type-safety over pure
-  sequential Mo Core + 28 modeled I/O operations (BEAM processes, `HttpServer`, `Network`,
-  `Sqlite`, `Command`, Perceus RC, and JIT are not proven in Lean). TLA+ (`models/`) checks finite
-  models of export, failure capture, single-actor swap, and basic 2-worker supervision. Open
-  security, concurrency, and fuzzing gaps are tracked in [docs/ROADMAP.md](docs/ROADMAP.md) and
+- **Verification status (honest scope):** Lean 4 (`formal/MoCore/`, 44 modules / 258 theorems)
+  proves type safety over pure sequential Mo Core + 28 of 148 `IoOp`s (120 `IoOp`s, 7 primitive
+  families — `Unicode16`, `Regex`, `Compress`, `Tz`, `Crypto`, `Json`, `Sim` — plus BEAM processes,
+  `HttpServer`, `Network`, `Sqlite`, `Command`, Perceus RC, and JIT are not proven in Lean). TLA+
+  (`models/`) checks 4 finite abstract specs (27 configs, 21 negative controls) covering failure
+  capture, state export, single-actor swap, and 4-process supervision with `CodeServer` two-version
+  hot swap (omitting multi-actor hybrid upgrades and multi-core worker threading). Open security,
+  confinement, and CI gaps are tracked in [docs/ROADMAP.md](docs/ROADMAP.md) and
   [docs/design/sandbox-properties.md](docs/design/sandbox-properties.md).
 
 ---
@@ -146,8 +151,8 @@ Run `mo --help`, `mo guide`, or `mo guide operations` for full flags.
 Code is the source of truth; prose is kept minimal by design.
 
 - **`crates/`** — 18 Rust crates (`17` `#![forbid(unsafe_code)]` crates plus optional `mo-jit`
-  confining two `unsafe` blocks to `crates/mo-jit/src/trampoline.rs`), zero OpenSSL, zero system
-  `libsqlite3`.
+  confining two `unsafe` blocks and one empty `unsafe fn free_memory` to its 79-line
+  `crates/mo-jit/src/trampoline.rs`), zero OpenSSL, zero system `libsqlite3`.
 - **`lib/`**, **`kits/`**, **`recipes/`** — Embedded Mo standard library (mapped in
   [docs/design/library.md](docs/design/library.md)), owned kit scaffolds, and spec recipes.
 - **`examples/`**, **`tools/`**, **`services/`** — Sample apps (including `examples/arvo-starter/`),
