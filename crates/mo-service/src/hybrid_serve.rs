@@ -2276,6 +2276,7 @@ end
         });
         let copied =
             proxy_admin_stream(&mut back_rx, &mut cli_tx, 4096, false, &drain_stop).expect("copy");
+        drop(back_rx);
         drop(cli_tx);
         let out = reader.join().expect("reader");
         let _ = feeder.join();
