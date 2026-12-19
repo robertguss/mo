@@ -743,14 +743,21 @@ end
         );
         let _ = fs::remove_dir_all(&dir);
     }
+}
 
-    #[test]
-    fn phase_5_0a_host_security_hardening_blocks_dns_env_rlimit_and_sqlite_abuses() {
-        let dir = unique_temp_dir("p50a-sec").expect("temp dir");
-        let prog = dir.join("main.mo");
-        fs::write(
-            &prog,
-            r##"module Main
+#[cfg(all(unix, test))]
+#[test]
+fn phase_5_0a_host_security_hardening_blocks_dns_env_rlimit_and_sqlite_abuses() {
+    use std::fs;
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("mo-p50a-sec-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("temp dir");
+    let prog = dir.join("main.mo");
+    fs::write(
+        &prog,
+        r##"module Main
 use Command
 use HttpServer
 
@@ -811,21 +818,20 @@ fn main(console: Console, http: HttpServer, cmd: Command, sql: Sqlite) : Unit
   console.print("PHASE_5_0A_OK")
 end
 "##,
-        )
-        .expect("write main.mo");
+    )
+    .expect("write main.mo");
 
-        let out = Command::new(mo_bin())
-            .args(["run", "--root"])
-            .arg(&dir)
-            .arg(&prog)
-            .output()
-            .expect("run phase 5.0a security probe");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
-        assert_eq!(stdout.trim(), "PHASE_5_0A_OK");
-        let _ = fs::remove_dir_all(&dir);
-    }
+    let out = Command::new(env!("CARGO_BIN_EXE_mo"))
+        .args(["run", "--root"])
+        .arg(&dir)
+        .arg(&prog)
+        .output()
+        .expect("run phase 5.0a security probe");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(stdout.trim(), "PHASE_5_0A_OK");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64", test))]
@@ -883,7 +889,144 @@ end
         sandbox.status.code(),
         String::from_utf8_lossy(&sandbox.stderr)
     );
+
+    let init_loop = workspace.join("init_loop.mo");
+    fs::write(
+        &init_loop,
+        "module InitLoop\n\nfn spin() : Int\n  var n = 0\n  while true\n    n += 1\n  end\n  n\nend\n\nboom: Int = spin()\n\nfn main() : Int\n  boom\nend\n",
+    )
+    .unwrap();
+    let bounded = Command::new(mo)
+        .args([
+            "run",
+            "--sandbox",
+            "--max-work",
+            "200",
+            "--timeout",
+            "10",
+            "--json",
+            "--root",
+        ])
+        .arg(&workspace)
+        .arg(&init_loop)
+        .output()
+        .unwrap();
+    assert_eq!(bounded.status.code(), Some(70));
+    let bounded_out = String::from_utf8_lossy(&bounded.stdout);
+    assert!(bounded_out.contains("out of work"), "{bounded_out}");
+
     fs::remove_dir_all(folder).unwrap();
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64", test))]
+#[test]
+fn seatbelt_denies_command_network_by_default_and_enforces_allow_loopback() {
+    use std::fs;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    assert!(mo_host::confine::can_confine());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+    let port = listener.local_addr().expect("addr").port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let srv = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(b"pong");
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    let folder = std::env::temp_dir().join(format!("mo-seatbelt-net-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let prog = folder.join("main.mo");
+    let py = format!(
+        "import socket, sys\ntry:\n  s = socket.create_connection(('127.0.0.1', {port}), timeout=1.0)\n  data = s.recv(16).decode()\n  s.close()\n  print('OK:' + data)\nexcept OSError as e:\n  print('BLOCKED:' + str(e.errno))\n  sys.exit(1)\n"
+    );
+    fs::write(
+        &prog,
+        format!(
+            r#"module Main
+use Command
+
+fn main(console: Console, cmd: Command, net: Network) : Unit
+  denied = cmd.allow_programs(["python3"]).run("python3", ["-c", {py:?}], 5.seconds) or stop "denied run"
+  assert denied.status != 0
+  assert denied.stdout.contains?("BLOCKED:")
+
+  unnarrowed = cmd.allow_programs(["python3"]).allow_loopback(net).run("python3", ["-c", {py:?}], 5.seconds) or stop "unnarrowed run"
+  assert unnarrowed.status != 0
+
+  allowed = cmd.allow_programs(["python3"]).allow_loopback(net.allow_hosts(["127.0.0.1:{port}"])).run("python3", ["-c", {py:?}], 5.seconds) or stop "allowed run"
+  assert allowed.status == 0
+  assert allowed.stdout.contains?("OK:pong")
+  console.print("SEATBELT_NET_OK")
+end
+"#
+        ),
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_mo"))
+        .args(["run", "--root"])
+        .arg(&folder)
+        .arg(&prog)
+        .output()
+        .unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert_eq!(stdout.trim(), "SEATBELT_NET_OK");
+    let _ = fs::remove_dir_all(&folder);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64", test))]
+#[test]
+fn seatbelt_confines_upgrade_compile_child_without_unconfined() {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use mo_service::binary::bundle::{BundleFile, write_bundle};
+    use mo_service::upgrade::compile::{CompileJob, CompilePoll};
+
+    assert!(mo_host::confine::can_confine());
+    let src = "module SeatbeltUpgrade\n\ndurable actor Counter\n  state Int = 0\n  calls bump\nend\n\nfn bump(s: Int, _t: Time) : (Int, Int)\n  (s + 1, s + 1)\nend\n";
+    let (bundle, digest) = write_bundle(
+        "main.mo",
+        &[BundleFile {
+            path: "main.mo".to_string(),
+            content: src.as_bytes().to_vec(),
+        }],
+    )
+    .expect("write bundle");
+    let mo_bin = PathBuf::from(env!("CARGO_BIN_EXE_mo"));
+    let mut job = CompileJob::start(
+        &mo_bin, None, bundle, None, None, None, false, false, [0xcc; 32], 1,
+    )
+    .expect("start confined CompileJob on macOS");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let res = loop {
+        match job.poll() {
+            CompilePoll::Running => {
+                assert!(Instant::now() < deadline, "CompileJob hung on macOS");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            CompilePoll::Finished(r) => break *r,
+        }
+    };
+    let img = res.expect("confined Seatbelt CompileJob must succeed");
+    assert_eq!(img.program.source, digest);
 }
 
 #[cfg(all(unix, test))]

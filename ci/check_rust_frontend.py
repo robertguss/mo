@@ -190,11 +190,20 @@ def check_vm_only_build() -> None:
 
 def check_no_forbidden_linkage(binary: pathlib.Path) -> None:
     """Verify `binary` dynamically links zero libssl, libcrypto, and libsqlite3."""
-    ldd = shutil.which("ldd")
-    if ldd is None:
-        return
-    res = subprocess.run([ldd, str(binary)], capture_output=True, text=True, timeout=30)
-    assert res.returncode == 0, f"ldd {binary} failed: {res.stderr}"
+    if sys.platform == "darwin":
+        otool = shutil.which("otool")
+        if otool is None:
+            assert os.environ.get("CI") != "1", "otool not found on macOS under CI=1"
+            return
+        cmd = [otool, "-L", str(binary)]
+    else:
+        ldd = shutil.which("ldd")
+        if ldd is None:
+            assert os.environ.get("CI") != "1", "ldd not found under CI=1"
+            return
+        cmd = [ldd, str(binary)]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, f"{cmd[0]} {binary} failed: {res.stderr}"
     lower = res.stdout.lower()
     for forbidden in ("libssl", "libcrypto", "libsqlite3"):
         assert forbidden not in lower, (

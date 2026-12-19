@@ -55,3 +55,35 @@ jobs:
           python3 ci/check_lib.py target/release/mo --seconds 2
           python3 ci/check_cli.py target/release/mo
           python3 ci/check_tools.py target/release/mo --no-hidden
+
+  check-macos:
+    name: macOS Apple Silicon rust, Seatbelt & AArch64 JIT differential
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      CI: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Ensure Rust toolchain with rustfmt and clippy
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl -sSfL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component rustfmt,clippy
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          else
+            rustup component add rustfmt clippy
+          fi
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run pure-Rust workspace, Seatbelt confinement, and otool linkage audit
+        run: bash ci/check.sh rust
+
+      - name: Compare VM and Cranelift JIT on AArch64 (100 Core seeds, fixtures, and goldens)
+        run: python3 ci/check_jit_differential.py target/release/mo-fe --count 100
