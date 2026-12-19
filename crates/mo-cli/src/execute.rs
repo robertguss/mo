@@ -57,7 +57,7 @@ fn load_options_for(cli: &Cli) -> LoadOptions {
 }
 
 struct PipelineOutcome {
-    mistake: Option<&'static str>,
+    mistake: Option<String>,
     version: bool,
     totals: TestTotals,
     status: i32,

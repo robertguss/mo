@@ -101,7 +101,7 @@ impl Default for TestConfig {
 #[derive(Debug, Clone)]
 pub struct TestSelection {
     pub items: Vec<Observation>,
-    pub mistake: Option<&'static str>,
+    pub mistake: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,17 +207,136 @@ fn format_service_name(
     Some(name)
 }
 
-fn is_selected(
-    program: &CheckedProgram,
-    config: &TestConfig,
+struct Candidate {
+    obs: Observation,
     module: ModuleId,
-    full: &str,
-    found: &mut [bool],
+    wording: Option<Vec<u8>>,
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
+        return false;
+    }
+    if let (Ok(h), Ok(n)) = (
+        std::str::from_utf8(haystack),
+        std::str::from_utf8(needle_lower),
+    ) {
+        return h.to_ascii_lowercase().contains(n);
+    }
+    let lowered: Vec<u8> = haystack.iter().map(u8::to_ascii_lowercase).collect();
+    lowered
+        .windows(needle_lower.len())
+        .any(|window| window == needle_lower)
+}
+
+fn ascii_edit_distance(a: &[u8], b: &[u8]) -> usize {
+    let m = b.len();
+    let mut prev: Vec<usize> = (0..=m).collect();
+    let mut curr = vec![0usize; m + 1];
+    for (i, &ac) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[m]
+}
+
+fn format_only_pattern(pattern: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(pattern);
+    let mut out = String::new();
+    for (idx, ch) in raw.chars().enumerate() {
+        if idx == 80 {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn candidate_suggestion_rank(pat_lower: &[u8], cand: &Candidate) -> Option<(u8, usize)> {
+    if pat_lower.is_empty() || pat_lower.len() > 128 {
+        return None;
+    }
+    let name_lower = cand.obs.name.as_bytes().to_ascii_lowercase();
+    if name_lower.starts_with(pat_lower) || pat_lower.starts_with(&name_lower) {
+        return Some((0, name_lower.len().abs_diff(pat_lower.len())));
+    }
+    if contains_ascii_ci(pat_lower, &name_lower) {
+        return Some((1, pat_lower.len().saturating_sub(name_lower.len())));
+    }
+    let max_dist = (pat_lower.len().max(4) / 2).max(3);
+    let mut best: Option<(u8, usize)> = None;
+    if name_lower.len() <= 128 {
+        let dist = ascii_edit_distance(pat_lower, &name_lower);
+        if dist <= max_dist {
+            best = Some((2, dist));
+        }
+    }
+    if let Some(ref wording) = cand.wording {
+        let w_lower = wording.to_ascii_lowercase();
+        if w_lower.len() <= 128 {
+            let dist = ascii_edit_distance(pat_lower, &w_lower);
+            if dist <= max_dist {
+                let rank = (2, dist);
+                if best.is_none_or(|b| rank < b) {
+                    best = Some(rank);
+                }
+            }
+        }
+    }
+    best
+}
+
+fn format_only_mistake(pattern: &[u8], candidates: &[Candidate]) -> String {
+    let display = format_only_pattern(pattern);
+    if candidates.is_empty() || candidates.len() > 2048 || pattern.len() > 128 {
+        return format!("--only '{display}' matched no checks");
+    }
+    let pat_lower = pattern.to_ascii_lowercase();
+    let mut ranked: Vec<(u8, usize, usize)> = Vec::new();
+    for (idx, cand) in candidates.iter().enumerate() {
+        if let Some((tier, score)) = candidate_suggestion_rank(&pat_lower, cand) {
+            ranked.push((tier, score, idx));
+        }
+    }
+    ranked.sort_unstable();
+    let mut suggestions: Vec<&str> = Vec::new();
+    for (_, _, idx) in ranked {
+        let name = candidates[idx].obs.name.as_str();
+        if !suggestions.contains(&name) {
+            suggestions.push(name);
+            if suggestions.len() == 3 {
+                break;
+            }
+        }
+    }
+    if suggestions.is_empty() {
+        format!("--only '{display}' matched no checks")
+    } else {
+        format!(
+            "--only '{display}' matched no checks; did you mean: {}?",
+            suggestions.join(", ")
+        )
+    }
+}
+
+fn match_only_pattern(
+    pattern: &[u8],
+    candidates: &[Candidate],
+    selected: &mut [bool],
     work: &mut usize,
 ) -> Option<bool> {
-    let mut chosen = config.only.is_empty();
-    let full_bytes = full.as_bytes();
-    for (j, pattern) in config.only.iter().enumerate() {
+    let mut exact_hit = false;
+    for (idx, cand) in candidates.iter().enumerate() {
+        let full_bytes = cand.obs.name.as_bytes();
         let cost = if full_bytes.len() == pattern.len() {
             full_bytes.len() + 1
         } else {
@@ -227,22 +346,45 @@ fn is_selected(
             return None;
         }
         *work -= cost;
-        if full_bytes == pattern.as_slice() {
-            chosen = true;
-            found[j] = true;
+        if full_bytes == pattern {
+            selected[idx] = true;
+            exact_hit = true;
         }
     }
-    if !chosen {
-        return Some(false);
+    if exact_hit || pattern.is_empty() {
+        return Some(exact_hit);
     }
+    let pat_lower = pattern.to_ascii_lowercase();
+    let mut sub_hit = false;
+    for (idx, cand) in candidates.iter().enumerate() {
+        let wording_len = cand.wording.as_ref().map_or(0, Vec::len);
+        let cost = cand.obs.name.len() + wording_len + 1;
+        if cost > *work {
+            return None;
+        }
+        *work -= cost;
+        let name_hit = contains_ascii_ci(cand.obs.name.as_bytes(), &pat_lower);
+        let label_hit = cand
+            .wording
+            .as_deref()
+            .is_some_and(|w| contains_ascii_ci(w, &pat_lower));
+        if name_hit || label_hit {
+            selected[idx] = true;
+            sub_hit = true;
+        }
+    }
+    Some(sub_hit)
+}
+
+fn passes_module_filters(program: &CheckedProgram, config: &TestConfig, module: ModuleId) -> bool {
     if config.black_box && !program.modules.module(module).is_black_box_test {
-        return Some(false);
+        return false;
     }
     if let Some(filter_mod) = &config.module {
         let mod_name = program.modules.module(module).name.as_bytes();
-        return Some(filter_mod.as_slice() == mod_name);
+        return filter_mod.as_slice() == mod_name;
     }
-    Some(true)
+    true
 }
 
 #[must_use]
@@ -251,11 +393,11 @@ pub fn select_tests(
     config: &TestConfig,
     diags: &mut DiagBag,
 ) -> Option<TestSelection> {
-    let mut candidates = (program.specs.len() as u64) + (program.services.len() as u64);
+    let mut total_candidates = (program.specs.len() as u64) + (program.services.len() as u64);
     for svc in &program.services {
-        candidates += svc.promises.len() as u64;
+        total_candidates += svc.promises.len() as u64;
     }
-    if candidates > MO_LIMIT_CORE_NODES {
+    if total_candidates > MO_LIMIT_CORE_NODES {
         test_report_error(
             diags,
             "test inventory exceeds tool resources",
@@ -265,8 +407,7 @@ pub fn select_tests(
         return None;
     }
 
-    let mut items = Vec::new();
-    let mut found = vec![false; config.only.len()];
+    let mut candidates = Vec::new();
     let mut work = MO_CLI_TEST_WORK as usize;
 
     for (spec_idx, spec) in program.specs.iter().enumerate() {
@@ -289,19 +430,9 @@ pub fn select_tests(
             );
             return None;
         };
-        let Some(keep) = is_selected(program, config, spec.module, &full, &mut found, &mut work)
-        else {
-            test_report_error(
-                diags,
-                "test inventory exceeds tool resources",
-                Span::NONE,
-                None,
-            );
-            return None;
-        };
-        if keep {
-            let span = m.syntax.tree.node(spec.syntax).span;
-            items.push(Observation {
+        let span = m.syntax.tree.node(spec.syntax).span;
+        candidates.push(Candidate {
+            obs: Observation {
                 name: full,
                 kind,
                 span,
@@ -310,8 +441,10 @@ pub fn select_tests(
                 service_promise_index: None,
                 instance_name: None,
                 instance_index: None,
-            });
-        }
+            },
+            module: spec.module,
+            wording: spec.wording.clone(),
+        });
     }
 
     for (svc_idx, svc) in program.services.iter().enumerate() {
@@ -320,13 +453,19 @@ pub fn select_tests(
             continue;
         }
         for j in 0..=svc.promises.len() {
-            let (kind, promise_num, span, sp_idx) = if j < svc.promises.len() {
+            let (kind, promise_num, span, sp_idx, wording) = if j < svc.promises.len() {
                 let p = &svc.promises[j];
                 let sp = m.syntax.tree.node(p.spec.syntax).span;
-                (ObservationKind::Promise, Some(p.spec.number), sp, Some(j))
+                (
+                    ObservationKind::Promise,
+                    Some(p.spec.number),
+                    sp,
+                    Some(j),
+                    p.spec.wording.clone(),
+                )
             } else {
                 let sp = m.syntax.tree.node(svc.syntax).span;
-                (ObservationKind::Recovery, None, sp, None)
+                (ObservationKind::Recovery, None, sp, None, None)
             };
             let Some(full) = format_service_name(program, svc.module, promise_num, &mut work)
             else {
@@ -338,18 +477,8 @@ pub fn select_tests(
                 );
                 return None;
             };
-            let Some(keep) = is_selected(program, config, svc.module, &full, &mut found, &mut work)
-            else {
-                test_report_error(
-                    diags,
-                    "test inventory exceeds tool resources",
-                    Span::NONE,
-                    None,
-                );
-                return None;
-            };
-            if keep {
-                items.push(Observation {
+            candidates.push(Candidate {
+                obs: Observation {
                     name: full,
                     kind,
                     span,
@@ -358,17 +487,48 @@ pub fn select_tests(
                     service_promise_index: sp_idx,
                     instance_name: None,
                     instance_index: None,
-                });
-            }
+                },
+                module: svc.module,
+                wording,
+            });
         }
     }
 
-    let mut mistake = None;
-    if found.iter().any(|&f| !f) {
-        mistake = Some("--only does not name an example, promise, test or recovery check");
-    } else if items.is_empty() {
-        mistake = Some("test selection matches no examples, promises, tests or recovery checks");
+    let mut selected = vec![config.only.is_empty(); candidates.len()];
+    let mut unmatched_only: Option<usize> = None;
+    for (j, pattern) in config.only.iter().enumerate() {
+        let Some(hit) = match_only_pattern(pattern, &candidates, &mut selected, &mut work) else {
+            test_report_error(
+                diags,
+                "test inventory exceeds tool resources",
+                Span::NONE,
+                None,
+            );
+            return None;
+        };
+        if !hit && unmatched_only.is_none() {
+            unmatched_only = Some(j);
+        }
     }
+
+    if let Some(bad_idx) = unmatched_only {
+        let mistake = format_only_mistake(&config.only[bad_idx], &candidates);
+        return Some(TestSelection {
+            items: Vec::new(),
+            mistake: Some(mistake),
+        });
+    }
+
+    let mut items = Vec::new();
+    for (idx, cand) in candidates.into_iter().enumerate() {
+        if selected[idx] && passes_module_filters(program, config, cand.module) {
+            items.push(cand.obs);
+        }
+    }
+
+    let mistake = items.is_empty().then(|| {
+        "test selection matches no examples, promises, tests or recovery checks".to_string()
+    });
     Some(TestSelection { items, mistake })
 }
 
@@ -1023,6 +1183,10 @@ fn run_one(
         out
     };
     let Some(outcome_raw) = outcome_opt else {
+        totals.timed_out += 1;
+        totals
+            .receipt
+            .record_timeout(obs.kind, is_black_box_source(sources, obs.span));
         test_report_error(
             diags,
             "example interrupted before its outcome was known",
@@ -1453,6 +1617,7 @@ fn merge_group_totals(totals: &mut TestTotals, group: &TestTotals) {
     totals.passed += group.passed;
     totals.failed += group.failed;
     totals.stopped += group.stopped;
+    totals.timed_out += group.timed_out;
     totals.failed_examples += group.failed_examples;
     totals.failed_tests += group.failed_tests;
     totals.stopped_tests += group.stopped_tests;

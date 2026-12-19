@@ -16,8 +16,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 
 ## Current Position
 
-- **Active Phase:** Phase 3 — Honest JIT Tiering, Stdlib Performance & Verification Quality (PR 3.1 `#499`, PR 3.2 `#500`, PR 3.3 `#501` merged; PR 3.4 / Phase 3 Exit Gate ready for review)
-- **Next Required Action:** Review and merge PR 3.4 (Phase 3.3b benchmarks, `ci/gen_core.py`, `models/ProcessScheduler.tla`, and Phase 3 Exit Gate), then run `/plan phase 4` (with Governance Gate design memo for `4.1` `[GATE]`).
+- **Active Phase:** Phase 4 — Dogfood DX Hardening (`7.2`–`7.3`) & Pre-1.0 Re-evaluation (`4.1` `#503`, `4.2` `#504` + PR 4.3 complete; `4.3` External Production Bar next)
+- **Next Required Action:** Merge PR 4.3, then execute the **Phase 4.3 External Production Bar** checklist across 2–3 standalone external services on dedicated exe.dev VMs before opening any `1.0` evaluation.
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -35,8 +35,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 | **Phase 0** | Security, Soundness & Truth Stop-Bleed | Done (`#488`–`#491`) |
 | **Phase 1** | Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps | Done (`#492`–`#494`) |
 | **Phase 2** | Architectural Subtraction (~25k+ LOC of duplicate/dead layers) | Done (`#495`–`#498`) |
-| **Phase 3** | Honest JIT Tiering, Stdlib Performance & Verification Quality | Done (Exit Gate passed; PR 3.4 pending merge) |
-| **Phase 4** | Dogfood DX Hardening (`7.2`–`7.3`) & Pre-1.0 Re-evaluation | Pending |
+| **Phase 3** | Honest JIT Tiering, Stdlib Performance & Verification Quality | Done (`#499`–`#502`) |
+| **Phase 4** | Dogfood DX Hardening (`7.2`–`7.3`) & Pre-1.0 Re-evaluation | In Progress (`4.1`–`4.2` Done; `4.3` External Bar Next) |
 
 ---
 
@@ -251,20 +251,40 @@ Fix real-world performance cliffs, stdlib algorithmic bugs, and shallow verifica
 
 Resume the deferred `mo-links` external dogfood ergonomics on the hardened, slimmed architecture.
 
-- [ ] **4.1 Prelude Hygiene, Type Ergonomics & Single-Step Migrations (`7.2`) `[GATE]`**
-  - Qualify `EntryKind` (`Link`, `File`, `Folder`, `Other`) and `FileError` variants out of the
-    global prelude (`DF-003`); default unconstrained diverging `if`/`case` statements to `Unit`
-    (`DF-005`); allow read-only actor `calls` returning `state` and improve `mo serve --data DIR`
-    missing-directory errors (`DF-012`); support single-step durable migrations without breaking
-    standalone `mo check`/`mo test` (`DF-013`).
-- [ ] **4.2 External Project DX, CLI & Testing Polish (`7.3`)**
-  - Add optional `mo = ">=..."` version constraint and `[package] entry` in `mo.toml`,
-    `mo format --check`, and cleaner multi-kit `mo kit add` (`DF-001`, `DF-006`).
-  - Fix `mo doc --help` and remove 12-symbol truncation in `mo doc <Module>`, attach parameter
-    names to built-in primitives, generate Reference §10.3's reserved module list from the compiler
-    table, and align `Web.pubsub_stop` vs `Web.job_pool_stop` (`DF-007`, `DF-011`).
-  - Include `E1404` promise timeouts in `mo test` summaries, add substring/suggestion matching to
-    `mo test --only`, and evaluate `test fn` fake-fixture helpers (`DF-004`, `DF-008`).
+- [x] **4.1 Prelude Hygiene, Type Ergonomics & Single-Step Migrations (`7.2`) `[GATE]` (`#503`)**
+  - Qualified `EntryKind` (`Link`, `File`, `Folder`, `Other`) and `FileError` variants out of the
+    global prelude (`DF-003`); defaulted discarded diverging `if`/`case` statements to `Unit`
+    (`DF-005`); allowed read-only actor `calls` returning bare `State` or `Result(State, E)`
+    (deleting legacy `service_fixes.rs`) and unified fail-closed `mo serve --data DIR`
+    missing-directory diagnostics (`DF-012`); added on-demand separate migration module loading
+    via `--migrate Module.fn` across `mo diff`, `mo push`, `mo serve --upgrade`, `mo check --upgrade-from`,
+    and `mo test --upgrade-from` without breaking standalone `mo check`/`mo test` (`DF-013`).
+- [x] **4.2 External Project DX, CLI & Testing Polish (`7.3`) (`#504` + PR 4.3)**
+  - Added optional `[package] mo` SemVer constraint validation (`E1110`) and `[package] entry`
+    default file resolution in `mo.toml` (`DF-001`), `mo format --check`, and multi-kit
+    `mo kit add` with topological transitive `requires` resolution and atomic preflight (`DF-006`).
+  - Added command-aware `mo doc --help` descriptions, removed the 12-symbol truncation cap in
+    `mo doc <Module>`, added arity-checked `param_names` to all 258 `PRIM` and 154 `HOSTOP` rows
+    surfaced in `mo doc` and LSP `signatureHelp`, wired CI-enforced Reference §10.3 sync
+    (`ci/check_reserved_modules.py`), and aligned `JobPool.shutdown` to return `Bool` (`DF-007`, `DF-011`).
+  - Included `E1404` promise/example timeouts in `mo test` text summaries (`timed out`) and
+    `--receipt` totals, and added exact-precedence + case-insensitive substring/label matching
+    with single-line `"did you mean"` suggestions to `mo test --only` (`DF-004`). `DF-008`
+    (`test fn` fake-fixture helpers) was intentionally deferred per approved Governance Gate memo.
+- [x] **Exit Gate (4.1–4.2):** `CI=1 bash ci/check.sh rust static drivers lean models` all passed
+  (`check.sh finished: pass`); Domain 1 Arvo pressure soak (`ci/check_pressure_arvo.py`) passed
+  (`soak=135.31s pushes=3 http_ok=10308 sse_ok=1751 ws_ok=1751 jobs_done=3436 relay_ok=1258/1258 rss_kb=222264->300028 fds=36..46`);
+  Domain 3 task-queue pressure soak (`ci/check_pressure_service.py`) passed
+  (`soak=120.16s submitted=3000 acked=3000 total_durable=3000 done_durable=3000 sigkill_recovered=true pushes=2 rehearse=ok fetch=ok query=ok rss_kb=133192->164840 fds=24..27`,
+  1,000-seed VOPR chaos + code-swaps clean, `mo statechart` 500 states / 0 violations).
 - [ ] **4.3 External Production Bar Check**
-  - Dogfood 2–3 real external services under live traffic and upgrades before opening any `1.0`
-    discussion.
+  - Dogfood 2–3 standalone external services outside `mo/` (starting with `mo-links`, an Arvo
+    web app, and an MCP durable-actor daemon) against the Phase 4 `mo` binary using `mo.toml`
+    (`mo = ">=0.9.5"`, `entry`), `mo kit add`, `mo format --check`, and single-step `--migrate`
+    upgrades.
+  - Deploy on dedicated exe.dev VMs under sustained real traffic and verify:
+    1. `>= 10` sequential live `mo push` upgrades (including schema migrations) with 0 dropped
+       requests and 0 lost durable state.
+    2. Forced `SIGKILL` recovery under active writes with full client-side reconciliation.
+    3. Confined execution with zero `--unconfined` escape hatches.
+    4. Flat RSS and open FD counts over sustained operation, before opening any `1.0` discussion.

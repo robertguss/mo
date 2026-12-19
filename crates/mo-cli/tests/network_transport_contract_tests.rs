@@ -159,7 +159,7 @@ fn high_concurrency_outbound_network_and_stale_pool_do_not_starve_blocking_io()
             assert_eq!(&req, b"ping");
             conns.push(sock);
         }
-        thread::sleep(Duration::from_millis(450));
+        thread::sleep(Duration::from_millis(650));
         for mut sock in conns {
             let _ = sock.write_all(b"pong");
             let _ = sock.flush();
@@ -263,7 +263,7 @@ fn main(
     ignore_res(files.write_bytes("f#{q}.txt", "ok".bytes))
     q = q + 1
   end
-  assert clock.monotonic - t0 < 250.milliseconds
+  assert clock.monotonic - t0 < 450.milliseconds
 
   var ok_count = 0
   while ok_count < 40

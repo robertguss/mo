@@ -1966,10 +1966,10 @@ its kind and a number counted from 1 in source order, such as
 `Account.transfer.promise.1`, or `Wc.test.2` for the second test in `Wc`. A
 recovery check's full name is its actor module's, then `service.recovery`,
 and an actor promise's its actor module's, then `service.promise` and its
-number (section 12.5). `--only NAME` runs the one with that full name, and can be given more
+number (section 12.5). `--only PATTERN` matches an exact full name when present, or otherwise any check whose full name or `test`/`promise` wording contains `PATTERN` (case-insensitively), and can be given more
 than once; `--in MODULE` runs one module's, still checking the whole program;
 and `--list` prints the full names without running anything. `--jobs N` (`1` to `256`, by default the host's available cores; `--jobs 1` runs serially) parallelizes checks and `--mutants` across worker threads while preserving deterministic output order. A selection that
-matches nothing is a mistake in the command. `mo test --coverage
+matches nothing is a mistake in the command (suggesting up to 3 close check names when available). `mo test --coverage
 [--lcov PATH] [--json] FILE` reports executed lines, branch arms, and functions
 with an executed promise in the user's modules. It uses the selected observations.
 `--lcov` writes the line and branch results to PATH.

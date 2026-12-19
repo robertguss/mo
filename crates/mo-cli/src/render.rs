@@ -111,12 +111,17 @@ pub fn write_diagnostics(
     }
 
     let counts = totals.copied().unwrap_or_default();
-    let mut status =
-        if diags.has_any() || dropped != 0 || !ok || counts.failed != 0 || counts.stopped != 0 {
-            1
-        } else {
-            0
-        };
+    let mut status = if diags.has_any()
+        || dropped != 0
+        || !ok
+        || counts.failed != 0
+        || counts.stopped != 0
+        || counts.timed_out != 0
+    {
+        1
+    } else {
+        0
+    };
     if status == 0 {
         status = counts.status;
     }
@@ -159,7 +164,8 @@ pub fn write_diagnostics(
         }
     }
 
-    let counted = counts.passed != 0 || counts.failed != 0 || counts.stopped != 0;
+    let counted =
+        counts.passed != 0 || counts.failed != 0 || counts.stopped != 0 || counts.timed_out != 0;
     if ok && !json && counted && counts.mutants.asked {
         let mut mw =
             RenderWriter::new(MO_CLI_DIAGNOSTIC_SIZE as usize, encoding, UNICODE16_METRICS);
@@ -177,7 +183,13 @@ pub fn write_diagnostics(
         tw.u64_dec(counts.failed);
         tw.text(" failed, ");
         tw.u64_dec(counts.stopped);
-        tw.text(" stopped\n");
+        tw.text(" stopped");
+        if counts.timed_out > 0 {
+            tw.text(", ");
+            tw.u64_dec(counts.timed_out);
+            tw.text(" timed out");
+        }
+        tw.text("\n");
         ok = match tw.finish() {
             Ok(buf) => write_all_and_flush(output, &buf),
             Err(_) => false,

@@ -121,6 +121,21 @@ impl ReceiptMetrics {
         }
     }
 
+    pub fn record_timeout(&mut self, kind: ObservationKind, is_black_box: bool) {
+        match kind {
+            ObservationKind::Example => self.examples.total += 1,
+            ObservationKind::Promise => self.promises.total += 1,
+            ObservationKind::Test => {
+                if is_black_box {
+                    self.black_box_tests.total += 1;
+                } else {
+                    self.white_box_tests.total += 1;
+                }
+            }
+            ObservationKind::Recovery => self.recovery.total += 1,
+        }
+    }
+
     pub fn merge(&mut self, other: &Self) {
         self.examples.passed += other.examples.passed;
         self.examples.total += other.examples.total;
@@ -161,6 +176,7 @@ pub struct TestTotals {
     pub passed: u64,
     pub failed: u64,
     pub stopped: u64,
+    pub timed_out: u64,
     pub failed_examples: u64,
     pub failed_tests: u64,
     pub stopped_tests: u64,
@@ -1442,7 +1458,12 @@ fn push_receipt_json_str(out: &mut String, s: &str) {
 
 fn receipt_verdict(totals: &TestTotals, has_errors: bool) -> &'static str {
     let mutants_ok = !totals.mutants.ran || totals.mutants.survived == 0;
-    if !has_errors && totals.failed == 0 && totals.stopped == 0 && mutants_ok {
+    if !has_errors
+        && totals.failed == 0
+        && totals.stopped == 0
+        && totals.timed_out == 0
+        && mutants_ok
+    {
         "PASS"
     } else {
         "FAIL"
