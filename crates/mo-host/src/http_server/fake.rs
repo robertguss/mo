@@ -261,7 +261,7 @@ impl FakeExchangeInner {
                 path: self.request.path.clone(),
                 query: self.request.query.clone(),
                 headers: self.request.headers.clone(),
-                body: Vec::new(),
+                body: Arc::new(Vec::new()),
                 peer: self.request.peer.clone(),
             });
         }
@@ -282,7 +282,7 @@ impl FakeExchangeInner {
             return Err(HttpServerErr::BodyTooLarge(self.max_body_bytes as i64));
         }
         let q = Arc::new(Mutex::new(FakeByteQueue::from_bytes(
-            self.request.body.clone(),
+            self.request.body.as_ref().clone(),
         )));
         self.body_stream = Some(Arc::clone(&q));
         Ok(q)

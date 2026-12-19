@@ -7,7 +7,7 @@ use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use mo_bytecode::Capability;
@@ -85,10 +85,107 @@ pub(crate) enum SharedFakeNetwork {
     },
 }
 
+const OUTBOUND_TLS_BUF_LIMIT: usize = 64 * 1024;
+#[cfg(unix)]
+const NET_RECV_STEP_MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+pub(crate) struct ConnectionPoolRegistry {
+    pools: Mutex<Vec<Weak<Mutex<ConnectionPool>>>>,
+}
+
+impl ConnectionPoolRegistry {
+    fn new_pool(&self) -> Arc<Mutex<ConnectionPool>> {
+        let pool = Arc::new(Mutex::new(ConnectionPool::default()));
+        let mut pools = self
+            .pools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pools.retain(|w| w.strong_count() > 0);
+        pools.push(Arc::downgrade(&pool));
+        pool
+    }
+
+    fn evict_one_for_pressure(&self, preferred: &Arc<Mutex<ConnectionPool>>) -> bool {
+        if preferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .evict_expired()
+        {
+            return true;
+        }
+        let live: Vec<Arc<Mutex<ConnectionPool>>> = {
+            let mut pools = self
+                .pools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut live = Vec::with_capacity(pools.len());
+            pools.retain(|w| match w.upgrade() {
+                Some(arc) => {
+                    live.push(arc);
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        let mut evicted_any = false;
+        for pool in &live {
+            if !Arc::ptr_eq(pool, preferred)
+                && pool
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .evict_expired()
+            {
+                evicted_any = true;
+            }
+        }
+        if evicted_any {
+            return true;
+        }
+        if preferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .idle
+            .pop_front()
+            .is_some()
+        {
+            return true;
+        }
+        let mut oldest_idx = None;
+        let mut oldest_time = None;
+        for (idx, pool) in live.iter().enumerate() {
+            if Arc::ptr_eq(pool, preferred) {
+                continue;
+            }
+            if let Some((_, ts, _)) = pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .idle
+                .front()
+                && oldest_time.is_none_or(|best| *ts < best)
+            {
+                oldest_time = Some(*ts);
+                oldest_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = oldest_idx {
+            return live[idx]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .idle
+                .pop_front()
+                .is_some();
+        }
+        false
+    }
+}
+
 enum NetworkCap {
     Real {
         allowed: Option<Vec<TargetRule>>,
-        pool: Rc<RefCell<ConnectionPool>>,
+        pool: Arc<Mutex<ConnectionPool>>,
+        registry: Arc<ConnectionPoolRegistry>,
     },
     Fake {
         peers: Rc<FakePeersMap>,
@@ -178,6 +275,13 @@ impl ConnectionPool {
         }
         None
     }
+    fn evict_expired(&mut self) -> bool {
+        let before = self.idle.len();
+        self.idle.retain(|(_, reused_at, _)| {
+            reused_at.elapsed().as_secs() < mo_def::limits::MO_LIMIT_POOLED_CONNECTION_SECONDS
+        });
+        self.idle.len() < before
+    }
 }
 
 struct RealConnection {
@@ -185,7 +289,7 @@ struct RealConnection {
     started: Instant,
     idle_timeout: Duration,
     total_deadline: Option<Instant>,
-    return_to: Option<(Rc<RefCell<ConnectionPool>>, Peer)>,
+    return_to: Option<(Arc<Mutex<ConnectionPool>>, Peer)>,
     websocket: ClientFrames,
 }
 
@@ -201,7 +305,8 @@ impl RealConnection {
             && let Some((pool, key)) = &self.return_to
             && available_for_reuse(&mut socket.transport)
         {
-            pool.borrow_mut()
+            pool.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .idle
                 .push_back((key.clone(), Instant::now(), socket));
         }
@@ -1145,8 +1250,9 @@ fn tls_handshake_with_store(
         .map_err(|_| NetErr::Broken("TLS host setup failed".to_string()))?;
     let is_ip = matches!(server_name, ServerName::IpAddress(_));
 
-    let conn = ClientConnection::new(Arc::new(config), server_name)
+    let mut conn = ClientConnection::new(Arc::new(config), server_name)
         .map_err(|e| NetErr::Broken(e.to_string()))?;
+    conn.set_buffer_limit(Some(OUTBOUND_TLS_BUF_LIMIT));
 
     let mut tls = RealTls { stream, conn };
 
@@ -1658,13 +1764,15 @@ pub(crate) fn make_real_network_restricted(
     heap: &Heap,
     ty: u32,
     allowed: Option<Vec<TargetRule>>,
+    registry: &Arc<ConnectionPoolRegistry>,
 ) -> Result<Value, HostError> {
     Ok(heap.alloc_capability(
         Capability::Network,
         ty,
         Rc::new(NetworkCap::Real {
             allowed,
-            pool: Rc::new(RefCell::new(ConnectionPool::default())),
+            pool: registry.new_pool(),
+            registry: Arc::clone(registry),
         }),
     )?)
 }
@@ -2075,6 +2183,11 @@ pub(crate) fn connect_unix(
         };
         let cap = crate::downcast_cap::<NetworkCap>(&args[0], "Network capability");
         let folder = crate::downcast_cap::<crate::FolderCap>(&args[1], "Files capability");
+        if u64::from(host.open_connections.get()) >= MO_LIMIT_OPEN_CONNECTIONS
+            && let NetworkCap::Real { pool, registry, .. } = cap
+        {
+            let _ = registry.evict_one_for_pressure(pool);
+        }
         if u64::from(host.open_connections.get()) >= MO_LIMIT_OPEN_CONNECTIONS {
             return Err(HostError::Bug {
                 reason: "too many connections open at once",
@@ -2257,9 +2370,10 @@ pub(crate) fn call_network(
                 }
             }
             let new_cap = match net {
-                NetworkCap::Real { .. } => NetworkCap::Real {
+                NetworkCap::Real { registry, .. } => NetworkCap::Real {
                     allowed: Some(next_rules),
-                    pool: Rc::new(RefCell::new(ConnectionPool::default())),
+                    pool: registry.new_pool(),
+                    registry: Arc::clone(registry),
                 },
                 NetworkCap::Fake {
                     peers, recorded, ..
@@ -2364,7 +2478,7 @@ pub(crate) fn call_network(
                         heap.alloc_capability(Capability::Connection, conn_ty, Rc::new(conn_cap))?;
                     make_network_ok(heap, types, result_ty, val)
                 }
-                NetworkCap::Real { pool, .. } => {
+                NetworkCap::Real { pool, registry, .. } => {
                     if !host_named(host_str.as_bytes()) {
                         return make_network_error(
                             heap,
@@ -2395,12 +2509,15 @@ pub(crate) fn call_network(
                         port: port_u16,
                         secure,
                     };
-                    let reused = pool.borrow_mut().take(&peer);
+                    let reused = pool
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take(&peer);
                     let socket = if let Some(socket) = reused {
                         socket
                     } else {
                         if u64::from(open_connections.get()) >= MO_LIMIT_OPEN_CONNECTIONS {
-                            pool.borrow_mut().idle.pop_front();
+                            let _ = registry.evict_one_for_pressure(pool);
                         }
                         if u64::from(open_connections.get()) >= MO_LIMIT_OPEN_CONNECTIONS {
                             return Err(HostError::Bug {
@@ -2452,7 +2569,7 @@ pub(crate) fn call_network(
                         started: now,
                         idle_timeout: dur,
                         total_deadline: Some(deadline),
-                        return_to: Some((Rc::clone(pool), peer)),
+                        return_to: Some((Arc::clone(pool), peer)),
                         websocket: ClientFrames::new(),
                     };
                     let conn_cap = ConnectionCap::Real(RefCell::new(real_conn));
@@ -2988,6 +3105,17 @@ impl AsyncNetConnect {
         addrs: Vec<SocketAddr>,
         on_done: Box<dyn FnOnce(AsyncNetConnectOutput) + Send + 'static>,
     ) {
+        let root_store = if self.secure {
+            match load_root_store() {
+                Ok(store) => Some(store),
+                Err(err) => {
+                    on_done(self.into_err_output(err));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let guard = match NetConnGuard::acquire(&self.open_connections) {
             Ok(guard) => guard,
             Err(err) => {
@@ -2998,6 +3126,7 @@ impl AsyncNetConnect {
         control.submit(Box::new(NetConnectOp {
             host: self.host,
             secure: self.secure,
+            root_store,
             started: self.started,
             idle_timeout: self.idle_timeout,
             deadline: self.deadline,
@@ -3114,6 +3243,7 @@ enum NetConnectPhase {
 struct NetConnectOp {
     host: String,
     secure: bool,
+    root_store: Option<Arc<RootCertStore>>,
     started: Instant,
     idle_timeout: Duration,
     deadline: Instant,
@@ -3159,13 +3289,12 @@ impl NetConnectOp {
     }
 
     fn enter_tls(&mut self, stream: TcpStream, reg: &mut OpReg<'_>) -> Result<(), NetErr> {
-        let root_store = match load_root_store() {
-            Ok(store) => store,
-            Err(err) => {
-                reg.will_close_fd(stream.as_raw_fd());
-                drop(stream);
-                return Err(err);
-            }
+        let Some(root_store) = self.root_store.take() else {
+            reg.will_close_fd(stream.as_raw_fd());
+            drop(stream);
+            return Err(NetErr::Certificate(
+                "could not load root certificates".to_string(),
+            ));
         };
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = match ClientConfig::builder_with_provider(provider)
@@ -3187,7 +3316,7 @@ impl NetConnectOp {
             }
         };
         let is_ip = matches!(server_name, ServerName::IpAddress(_));
-        let conn = match ClientConnection::new(Arc::new(config), server_name) {
+        let mut conn = match ClientConnection::new(Arc::new(config), server_name) {
             Ok(c) => c,
             Err(e) => {
                 reg.will_close_fd(stream.as_raw_fd());
@@ -3195,6 +3324,7 @@ impl NetConnectOp {
                 return Err(NetErr::Broken(e.to_string()));
             }
         };
+        conn.set_buffer_limit(Some(OUTBOUND_TLS_BUF_LIMIT));
         self.phase = NetConnectPhase::Tls {
             tls: Box::new(RealTls { stream, conn }),
             is_ip,
@@ -3460,7 +3590,12 @@ pub(crate) fn prepare_async_connect(
     cancel: std::sync::Arc<AtomicBool>,
 ) -> Result<Option<AsyncNetConnect>, HostError> {
     let net = crate::downcast_cap::<NetworkCap>(&args[0], "Network capability");
-    let NetworkCap::Real { allowed, pool } = net else {
+    let NetworkCap::Real {
+        allowed,
+        pool,
+        registry,
+    } = net
+    else {
         return Ok(None);
     };
     let host_str = args[1].as_text();
@@ -3481,11 +3616,15 @@ pub(crate) fn prepare_async_connect(
         port: port_u16,
         secure,
     };
-    if pool.borrow_mut().has_reusable(&peer) {
+    if pool
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .has_reusable(&peer)
+    {
         return Ok(None);
     }
     if u64::from(open_connections.get()) >= MO_LIMIT_OPEN_CONNECTIONS {
-        pool.borrow_mut().idle.pop_front();
+        let _ = registry.evict_one_for_pressure(pool);
     }
     if u64::from(open_connections.get()) >= MO_LIMIT_OPEN_CONNECTIONS {
         return Ok(None);
@@ -3523,7 +3662,7 @@ pub(crate) fn finish_async_connect(
                 if let NetworkCap::Real { pool, .. } =
                     crate::downcast_cap::<NetworkCap>(v, "Network capability")
                 {
-                    Some((Rc::clone(pool), out.peer))
+                    Some((Arc::clone(pool), out.peer))
                 } else {
                     None
                 }
@@ -3841,6 +3980,7 @@ impl AsyncConnRecv {
         Box::new(NetRecvOp {
             socket: Some(self.socket),
             most: self.most,
+            buf: Vec::new(),
             deadline: self.deadline,
             cancel: self.cancel,
             result: None,
@@ -3853,6 +3993,7 @@ impl AsyncConnRecv {
 struct NetRecvOp {
     socket: Option<SocketLease>,
     most: usize,
+    buf: Vec<u8>,
     deadline: Instant,
     cancel: Arc<AtomicBool>,
     result: Option<Result<Vec<u8>, NetErr>>,
@@ -3877,33 +4018,18 @@ impl ReactorOp for NetRecvOp {
             return StepStatus::Done;
         };
         let fd = transport_raw_fd(&socket.transport);
-        let mut stack_buf = [0u8; 16384];
-        let mut heap_buf = if self.most > stack_buf.len() {
-            vec![0u8; self.most]
-        } else {
-            Vec::new()
-        };
-        let dst: &mut [u8] = if self.most > stack_buf.len() {
-            &mut heap_buf
-        } else {
-            &mut stack_buf[..self.most]
-        };
-
-        let finish_bytes =
-            |n: usize, stack_buf: &[u8; 16384], mut heap_buf: Vec<u8>, most: usize| {
-                if most > stack_buf.len() {
-                    heap_buf.truncate(n);
-                    heap_buf
-                } else {
-                    stack_buf[..n].to_vec()
-                }
-            };
+        let step_cap = self.most.min(NET_RECV_STEP_MAX_BYTES);
+        if self.buf.len() != step_cap {
+            self.buf.resize(step_cap, 0);
+        }
+        let dst: &mut [u8] = &mut self.buf[..step_cap];
 
         match &mut socket.transport {
             RealTransport::Plain(stream) => loop {
                 match stream.read(dst) {
                     Ok(n) => {
-                        self.result = Some(Ok(finish_bytes(n, &stack_buf, heap_buf, self.most)));
+                        self.buf.truncate(n);
+                        self.result = Some(Ok(std::mem::take(&mut self.buf)));
                         return StepStatus::Done;
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -3928,7 +4054,8 @@ impl ReactorOp for NetRecvOp {
             RealTransport::Unix(stream) => loop {
                 match stream.read(dst) {
                     Ok(n) => {
-                        self.result = Some(Ok(finish_bytes(n, &stack_buf, heap_buf, self.most)));
+                        self.buf.truncate(n);
+                        self.result = Some(Ok(std::mem::take(&mut self.buf)));
                         return StepStatus::Done;
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -3953,8 +4080,8 @@ impl ReactorOp for NetRecvOp {
                 for _ in 0..NET_TLS_STEP_BUDGET {
                     match tls.conn.reader().read(dst) {
                         Ok(n) => {
-                            self.result =
-                                Some(Ok(finish_bytes(n, &stack_buf, heap_buf, self.most)));
+                            self.buf.truncate(n);
+                            self.result = Some(Ok(std::mem::take(&mut self.buf)));
                             return StepStatus::Done;
                         }
                         Err(e) if e.kind() == ErrorKind::WouldBlock => {}
@@ -4017,8 +4144,8 @@ impl ReactorOp for NetRecvOp {
                             }
                             match tls.conn.reader().read(dst) {
                                 Ok(n) => {
-                                    self.result =
-                                        Some(Ok(finish_bytes(n, &stack_buf, heap_buf, self.most)));
+                                    self.buf.truncate(n);
+                                    self.result = Some(Ok(std::mem::take(&mut self.buf)));
                                 }
                                 Err(e)
                                     if matches!(
@@ -4768,9 +4895,64 @@ mod tests {
                 NetworkCap::Real {
                     pool: p2,
                     allowed: Some(rules),
+                    ..
                 },
-            ) if !Rc::ptr_eq(p1, p2) && rules.len() == 1 && rules[0].host == "example.com"
+            ) if !Arc::ptr_eq(p1, p2) && rules.len() == 1 && rules[0].host == "example.com"
         );
         assert!(isolated, "narrowed Network must isolate connection pool");
+    }
+
+    #[test]
+    fn cross_pool_eviction_prevents_sibling_starvation_while_keeping_pools_isolated() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let accept_t = std::thread::spawn(move || listener.accept().expect("accept").0);
+        let client = TcpStream::connect(addr).expect("connect");
+        let _server_side = accept_t.join().expect("join");
+
+        let open_conns = Arc::new(crate::HandleCounter::new(0));
+        let res = crate::HandleReservation::acquire(
+            &open_conns,
+            MO_LIMIT_OPEN_CONNECTIONS,
+            "too many connections",
+        )
+        .expect("reserve");
+        assert_eq!(open_conns.get(), 1);
+
+        let registry = Arc::new(ConnectionPoolRegistry::default());
+        let pool_a = registry.new_pool();
+        let pool_b = registry.new_pool();
+        let peer = Peer {
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            secure: false,
+        };
+        pool_a
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .idle
+            .push_back((
+                peer.clone(),
+                Instant::now(),
+                SocketLease {
+                    transport: RealTransport::Plain(client),
+                    open_connections: res.retain(),
+                },
+            ));
+
+        assert!(
+            pool_b
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(&peer)
+                .is_none(),
+            "sibling pool must never check out another pool's connection"
+        );
+        assert!(registry.evict_one_for_pressure(&pool_b));
+        assert_eq!(
+            open_conns.get(),
+            0,
+            "evicting idle sibling connection must release open_connections slot"
+        );
     }
 }

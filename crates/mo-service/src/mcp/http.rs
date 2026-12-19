@@ -69,6 +69,7 @@ pub struct Access {
     pub bearer: Option<Span>,
     pub session: Option<Span>,
     pub stream: bool,
+    pub delete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -826,7 +827,8 @@ pub fn inspect_request(
     }
     let method_slice = head.method.slice(bytes);
     let stream = method_slice == b"GET";
-    if !stream && method_slice != b"POST" {
+    let delete = method_slice == b"DELETE";
+    if !stream && !delete && method_slice != b"POST" {
         return Err(405);
     }
     let sessions = header_values(bytes, head, b"mcp-session-id");
@@ -837,6 +839,7 @@ pub fn inspect_request(
         bearer: bearer_span(bytes, head),
         session: sessions.first().copied(),
         stream,
+        delete,
     })
 }
 
@@ -1166,6 +1169,7 @@ pub fn http_head(status: i32, body_bytes: usize) -> String {
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -1195,7 +1199,7 @@ pub fn http_head(status: i32, body_bytes: usize) -> String {
     if status == 401 {
         headers.push_str("WWW-Authenticate: Bearer\r\n");
     } else if status == 405 {
-        headers.push_str("Allow: GET, POST\r\n");
+        headers.push_str("Allow: GET, POST, DELETE\r\n");
     }
     headers.push_str("\r\n");
     headers

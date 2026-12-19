@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mo_base::{
     DiagBag, DisplayMetrics, RenderFormat, SourceMap, TerminalEncoding, render_diagnostic_default,
@@ -13,8 +14,10 @@ use mo_base::{
 use mo_bytecode::{BytecodeFile, FunctionKind, load as load_bytecode};
 use mo_def::Capability;
 use mo_def::limits::{
-    MO_LIMIT_MCP_BODY_BYTES, MO_LIMIT_MCP_ENVELOPE_NODES, MO_LIMIT_MCP_HEADER_BYTES,
-    MO_LIMIT_UPGRADE_DRAIN_MS, MO_LIMIT_UPGRADE_RESTART_HEAP, MO_LIMIT_UPGRADE_RESTART_WORK,
+    MO_LIMIT_MCP_BODY_BYTES, MO_LIMIT_MCP_BODY_US, MO_LIMIT_MCP_ENVELOPE_NODES,
+    MO_LIMIT_MCP_HEADER_BYTES, MO_LIMIT_MCP_HEADER_US, MO_LIMIT_MCP_RESPONSE_BYTES,
+    MO_LIMIT_MCP_WRITE_US, MO_LIMIT_UPGRADE_DRAIN_MS, MO_LIMIT_UPGRADE_RESTART_HEAP,
+    MO_LIMIT_UPGRADE_RESTART_WORK,
 };
 use mo_host::HostContext;
 use mo_host::http_server::{BindRule, HttpListenerPool};
@@ -910,6 +913,7 @@ fn load_initial_bundle(
 
 struct MultiAdminMux {
     stop: Arc<AtomicBool>,
+    wake_tx: Option<UnixStream>,
     path: PathBuf,
     handle: Option<JoinHandle<()>>,
 }
@@ -917,11 +921,71 @@ struct MultiAdminMux {
 impl Drop for MultiAdminMux {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        drop(self.wake_tx.take());
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+struct TimedAdminStream<'a> {
+    stream: &'a mut UnixStream,
+    deadline: Instant,
+    stop: &'a AtomicBool,
+}
+
+impl Read for TimedAdminStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(ErrorKind::Interrupted, "stopped"));
+        }
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "admin request deadline exceeded",
+            ));
+        }
+        let _ = self.stream.set_read_timeout(Some(remaining));
+        self.stream.read(buf)
+    }
+}
+
+impl Write for TimedAdminStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn copy_bounded_admin_response(
+    src: &mut dyn Read,
+    dst: &mut dyn Write,
+    max_bytes: usize,
+    stop: &AtomicBool,
+) -> std::io::Result<usize> {
+    let mut buf = [0u8; 8192];
+    let mut copied = 0usize;
+    while copied < max_bytes {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let want = (max_bytes - copied).min(buf.len());
+        match src.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                dst.write_all(&buf[..n])?;
+                copied += n;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(copied)
 }
 
 struct ParsedAdminRequest {
@@ -1166,16 +1230,40 @@ fn start_multi_admin_mux(
             return Err(1);
         }
     };
+    let (wake_rx, wake_tx) = match UnixStream::pair() {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = writeln!(
+                errors,
+                "error E1409: mo serve could not open admin wakeup socket: {err}"
+            );
+            return Err(1);
+        }
+    };
+    let _ = wake_rx.set_nonblocking(true);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
+    let max_resp_bytes = (MO_LIMIT_MCP_RESPONSE_BYTES + MO_LIMIT_MCP_HEADER_BYTES) as usize;
+    let total_read_budget = Duration::from_micros(MO_LIMIT_MCP_HEADER_US + MO_LIMIT_MCP_BODY_US);
+    let write_budget = Duration::from_micros(MO_LIMIT_MCP_WRITE_US);
     let handle = thread::spawn(move || {
+        use rustix::event::{PollFd, PollFlags, poll};
         let mut pinned_upgrade: Option<String> = None;
         while !stop_flag.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((mut client, _)) => {
                     let _ = client.set_nonblocking(false);
-                    let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
-                    let req = match read_admin_http_request(&mut client) {
+                    let _ = client.set_write_timeout(Some(write_budget));
+                    let deadline = Instant::now() + total_read_budget;
+                    let req = {
+                        let mut timed = TimedAdminStream {
+                            stream: &mut client,
+                            deadline,
+                            stop: &stop_flag,
+                        };
+                        read_admin_http_request(&mut timed)
+                    };
+                    let req = match req {
                         Ok(r) => r,
                         Err(0) => continue,
                         Err(status) => {
@@ -1196,12 +1284,21 @@ fn start_multi_admin_mux(
                         continue;
                     };
                     if let Ok(mut backend) = host.forward_admin_http(&req.forward_wire) {
-                        let _ = std::io::copy(&mut backend, &mut client);
+                        let _ = copy_bounded_admin_response(
+                            &mut backend,
+                            &mut client,
+                            max_resp_bytes,
+                            &stop_flag,
+                        );
                         let _ = client.flush();
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    let mut fds = [
+                        PollFd::new(&listener, PollFlags::IN),
+                        PollFd::new(&wake_rx, PollFlags::IN),
+                    ];
+                    let _ = poll(&mut fds, None);
                 }
                 Err(_) => break,
             }
@@ -1209,6 +1306,7 @@ fn start_multi_admin_mux(
     });
     Ok(MultiAdminMux {
         stop,
+        wake_tx: Some(wake_tx),
         path: sock_path.to_path_buf(),
         handle: Some(handle),
     })
@@ -2032,5 +2130,60 @@ end
                 .iter()
                 .any(|(k, v)| k == "MO_ALLOW_HOST" && v == "example.com")
         );
+    }
+
+    #[test]
+    fn admin_mux_enforces_total_deadline_bounded_copy_and_instant_drop() {
+        let (mut client, mut server) = UnixStream::pair().expect("pair");
+        let stop = AtomicBool::new(false);
+        let writer = thread::spawn(move || {
+            let _ = client.write_all(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\n");
+            thread::sleep(Duration::from_millis(120));
+            let _ = client.write_all(b"\r\n");
+        });
+        let mut timed = TimedAdminStream {
+            stream: &mut server,
+            deadline: Instant::now() + Duration::from_millis(40),
+            stop: &stop,
+        };
+        let err = read_admin_http_request(&mut timed).err();
+        assert_eq!(err, Some(408));
+        let _ = writer.join();
+
+        let big_src = vec![b'x'; 20_000];
+        let mut cursor = std::io::Cursor::new(big_src);
+        let mut out = Vec::new();
+        let copied = copy_bounded_admin_response(&mut cursor, &mut out, 4096, &stop).expect("copy");
+        assert_eq!(copied, 4096);
+        assert_eq!(out.len(), 4096);
+
+        let stopped = AtomicBool::new(true);
+        let mut cursor2 = std::io::Cursor::new(vec![b'y'; 1024]);
+        let mut out2 = Vec::new();
+        let copied2 =
+            copy_bounded_admin_response(&mut cursor2, &mut out2, 1024, &stopped).expect("stop");
+        assert_eq!(copied2, 0);
+
+        let dir = std::env::temp_dir().join(format!("mo-mux-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sock_path = dir.join("admin.sock");
+        let s = setup_two_actor_coordinator("mux-drop", mo_vm::Engine::Vm);
+        let mut err_buf = Vec::new();
+        let mux = start_multi_admin_mux(&sock_path, Arc::clone(&s.coord), &mut err_buf)
+            .expect("start mux");
+        let drop_start = Instant::now();
+        drop(mux);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(250),
+            "MultiAdminMux drop should wake poll immediately: {:?}",
+            drop_start.elapsed()
+        );
+        drop(s.upgrade_rx);
+        for host in s.coord.actor_hosts() {
+            host.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&s.dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

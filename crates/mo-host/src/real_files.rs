@@ -944,7 +944,33 @@ pub(crate) fn resolve_folder_root(
     Ok(fd)
 }
 
-fn flock_fd(fd: BorrowedFd<'_>, op: FlockOperation) -> Result<(), FileProblem> {
+fn flock_fd(
+    fd: BorrowedFd<'_>,
+    op: FlockOperation,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), FileProblem> {
+    let nonblocking_op = match op {
+        FlockOperation::LockShared => Some(FlockOperation::NonBlockingLockShared),
+        FlockOperation::LockExclusive => Some(FlockOperation::NonBlockingLockExclusive),
+        _ => None,
+    };
+    if let (Some(nb_op), Some(flag)) = (nonblocking_op, cancel) {
+        let mut sleep_ms = 1u64;
+        loop {
+            if flag.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(FileProblem::failed("file lock cancelled"));
+            }
+            match flock(fd, nb_op) {
+                Ok(()) => return Ok(()),
+                Err(Errno::INTR) => continue,
+                Err(Errno::WOULDBLOCK) => {
+                    std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                    sleep_ms = (sleep_ms * 2).min(10);
+                }
+                Err(e) => return Err(errno_to_problem(e)),
+            }
+        }
+    }
     loop {
         match flock(fd, op) {
             Ok(()) => return Ok(()),
@@ -1207,6 +1233,16 @@ fn real_listing(
             }
             if need_grow {
                 let new_len = buf.len().saturating_mul(2);
+                if new_len > mo_def::limits::MO_LIMIT_FILE_IO_BYTES as usize {
+                    return make_file_error(
+                        heap,
+                        types,
+                        result_ty,
+                        path_val,
+                        FileProblem::failed("directory entry exceeds buffer limit"),
+                    );
+                }
+                scratch.charge(new_len - buf.len())?;
                 buf.resize_with(new_len, MaybeUninit::uninit);
                 continue 'read;
             }
@@ -1345,6 +1381,11 @@ fn narrow_real_folder(
         String::new()
     };
 
+    let reservation = crate::HandleReservation::acquire(
+        open_folders,
+        mo_def::limits::MO_LIMIT_OPEN_FOLDERS,
+        "too many folders open at once",
+    )?;
     let new_folder = RealFolder {
         inner: RefCell::new(RealFolderInner {
             fd,
@@ -1358,12 +1399,8 @@ fn narrow_real_folder(
             },
             prefix,
         }),
-        open_folders: std::sync::Arc::clone(open_folders),
+        open_folders: reservation.retain(),
     };
-    open_folders.reserve(
-        mo_def::limits::MO_LIMIT_OPEN_FOLDERS,
-        "too many folders open at once",
-    )?;
 
     #[expect(
         clippy::expect_used,
@@ -1506,16 +1543,17 @@ fn real_write_bytes_or_open(
 
     let ok_tag = find_case_tag(types, result_ty, "Ok");
     let file_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
+    let reservation = crate::HandleReservation::acquire(
+        open_files,
+        mo_def::limits::MO_LIMIT_OPEN_FILES,
+        "too many files open at once",
+    )?;
     let handle = crate::OpenFileCap::Real(RealOpenFile {
         fd: file_fd,
         path: args[1].clone(),
         read_only: false,
-        open_files: std::sync::Arc::clone(open_files),
+        open_files: reservation.retain(),
     });
-    open_files.reserve(
-        mo_def::limits::MO_LIMIT_OPEN_FILES,
-        "too many files open at once",
-    )?;
     let cap_val = heap.alloc_capability(Capability::File, file_ty, Rc::new(handle))?;
     make_file_ok(heap, types, result_ty, cap_val)
 }
@@ -1794,24 +1832,19 @@ pub(crate) fn call_real_folder(
     match mode {
         PathMode::Read => {
             if op == HostOpId::ReadfilesOpen {
-                if u64::from(open_files.get()) >= MO_LIMIT_OPEN_FILES {
-                    return Err(HostError::Bug {
-                        reason: "too many files open at once",
-                        detail: None,
-                    });
-                }
+                let reservation = crate::HandleReservation::acquire(
+                    open_files,
+                    mo_def::limits::MO_LIMIT_OPEN_FILES,
+                    "too many files open at once",
+                )?;
                 let ok_tag = find_case_tag(types, result_ty, "Ok");
                 let file_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
                 let handle = crate::OpenFileCap::Real(RealOpenFile {
                     fd: resolved.fd,
                     path: args[1].clone(),
                     read_only: true,
-                    open_files: std::sync::Arc::clone(open_files),
+                    open_files: reservation.retain(),
                 });
-                open_files.reserve(
-                    mo_def::limits::MO_LIMIT_OPEN_FILES,
-                    "too many files open at once",
-                )?;
                 let cap_val = heap.alloc_capability(Capability::File, file_ty, Rc::new(handle))?;
                 make_file_ok(heap, types, result_ty, cap_val)
             } else {
@@ -1906,12 +1939,15 @@ pub(crate) fn call_real_file(
     op: HostOpId,
     result_ty: u32,
     args: &[Value],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Value, HostError> {
     match op {
-        HostOpId::FilesLockShared => match flock_fd(file.fd.as_fd(), FlockOperation::LockShared) {
-            Ok(()) => make_file_ok(heap, types, result_ty, Value::Unit),
-            Err(p) => make_file_error(heap, types, result_ty, &file.path, p),
-        },
+        HostOpId::FilesLockShared => {
+            match flock_fd(file.fd.as_fd(), FlockOperation::LockShared, cancel) {
+                Ok(()) => make_file_ok(heap, types, result_ty, Value::Unit),
+                Err(p) => make_file_error(heap, types, result_ty, &file.path, p),
+            }
+        }
         HostOpId::FilesLockExclusive => {
             if file.read_only {
                 return make_file_error(
@@ -1922,12 +1958,12 @@ pub(crate) fn call_real_file(
                     FileProblem::not_allowed(false),
                 );
             }
-            match flock_fd(file.fd.as_fd(), FlockOperation::LockExclusive) {
+            match flock_fd(file.fd.as_fd(), FlockOperation::LockExclusive, cancel) {
                 Ok(()) => make_file_ok(heap, types, result_ty, Value::Unit),
                 Err(p) => make_file_error(heap, types, result_ty, &file.path, p),
             }
         }
-        HostOpId::FilesUnlock => match flock_fd(file.fd.as_fd(), FlockOperation::Unlock) {
+        HostOpId::FilesUnlock => match flock_fd(file.fd.as_fd(), FlockOperation::Unlock, None) {
             Ok(()) => make_file_ok(heap, types, result_ty, Value::Unit),
             Err(p) => make_file_error(heap, types, result_ty, &file.path, p),
         },
@@ -2540,5 +2576,55 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn flock_fd_aborts_promptly_when_cancelled() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("mo-flock-cancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("lockfile");
+        fs::write(&path, b"x").expect("write");
+
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open holder");
+        flock_fd(holder.as_fd(), FlockOperation::LockExclusive, None).expect("acquire holder lock");
+
+        let waiter = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open waiter");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            cancel_bg.store(true, Ordering::Release);
+        });
+
+        let start = Instant::now();
+        let res = flock_fd(
+            waiter.as_fd(),
+            FlockOperation::LockExclusive,
+            Some(cancel.as_ref()),
+        );
+        let elapsed = start.elapsed();
+        let _ = trigger.join();
+
+        assert!(res.is_err(), "expected flock_fd to abort on cancel");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "flock_fd cancellation took too long: {elapsed:?}"
+        );
+        drop(holder);
+        drop(waiter);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

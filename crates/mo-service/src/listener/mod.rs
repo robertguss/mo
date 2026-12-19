@@ -153,10 +153,14 @@ pub struct ListenerInjectHandle {
 
 #[cfg(unix)]
 impl ListenerInjectHandle {
-    pub fn inject(&self, stream: UnixStream) {
+    pub fn inject(&self, stream: UnixStream) -> Result<(), ListenerStatus> {
         let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.len() >= MO_LIMIT_MCP_CONNECTIONS as usize {
+            return Err(ListenerStatus::Full);
+        }
         guard.push_back(stream);
         let _ = (&*self.wake_tx).write(b"w");
+        Ok(())
     }
 
     pub fn wake(&self) {
@@ -677,4 +681,22 @@ pub fn wait_pair(
         events: admin_conn_idx.into_iter().map(decode_revents).collect(),
     });
     Ok((primary_ready, admin_ready))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listener_inject_handle_enforces_connection_cap() {
+        let (_listener, handle) = Listener::open_headless_with_wake(true).expect("headless");
+        let mut client_ends = Vec::new();
+        for _ in 0..MO_LIMIT_MCP_CONNECTIONS {
+            let (srv, cli) = UnixStream::pair().expect("pair");
+            handle.inject(srv).expect("inject within cap");
+            client_ends.push(cli);
+        }
+        let (extra_srv, _extra_cli) = UnixStream::pair().expect("extra pair");
+        assert_eq!(handle.inject(extra_srv), Err(ListenerStatus::Full));
+    }
 }

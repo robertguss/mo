@@ -11,10 +11,12 @@ pub const PONG: u8 = 0xA;
 
 const ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub const MAX_MESSAGE: usize = MO_LIMIT_HTTP_SERVER_WS_MESSAGE_BYTES as usize;
+pub const MAX_WS_FRAGMENTS: usize = 1024;
+pub const MAX_WS_BUF_BYTES: usize = 2 * MAX_MESSAGE + 14;
 
 #[derive(Default)]
 pub struct WebSocketFramer {
-    partial: Option<(u8, Vec<u8>)>,
+    partial: Option<(u8, Vec<u8>, usize)>,
     client: bool,
 }
 
@@ -116,7 +118,14 @@ pub fn close_frame_with_reason(code: u16, reason: &str) -> Vec<u8> {
     frame(CLOSE, &payload)
 }
 
-fn take_frame(buf: &mut Vec<u8>, client: bool) -> Result<Option<(bool, u8, Vec<u8>)>, u16> {
+struct TakenFrame {
+    consumed: usize,
+    fin: bool,
+    opcode: u8,
+    payload: Vec<u8>,
+}
+
+fn take_frame(buf: &[u8], client: bool) -> Result<Option<TakenFrame>, u16> {
     let [first, second, ..] = buf[..] else {
         return Ok(None);
     };
@@ -163,8 +172,12 @@ fn take_frame(buf: &mut Vec<u8>, client: bool) -> Result<Option<(bool, u8, Vec<u
     } else {
         buf[start..end].to_vec()
     };
-    buf.drain(..end);
-    Ok(Some((fin, opcode, payload)))
+    Ok(Some(TakenFrame {
+        consumed: end,
+        fin,
+        opcode,
+        payload,
+    }))
 }
 
 impl WebSocketFramer {
@@ -176,41 +189,66 @@ impl WebSocketFramer {
     }
 
     pub fn step(&mut self, buf: &mut Vec<u8>) -> Option<Step> {
-        let (fin, opcode, payload) = match take_frame(buf, self.client) {
+        let (consumed, step) = self.step_slice(buf)?;
+        if consumed > 0 {
+            buf.drain(..consumed);
+        }
+        Some(step)
+    }
+
+    pub fn step_slice(&mut self, buf: &[u8]) -> Option<(usize, Step)> {
+        let TakenFrame {
+            consumed,
+            fin,
+            opcode,
+            payload,
+        } = match take_frame(buf, self.client) {
             Ok(Some(frame)) => frame,
             Ok(None) => return None,
             Err(code) => {
-                return Some(Step::Close {
-                    reply_code: code,
-                    hook_code: code,
-                    reason: String::new(),
-                    protocol_error: true,
-                });
+                return Some((
+                    0,
+                    Step::Close {
+                        reply_code: code,
+                        hook_code: code,
+                        reason: String::new(),
+                        protocol_error: true,
+                    },
+                ));
             }
         };
-        Some(match opcode {
+        let step = match opcode {
             TEXT | BINARY | CONTINUATION => {
-                let (orig_opcode, message) = match (opcode, self.partial.take()) {
-                    (TEXT | BINARY, None) => (opcode, payload),
-                    (CONTINUATION, Some((orig, mut so_far))) => {
-                        if payload.len() > MAX_MESSAGE - so_far.len() {
-                            return Some(Step::Close {
-                                reply_code: 1009,
-                                hook_code: 1009,
-                                reason: String::new(),
-                                protocol_error: true,
-                            });
+                let (orig_opcode, message, fragments) = match (opcode, self.partial.take()) {
+                    (TEXT | BINARY, None) => (opcode, payload, 1usize),
+                    (CONTINUATION, Some((orig, mut so_far, count))) => {
+                        let next_count = count.saturating_add(1);
+                        if next_count > MAX_WS_FRAGMENTS
+                            || payload.len() > MAX_MESSAGE - so_far.len()
+                        {
+                            return Some((
+                                consumed,
+                                Step::Close {
+                                    reply_code: 1009,
+                                    hook_code: 1009,
+                                    reason: String::new(),
+                                    protocol_error: true,
+                                },
+                            ));
                         }
                         so_far.extend_from_slice(&payload);
-                        (orig, so_far)
+                        (orig, so_far, next_count)
                     }
                     _ => {
-                        return Some(Step::Close {
-                            reply_code: 1002,
-                            hook_code: 1002,
-                            reason: String::new(),
-                            protocol_error: true,
-                        });
+                        return Some((
+                            consumed,
+                            Step::Close {
+                                reply_code: 1002,
+                                hook_code: 1002,
+                                reason: String::new(),
+                                protocol_error: true,
+                            },
+                        ));
                     }
                 };
                 if message.len() > MAX_MESSAGE {
@@ -221,7 +259,7 @@ impl WebSocketFramer {
                         protocol_error: true,
                     }
                 } else if !fin {
-                    self.partial = Some((orig_opcode, message));
+                    self.partial = Some((orig_opcode, message, fragments));
                     Step::Nothing
                 } else if orig_opcode == TEXT && std::str::from_utf8(&message).is_err() {
                     Step::Close {
@@ -252,7 +290,8 @@ impl WebSocketFramer {
                 reason: String::new(),
                 protocol_error: true,
             },
-        })
+        };
+        Some((consumed, step))
     }
 }
 
@@ -483,5 +522,41 @@ mod tests {
                 is_binary: true
             }) if payload == vec![0xFF, 0xFE]
         ));
+    }
+
+    #[test]
+    fn continuation_fragment_flood_exceeding_cap_closes_with_1009() {
+        let mut ok_wire = masked(0x01, b"a");
+        for _ in 1..(MAX_WS_FRAGMENTS - 1) {
+            ok_wire.extend(masked(0x00, b""));
+        }
+        ok_wire.extend(masked(0x80, b"b"));
+        let mut framer = WebSocketFramer::default();
+        let mut final_msg = None;
+        while let Some(step) = framer.step(&mut ok_wire) {
+            if let Step::Message { payload, .. } = step {
+                final_msg = Some(payload);
+            }
+        }
+        assert_eq!(final_msg.as_deref(), Some(&b"ab"[..]));
+
+        let mut flood_wire = masked(0x01, b"");
+        for _ in 0..MAX_WS_FRAGMENTS {
+            flood_wire.extend(masked(0x00, b""));
+        }
+        let mut flood_framer = WebSocketFramer::default();
+        let mut closed = None;
+        while let Some(step) = flood_framer.step(&mut flood_wire) {
+            if let Step::Close {
+                reply_code,
+                protocol_error,
+                ..
+            } = step
+            {
+                closed = Some((reply_code, protocol_error));
+                break;
+            }
+        }
+        assert_eq!(closed, Some((1009, true)));
     }
 }
