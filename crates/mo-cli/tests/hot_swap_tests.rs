@@ -1935,8 +1935,12 @@ struct App
   pool: JobPool.JobPool(JobReq)
 end
 
-fn sup_worker_loop(inbox: Mailbox(Unit), audit: Audit) : Unit
+fn sup_worker_loop(inbox: Mailbox(Unit), audit: Audit, ready: Pid(Unit)) : Unit
   case inbox.trap_exits(true)
+    Ok(_): Unit
+    Error(_): Unit
+  end
+  case ready.send(Unit)
     Ok(_): Unit
     Error(_): Unit
   end
@@ -1979,7 +1983,13 @@ fn main(http: HttpServer, procs: Processes, clock: Clock, env: Env, audit: Audit
         Supervisor.Permanent,
         2.seconds,
         fn(p, a)
-          pid = try Process.spawn[Unit](p, fn(mb) sup_worker_loop(mb, a) end)
+          (ready_pid, ready_mb) = try Processes.open_mailbox[Unit](p, 1)
+          pid = try Process.spawn[Unit](p, fn(mb) sup_worker_loop(mb, a, ready_pid) end)
+          case ready_mb.receive(5.seconds)
+            Ok(_): Unit
+            Error(_): Unit
+          end
+          ready_mb.close
           Ok(pid.id)
         end
       )
