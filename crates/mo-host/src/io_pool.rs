@@ -5,7 +5,9 @@ use std::thread;
 
 use mo_bytecode::types::TypeTable;
 use mo_def::HostOpId;
-use mo_def::limits::{MO_LIMIT_PROCESS_IO_WORKERS, MO_LIMIT_SAVED_BYTES};
+use mo_def::limits::{
+    MO_LIMIT_PROCESS_IO_WORKERS, MO_LIMIT_PROCESS_MAX_CHILDREN, MO_LIMIT_SAVED_BYTES,
+};
 use mo_heap::saved::{SavedError, decode_message, encode_message_charged};
 use mo_heap::{ChargedBytes, Heap, HeapBudget, Value};
 
@@ -28,7 +30,7 @@ impl Drop for InFlightGuard<'_> {
 }
 
 struct PoolInner {
-    sender: Option<mpsc::Sender<Job>>,
+    sender: Option<mpsc::SyncSender<Job>>,
     rx: Arc<Mutex<mpsc::Receiver<Job>>>,
     workers: Vec<thread::JoinHandle<()>>,
     max_workers: usize,
@@ -82,7 +84,7 @@ impl PoolInner {
             }
         });
         if let Some(tx) = &self.sender
-            && tx.send(wrapped).is_ok()
+            && tx.try_send(wrapped).is_ok()
         {
             return Ok(());
         }
@@ -116,7 +118,7 @@ impl IoPool {
     #[must_use]
     pub fn new(max_workers: usize) -> Self {
         let cap = max_workers.clamp(1, MO_LIMIT_PROCESS_IO_WORKERS as usize);
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::sync_channel::<Job>(MO_LIMIT_PROCESS_MAX_CHILDREN as usize);
         Self {
             inner: Arc::new(Mutex::new(PoolInner {
                 sender: Some(tx),
@@ -210,13 +212,33 @@ impl IoPool {
                             return Ok(());
                         }
                         let control = reactor.control();
+                        let on_done_slot = Arc::new(Mutex::new(Some(on_done)));
+                        let on_done_inner = Arc::clone(&on_done_slot);
                         let dns_job = move || {
-                            req.resolve_dns_and_submit(
-                                &control,
-                                Box::new(move |out| {
-                                    on_done(BlockingIoDone(BlockingIoDoneInner::NetConnect(out)));
-                                }),
-                            );
+                            let ran = catch_unwind(AssertUnwindSafe(move || {
+                                req.resolve_dns_and_submit(
+                                    &control,
+                                    Box::new(move |out| {
+                                        if let Some(cb) = on_done_inner
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .take()
+                                        {
+                                            cb(BlockingIoDone(BlockingIoDoneInner::NetConnect(
+                                                out,
+                                            )));
+                                        }
+                                    }),
+                                );
+                            }));
+                            if ran.is_err()
+                                && let Some(cb) = on_done_slot
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .take()
+                            {
+                                cb(BlockingIoDone(BlockingIoDoneInner::Panicked));
+                            }
                         };
                         if let Err(fallback) = self.submit(dns_job) {
                             return Err(Box::new(fallback));
@@ -421,6 +443,21 @@ fn run_pure_host_io(
     let mut returned_loan = None;
     let serialize_db_close = matches!(&pure.cap, WorkerCapSource::Database { .. });
     let mut cap_holder: Option<Value> = None;
+
+    if pure.cancel.load(Ordering::Acquire) {
+        let returned = match pure.cap {
+            WorkerCapSource::Database { loan, .. } => Some(ReturnedLoan::Database(loan)),
+            #[cfg(unix)]
+            WorkerCapSource::Process { loan, .. } => Some(ReturnedLoan::Process(loan)),
+            WorkerCapSource::Forked(_) => None,
+        };
+        return (
+            returned,
+            Err(HostError::Internal {
+                reason: "blocking host operation cancelled",
+            }),
+        );
+    }
 
     let result = (|| -> Result<PureIoPayload, HostError> {
         let mut worker_host = pure.host.start(Arc::clone(&pure.cancel))?;

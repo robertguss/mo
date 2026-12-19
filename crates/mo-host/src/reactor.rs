@@ -219,6 +219,7 @@ enum ReactorCmd {
     DeregisterListener {
         listener_id: u64,
         ack: Arc<(Mutex<bool>, Condvar)>,
+        keepalive: Option<Arc<dyn std::any::Any + Send + Sync>>,
     },
     Shutdown,
 }
@@ -265,7 +266,11 @@ impl ReactorControl {
         }
     }
 
-    pub(crate) fn deregister_listener_sync(&self, listener_id: u64) {
+    pub(crate) fn deregister_listener_sync(
+        &self,
+        listener_id: u64,
+        keepalive: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) {
         let ack = {
             let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             if q.stopped {
@@ -287,6 +292,7 @@ impl ReactorControl {
             q.cmds.push_back(ReactorCmd::DeregisterListener {
                 listener_id,
                 ack: Arc::clone(&ack),
+                keepalive,
             });
             ack
         };
@@ -627,8 +633,13 @@ fn run_reactor_loop(mut poll: Poll, control: Arc<ReactorControl>) {
                     );
                     state.enqueue_now(op_id);
                 }
-                ReactorCmd::DeregisterListener { listener_id, ack } => {
+                ReactorCmd::DeregisterListener {
+                    listener_id,
+                    ack,
+                    keepalive,
+                } => {
                     state.cancel_listener_ops(poll.registry(), listener_id);
+                    drop(keepalive);
                     signal_ack(&ack);
                 }
                 ReactorCmd::Shutdown => {
@@ -966,7 +977,7 @@ mod tests {
         drop(client);
 
         let control = reactor.control();
-        control.deregister_listener_sync(42);
+        control.deregister_listener_sync(42, None);
         drop(reactor);
     }
 

@@ -16,8 +16,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 
 ## Current Position
 
-- **Active Phase:** Phase 5 — Pre-1.0 Security, Hardening, Honesty & macOS CI (`5.0` Security & Verifier Stop-Bleed complete; `5.1` Runtime Hardening & Bounded Resources next)
-- **Next Required Action:** Merge PR `#509` (5.0a) and PR 5.0b, then `/plan` **Phase 5.1 — Runtime Hardening & Bounded Resources** before advancing to 5.2, 5.3, and the **Phase 4.3 External Production Bar**.
+- **Active Phase:** Phase 5 — Pre-1.0 Security, Hardening, Honesty & macOS CI (`5.0`–`5.1` complete; `5.2` Honest Formal & Security Claims next)
+- **Next Required Action:** Merge PR `#511` (5.1a) and PR 5.1b, then `/plan` **Phase 5.2 — Honest Formal & Security Claims** before advancing to 5.3 and the **Phase 4.3 External Production Bar**.
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -37,7 +37,7 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 | **Phase 2** | Architectural Subtraction (~25k+ LOC of duplicate/dead layers) | Done (`#495`–`#498`) |
 | **Phase 3** | Honest JIT Tiering, Stdlib Performance & Verification Quality | Done (`#499`–`#502`) |
 | **Phase 4** | Dogfood DX Hardening (`7.2`–`7.3`) & VOPR/Chaos | `4.1`–`4.2` Done (`#503`–`#508`); `4.3` Gated Behind Phase 5 |
-| **Phase 5** | Pre-1.0 Security, Hardening, Honesty & macOS CI | In Progress (`5.0` Done; `5.1`–`5.3` Next) |
+| **Phase 5** | Pre-1.0 Security, Hardening, Honesty & macOS CI | In Progress (`5.0`–`5.1` Done; `5.2`–`5.3` Next) |
 
 ---
 
@@ -297,7 +297,7 @@ Resume the deferred `mo-links` external dogfood ergonomics on the hardened, slim
 Close every audit finding from the Brutal Pre-1.0 Project Audit before opening Phase 4.3 external
 dogfooding or any `1.0` evaluation.
 
-- [x] **5.0 Security & Verifier Stop-Bleed `[GATE]` (`#509` + PR 5.0b)**
+- [x] **5.0 Security & Verifier Stop-Bleed `[GATE]` (`#509`, `#510`)**
   - **Bytecode verifier soundness (`crates/mo-bytecode/src/verify.rs`):** Closed uninitialized-global
     closure init ordering bypass (`verify_program_init` init-reachable closure fixed point +
     `CallClosure`/`TailCallClosure` checks) and `Opcode::MapVal` capability-ceiling bypass (plus
@@ -317,11 +317,29 @@ dogfooding or any `1.0` evaluation.
     reads and `Image::init_bounded`; cleaned SQLite sidecars (`-journal`/`-wal`/`-shm`) on abort;
     hardened `MultiAdminMux` onto `crate::mcp::http`, `parse_json_strict`, `?actor=` support, and
     escaped `rpc_error`; gated `build_generation_env` on `Capability::Env`.
-- [ ] **5.1 Runtime Hardening & Bounded Resources**
-  - Enforce `MO_LIMIT_UPGRADE_RESTART_HEAP` / bounded initialization across all remaining reload paths,
-    cap `HttpServer`/WebSocket/TLS buffers and concurrent connection/task limits under adversarial load,
-    harden `mo-jit` code-cache/memory-provider bounds and crash isolation, and audit all `mo-host` /
-    `mo-service` timeouts and cancellation paths.
+- [x] **5.1 Runtime Hardening & Bounded Resources (`#511` + PR 5.1b)**
+  - **Bounded init, reload, scheduler & JIT isolation (`#511`):** Switched `UpgradeInput::init`,
+    `Image::init_worker` (upgrade generations), `mo query`, `load_revised_service`, `run_replay`, and
+    `compile_trace_image` onto `Image::init_bounded` / `init_bounded_remaining` with active service
+    `Limits` forwarded through reload/stage paths; required explicit generation lookup in
+    `init_child_stack`; pruned dead `Weak<ProcessesCap>` in `CoordState::bound_caps`; enforced
+    symmetric `MO_LIMIT_PROCESS_MAX_MONITORS` on `target.incoming_monitors`; added page-rounded
+    `MemoryBudget` (`crates/mo-jit/src/memory.rs`) + `catch_unwind` isolation + $O(V+E)$ reverse-edge
+    `fast_call_eligible` + early-stop `collect_lazy_batch` in `mo-jit`.
+  - **Host handles, HTTP/WS/TLS, `IoPool`, SQLite & service plane bounds (PR 5.1b):** Fixed
+    `HandleCounter` underflow via `HandleReservation` in `real_files.rs`, capped Linux `RawDir`
+    growth, and made `flock_fd` cancel-aware; fixed `HttpListenerPool` same-gen FD leaks, ordered
+    `SocketReactor::deregister_listener_sync` keepalive drop, eliminated 16 MiB `ParsedRequest.body`
+    clones (`Arc<Vec<u8>>`), capped chunked body sizes/chunk counts/WS fragments (`1024`)/WS read
+    buffers (`pos` cursor, shrink-on-empty, immediate `conn_guard` release on close), and bounded
+    per-turn reactor loops (`READ_STEP_BUDGET = 16`); bounded outbound TLS buffers (`64 KiB`),
+    pre-loaded `root_store` off the reactor thread, reused `NetRecvOp` read buffers, and added
+    cross-pool `ConnectionPoolRegistry` eviction; bounded `IoPool` queue (`sync_channel`) + early
+    cancel + DNS `catch_unwind` and cancel-aware SQLite `progress_handler`/`busy_handler`; bounded
+    `DurableActorHost` call mailbox/memory admission + sync timeout, `ListenerInjectHandle::pending`,
+    MCP `ProtocolServer` (`MO_LIMIT_MCP_STREAMS`, `DELETE /mcp`, idle session eviction, phase
+    deadlines, stalled SSE stream expiry & shutdown), and `MultiAdminMux` (monotonic deadline,
+    bounded response copy, `poll(2)` wakeup).
 - [ ] **5.2 Honest Formal & Security Claims**
   - Reconcile `docs/design/sandbox-properties.md`, `docs/CONSTITUTION.md`, `docs/agent-guide.md`, and
     `README.md` with verified code truth (documenting exact Lean Core vs full-language scope, TLA+

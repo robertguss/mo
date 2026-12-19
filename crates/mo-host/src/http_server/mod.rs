@@ -76,7 +76,7 @@ pub struct ParsedRequest {
     pub path: String,
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: Arc<Vec<u8>>,
     pub peer: String,
 }
 
@@ -643,7 +643,7 @@ pub fn start_fake_open(
     for (k, _) in &mut headers {
         *k = k.to_ascii_lowercase();
     }
-    let body = args[6].as_bytes().to_vec();
+    let body = Arc::new(args[6].as_bytes().to_vec());
     let req = ParsedRequest {
         method,
         path,
@@ -911,7 +911,7 @@ fn build_request_result(
     let path = heap.alloc_text(req.path)?;
     let query = alloc_text_pair_list(heap, types, query_list_ty, req.query)?;
     let headers = alloc_text_pair_list(heap, types, header_list_ty, req.headers)?;
-    let body = heap.alloc_bytes(req.body)?;
+    let body = heap.alloc_bytes(Arc::unwrap_or_clone(req.body))?;
     let peer = heap.alloc_text(req.peer)?;
     let tup = heap.construct(
         types,

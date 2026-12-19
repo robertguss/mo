@@ -9,10 +9,10 @@ use mo_def::limits::{
     MO_LIMIT_MCP_CONNECTIONS, MO_LIMIT_MCP_ENVELOPE_NODES, MO_LIMIT_MCP_HEADER_BYTES,
     MO_LIMIT_MCP_HEADER_US, MO_LIMIT_MCP_PAYLOAD_NODES, MO_LIMIT_MCP_RATE,
     MO_LIMIT_MCP_RESPONSE_BYTES, MO_LIMIT_MCP_SESSION_ID_BYTES, MO_LIMIT_MCP_SESSIONS,
-    MO_LIMIT_MCP_STREAM_BYTES, MO_LIMIT_MCP_VIEW_BYTES, MO_LIMIT_MCP_VIEW_NAME_BYTES,
-    MO_LIMIT_MCP_VIEW_TIMERS, MO_LIMIT_MCP_WRITE_US, MO_LIMIT_SERVICE_FAILURE_WINDOW_US,
-    MO_LIMIT_SERVICE_RESTART_WINDOW_US, MO_LIMIT_UPGRADE_COMMIT_US, MO_LIMIT_UPGRADE_QUIESCE_US,
-    MO_LIMIT_UPGRADE_SLOT_IDLE_US,
+    MO_LIMIT_MCP_STREAM_BYTES, MO_LIMIT_MCP_STREAMS, MO_LIMIT_MCP_VIEW_BYTES,
+    MO_LIMIT_MCP_VIEW_NAME_BYTES, MO_LIMIT_MCP_VIEW_TIMERS, MO_LIMIT_MCP_WRITE_US,
+    MO_LIMIT_SERVICE_FAILURE_WINDOW_US, MO_LIMIT_SERVICE_RESTART_WINDOW_US,
+    MO_LIMIT_UPGRADE_COMMIT_US, MO_LIMIT_UPGRADE_QUIESCE_US, MO_LIMIT_UPGRADE_SLOT_IDLE_US,
 };
 use mo_heap::Heap;
 use mo_heap::saved::{decode_value, encode_value};
@@ -116,6 +116,7 @@ struct SessionSlot {
     admin: bool,
     live: bool,
     stream_conn: Option<usize>,
+    last_active_us: u64,
 }
 
 struct Connection {
@@ -483,21 +484,12 @@ impl ProtocolServer {
         if let Some(ref mut adm) = self.admin_listener {
             adm.stop_accepting();
         }
-        for slot in &mut self.connections {
-            if let Some(c) = slot
-                && c.phase == ConnPhase::Stream
-                && c.stream_queue.is_empty()
+        for idx in 0..self.connections.len() {
+            if self.connections[idx]
+                .as_ref()
+                .is_some_and(|c| c.phase == ConnPhase::Stream)
             {
-                let key = c.key;
-                let is_admin = c.admin;
-                *slot = None;
-                if is_admin {
-                    if let Some(ref mut adm) = self.admin_listener {
-                        adm.close_connection(key);
-                    }
-                } else {
-                    self.listener.close_connection(key);
-                }
+                self.close_conn(idx);
             }
         }
     }
@@ -617,6 +609,9 @@ impl ProtocolServer {
             let Some(c) = slot else {
                 continue;
             };
+            if c.phase != ConnPhase::Stream || !c.stream_queue.is_empty() {
+                wake = wake.min(c.deadline_us);
+            }
             let events = match c.phase {
                 ConnPhase::Headers | ConnPhase::Body | ConnPhase::UpgradeWait => EVENT_READABLE,
                 ConnPhase::Continue | ConnPhase::Write => EVENT_WRITABLE,
@@ -694,9 +689,10 @@ impl ProtocolServer {
 
         let now_us = self.now.monotonic_us;
         for idx in 0..self.connections.len() {
-            let expired = self.connections[idx]
-                .as_ref()
-                .is_some_and(|c| c.phase != ConnPhase::Stream && now_us >= c.deadline_us);
+            let expired = self.connections[idx].as_ref().is_some_and(|c| {
+                (c.phase != ConnPhase::Stream || !c.stream_queue.is_empty())
+                    && now_us >= c.deadline_us
+            });
             if expired {
                 self.close_conn(idx);
             }
@@ -740,9 +736,7 @@ impl ProtocolServer {
                 key,
                 admin,
                 phase: ConnPhase::Headers,
-                deadline_us: self.now.monotonic_us.saturating_add(
-                    MO_LIMIT_MCP_HEADER_US + MO_LIMIT_MCP_BODY_US + MO_LIMIT_MCP_WRITE_US,
-                ),
+                deadline_us: self.now.monotonic_us.saturating_add(MO_LIMIT_MCP_HEADER_US),
                 authenticated: false,
                 input: Vec::new(),
                 body: Vec::new(),
@@ -927,12 +921,23 @@ impl ProtocolServer {
                 self.fail_http(idx, 404);
                 return;
             };
+            self.sessions[sidx].last_active_us = self.now.monotonic_us;
             session_idx = Some(sidx);
         }
 
         if let Some(c) = self.connections[idx].as_mut() {
             c.authenticated = true;
             c.session_idx = session_idx;
+        }
+
+        if access.delete {
+            let Some(sidx) = session_idx else {
+                self.fail_http(idx, 400);
+                return;
+            };
+            self.close_session(sidx);
+            self.start_write(idx, http_response(204, ""));
+            return;
         }
 
         if access.stream {
@@ -967,6 +972,7 @@ impl ProtocolServer {
             };
 
         let already_complete = decoder.is_complete();
+        let now_us = self.now.monotonic_us;
         if let Some(c) = self.connections[idx].as_mut() {
             c.http_version_header = version_opt;
             c.decoder = Some(decoder);
@@ -976,9 +982,11 @@ impl ProtocolServer {
                 c.write_offset = 0;
                 c.leftover = leftover;
                 c.phase = ConnPhase::Continue;
+                c.deadline_us = now_us.saturating_add(MO_LIMIT_MCP_WRITE_US);
                 return;
             }
             c.phase = ConnPhase::Body;
+            c.deadline_us = now_us.saturating_add(MO_LIMIT_MCP_BODY_US);
         }
 
         if !leftover.is_empty() {
@@ -1010,6 +1018,7 @@ impl ProtocolServer {
                         c.output.clear();
                         c.write_offset = 0;
                         c.phase = ConnPhase::Body;
+                        c.deadline_us = self.now.monotonic_us.saturating_add(MO_LIMIT_MCP_BODY_US);
                         let complete = c.decoder.as_ref().is_some_and(BodyDecoder::is_complete);
                         (std::mem::take(&mut c.leftover), complete)
                     };
@@ -2414,7 +2423,11 @@ impl ProtocolServer {
         rpc.push_str(",\"isError\":");
         rpc.push_str(if refused { "true" } else { "false" });
         rpc.push_str("}}");
-        self.start_write(idx, http_response(200, &rpc));
+        if rpc.len() as u64 > MO_LIMIT_MCP_RESPONSE_BYTES {
+            self.send_fallback(idx, "response_limit", "none");
+        } else {
+            self.start_write(idx, http_response(200, &rpc));
+        }
     }
 
     fn send_upgrade_report(
@@ -2450,8 +2463,48 @@ impl ProtocolServer {
         }
     }
 
+    fn close_session(&mut self, sidx: usize) {
+        let stream_conn = if let Some(sess) = self.sessions.get_mut(sidx) {
+            sess.live = false;
+            sess.stream_conn.take()
+        } else {
+            None
+        };
+        if let Some(cidx) = stream_conn {
+            self.close_conn(cidx);
+        }
+    }
+
+    fn evict_oldest_idle_session(&mut self) -> Option<usize> {
+        let mut victim: Option<(usize, u64)> = None;
+        for (sidx, sess) in self.sessions.iter().enumerate() {
+            if !sess.live || sess.stream_conn.is_some() {
+                continue;
+            }
+            let in_use = self
+                .connections
+                .iter()
+                .any(|slot| slot.as_ref().is_some_and(|c| c.session_idx == Some(sidx)));
+            if in_use {
+                continue;
+            }
+            if victim.is_none_or(|(_, best_ts)| sess.last_active_us < best_ts) {
+                victim = Some((sidx, sess.last_active_us));
+            }
+        }
+        if let Some((sidx, _)) = victim {
+            self.sessions[sidx].live = false;
+            Some(sidx)
+        } else {
+            None
+        }
+    }
+
     fn open_session(&mut self, admin: bool) -> Option<String> {
-        if self.sessions.iter().filter(|s| s.live).count() >= MO_LIMIT_MCP_SESSIONS as usize {
+        let live_count = self.sessions.iter().filter(|s| s.live).count();
+        if live_count >= MO_LIMIT_MCP_SESSIONS as usize
+            && self.evict_oldest_idle_session().is_none()
+        {
             return None;
         }
         let mut rnd = [0u8; (MO_LIMIT_MCP_SESSION_ID_BYTES / 2) as usize];
@@ -2462,6 +2515,7 @@ impl ProtocolServer {
             admin,
             live: true,
             stream_conn: None,
+            last_active_us: self.now.monotonic_us,
         };
         if let Some(reusable) = self.sessions.iter_mut().find(|s| !s.live) {
             *reusable = slot;
@@ -2472,25 +2526,52 @@ impl ProtocolServer {
     }
 
     fn open_stream(&mut self, idx: usize, sidx: usize) {
+        let is_admin = self.connections[idx].as_ref().is_some_and(|c| c.admin);
+        let replacing = self
+            .sessions
+            .get(sidx)
+            .and_then(|s| s.stream_conn)
+            .is_some();
+        if !replacing {
+            let live_streams = self
+                .connections
+                .iter()
+                .filter(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|c| c.phase == ConnPhase::Stream && c.admin == is_admin)
+                })
+                .count();
+            if live_streams >= MO_LIMIT_MCP_STREAMS as usize {
+                self.fail_http(idx, 503);
+                return;
+            }
+        }
         if let Some(sess) = self.sessions.get_mut(sidx)
             && let Some(old_idx) = sess.stream_conn.replace(idx)
         {
             self.close_conn(old_idx);
         }
+        let now_us = self.now.monotonic_us;
         if let Some(c) = self.connections[idx].as_mut() {
             c.phase = ConnPhase::Stream;
             c.stream_queue = stream_head().to_vec();
+            c.deadline_us = now_us.saturating_add(MO_LIMIT_MCP_WRITE_US);
         }
     }
 
     fn broadcast_list_changed(&mut self) {
         let event_bytes = list_changed_sse();
+        let now_us = self.now.monotonic_us;
         for slot in &mut self.connections {
             if let Some(c) = slot
                 && c.phase == ConnPhase::Stream
                 && c.stream_queue.len() + event_bytes.len() <= MO_LIMIT_MCP_STREAM_BYTES as usize
             {
+                let was_empty = c.stream_queue.is_empty();
                 c.stream_queue.extend_from_slice(event_bytes);
+                if was_empty {
+                    c.deadline_us = now_us.saturating_add(MO_LIMIT_MCP_WRITE_US);
+                }
             }
         }
     }
@@ -2506,6 +2587,9 @@ impl ProtocolServer {
                     Ok(n) => {
                         if let Some(c) = self.connections[idx].as_mut() {
                             c.stream_queue.drain(..n);
+                            if c.stream_queue.is_empty() {
+                                c.deadline_us = u64::MAX;
+                            }
                         }
                     }
                     Err(ListenerStatus::Again) => {}
@@ -2547,10 +2631,12 @@ impl ProtocolServer {
     }
 
     fn start_write(&mut self, idx: usize, bytes: Vec<u8>) {
+        let now_us = self.now.monotonic_us;
         if let Some(c) = self.connections[idx].as_mut() {
             c.output = bytes;
             c.write_offset = 0;
             c.phase = ConnPhase::Write;
+            c.deadline_us = now_us.saturating_add(MO_LIMIT_MCP_WRITE_US);
         }
         self.write_response(idx);
     }
