@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -54,7 +55,7 @@ use crate::binary::compile_context::{
     read_compile_context, read_compile_metadata, write_compile_metadata,
 };
 use crate::binary::export::export_schema_digest;
-use crate::binary::hex_encode;
+use crate::binary::{hex_encode, sha256_bytes};
 use crate::listener::signals::{install_signal_handlers, is_signalled, reset_signal};
 use crate::listener::{Listener, ListenerConfig, ListenerStatus};
 use crate::mcp::{AdminConfig, MO_BUILD_LABEL, ProtocolServer};
@@ -65,8 +66,8 @@ use crate::store_path::{RETIRED_STORE_MESSAGE, resolve_actor_identity, uses_reti
 use crate::upgrade::bundle::bundle_from_path_opts;
 use crate::upgrade::compile::{CompileJob, CompilePoll, compile_image_sync_for};
 use crate::upgrade::{
-    UpgradeChildren, UpgradeImage, UpgradeReport, compare_programs, program_metadata,
-    run_migration_state,
+    UpgradeChildren, UpgradeImage, UpgradeReport, compare_programs, load_service_image_with_hint,
+    program_metadata, run_migration_state,
 };
 
 pub struct ServeOptions<'a> {
@@ -92,6 +93,7 @@ pub struct ServeOptions<'a> {
 pub struct DurableBundleInput<'a> {
     pub engine: mo_vm::Engine,
     pub shared_native: Option<&'a mo_vm::SharedNativeCode>,
+    pub precompiled: Option<(&'a [u8], &'a [u8])>,
     pub candidate: Option<(Vec<u8>, [u8; 32])>,
     pub initial_context: Option<&'a [u8]>,
     pub actor: Option<&'a str>,
@@ -110,6 +112,7 @@ pub struct DurableBundleInput<'a> {
 pub struct OwnedDurableBundleSpec {
     pub engine: mo_vm::Engine,
     pub shared_native: Option<mo_vm::SharedNativeCode>,
+    pub precompiled: Option<(Vec<u8>, Vec<u8>)>,
     pub candidate: Option<(Vec<u8>, [u8; 32])>,
     pub initial_context: Option<Vec<u8>>,
     pub actor: Option<String>,
@@ -131,6 +134,10 @@ impl OwnedDurableBundleSpec {
         DurableBundleInput {
             engine: self.engine,
             shared_native: self.shared_native.as_ref(),
+            precompiled: self
+                .precompiled
+                .as_ref()
+                .map(|(w, c)| (w.as_slice(), c.as_slice())),
             candidate: self.candidate.clone(),
             initial_context: self.initial_context.as_deref(),
             actor: self.actor.as_deref(),
@@ -156,6 +163,75 @@ pub struct OpenedDurableService {
 
 pub type PreActivateHook<'a> =
     &'a mut dyn FnMut(&UpgradeImage, UpgradeChildren, &mut dyn Write) -> Result<(), i32>;
+
+fn load_precompiled_upgrade_image(
+    bundle_bytes: &[u8],
+    wire: &[u8],
+    actor_ctx_bytes: &[u8],
+    actor: Option<&str>,
+    build_digest: [u8; 32],
+    ordinal: u64,
+    report: &mut UpgradeReport,
+) -> Option<UpgradeImage> {
+    let Some(parsed_ctx) = read_compile_context(actor_ctx_bytes) else {
+        report.refuse(
+            ErrorCode::UpgradeCompileDiagnostic as u16,
+            "compile",
+            "precompiled actor context failed validation",
+        );
+        return None;
+    };
+    let Some(meta_bytes) = parsed_ctx.metadata.as_deref() else {
+        report.refuse(
+            ErrorCode::UpgradeCompileDiagnostic as u16,
+            "compile",
+            "precompiled actor metadata is missing",
+        );
+        return None;
+    };
+    let Some(meta) = read_compile_metadata(meta_bytes) else {
+        report.refuse(
+            ErrorCode::UpgradeCompileDiagnostic as u16,
+            "compile",
+            "precompiled actor metadata is invalid",
+        );
+        return None;
+    };
+    let module_hint =
+        actor.and_then(|a| crate::store_path::resolve_durable_actor_module(bundle_bytes, a));
+    let (image, service) = match load_service_image_with_hint(
+        wire,
+        Limits::default(),
+        actor,
+        module_hint.as_deref(),
+        Some(&meta.schema),
+    ) {
+        Ok(v) => v,
+        Err(msg) => {
+            report.refuse(ErrorCode::UpgradeCompileDiagnostic as u16, "compile", msg);
+            return None;
+        }
+    };
+    let image_key = image.file().program_checksum ^ (u64::from(service) << 32);
+    let program = StoredProgram {
+        source: sha256_bytes(bundle_bytes),
+        build: build_digest,
+        schema: sha256_bytes(&meta.schema),
+        context_digest: parsed_ctx.digest,
+        image: image_key,
+        ordinal,
+        bundle: bundle_bytes.to_vec(),
+        context: actor_ctx_bytes.to_vec(),
+    };
+    Some(UpgradeImage {
+        image,
+        service,
+        program,
+        wire: wire.to_vec(),
+        actor_contexts: HashMap::new(),
+        schema_synthesized: false,
+    })
+}
 
 pub fn open_or_upgrade_durable_service(
     spec: &DurableBundleInput<'_>,
@@ -391,17 +467,33 @@ pub fn open_or_upgrade_durable_service(
         None
     };
 
-    let mut cand_img = compile_image_sync_for(
-        &bundle_bytes,
-        cand_old_input,
-        requested_migration,
-        cand_ctx_input,
-        spec.library,
-        spec.actor,
-        spec.build_digest,
-        next_ordinal,
-        &mut report,
-    );
+    let mut cand_img = if !changed
+        && recorded.is_none()
+        && head_info.is_none()
+        && let Some((pre_wire, pre_ctx)) = spec.precompiled
+    {
+        load_precompiled_upgrade_image(
+            &bundle_bytes,
+            pre_wire,
+            pre_ctx,
+            spec.actor,
+            spec.build_digest,
+            next_ordinal,
+            &mut report,
+        )
+    } else {
+        compile_image_sync_for(
+            &bundle_bytes,
+            cand_old_input,
+            requested_migration,
+            cand_ctx_input,
+            spec.library,
+            spec.actor,
+            spec.build_digest,
+            next_ordinal,
+            &mut report,
+        )
+    };
     let mut schema_synthesized = cand_img.as_ref().is_some_and(|c| c.schema_synthesized);
 
     if cand_img.is_none()
@@ -967,6 +1059,7 @@ pub fn run_serve_service(
         &DurableBundleInput {
             engine: opts.engine,
             shared_native: None,
+            precompiled: None,
             candidate: candidate_bundle,
             initial_context: None,
             actor: opts.actor,

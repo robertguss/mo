@@ -1,6 +1,6 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -11,7 +11,9 @@ use mo_base::{
     DiagBag, DisplayMetrics, RenderFormat, SourceMap, TerminalEncoding, render_diagnostic_default,
 };
 use mo_bytecode::{BytecodeFile, FunctionKind, load as load_bytecode};
+use mo_def::Capability;
 use mo_def::limits::{
+    MO_LIMIT_MCP_BODY_BYTES, MO_LIMIT_MCP_ENVELOPE_NODES, MO_LIMIT_MCP_HEADER_BYTES,
     MO_LIMIT_UPGRADE_DRAIN_MS, MO_LIMIT_UPGRADE_RESTART_HEAP, MO_LIMIT_UPGRADE_RESTART_WORK,
 };
 use mo_host::HostContext;
@@ -24,8 +26,14 @@ use mo_vm::{
 
 use crate::binary::sha256_bytes;
 use crate::durable_actors::{DurableActorHost, DurableActorStartConfig, actor_call_abi};
+use crate::json::{JsonValue, parse_json_strict};
 use crate::listener::signals::{install_signal_handlers, is_signalled, reset_signal};
 use crate::mcp::UpgradeSync;
+use crate::mcp::http::{
+    BodyBounds, BodyDecoder, BodyPlan, HeaderLimits, HeaderProblem, body_plan, find_header_end,
+    http_response, parse_headers, stream_plan,
+};
+use crate::mcp::jsonrpc::{body_marks, rpc_error};
 use crate::serve::{MO_EXIT_STORE_BUSY, OwnedDurableBundleSpec};
 use crate::store::StoreStatus;
 use crate::store::history::{FolderStatus, read_store_identity_wait};
@@ -124,7 +132,7 @@ struct PendingUpgrade {
     prepared: mo_vm::PreparedUpgrade,
     generation: Generation,
     bundle: Vec<u8>,
-    context: Vec<u8>,
+    actor_contexts: HashMap<String, Vec<u8>>,
     driving_actor: Option<String>,
     migration: Option<String>,
     staged_peers: Vec<Arc<DurableActorHost>>,
@@ -223,12 +231,13 @@ impl HybridCoordinator {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "spawning an actor host takes bundle, context, bytecode, service index, names, and shared native handle"
+        reason = "spawning an actor host takes bundle, precompiled wire/context, bytecode, service index, names, and shared native handle"
     )]
     fn spawn_new_actor_host(
         &self,
         bundle: &[u8],
-        context: &[u8],
+        wire: &[u8],
+        actor_ctx: &[u8],
         bc_file: &BytecodeFile,
         svc_idx: u32,
         name: &str,
@@ -254,20 +263,13 @@ impl HybridCoordinator {
             drain_flag.store(true, Ordering::Release);
         });
         let cand_digest = sha256_bytes(bundle);
-        let new_actor_ctx = (!context.is_empty()).then(|| {
-            crate::binary::compile_context::read_compile_context(context)
-                .and_then(|c| {
-                    crate::binary::compile_context::write_compile_context("", &c.files, None)
-                        .map(|(b, _)| b)
-                })
-                .unwrap_or_else(|| context.to_vec())
-        });
         let cfg = DurableActorStartConfig {
             bundle_spec: OwnedDurableBundleSpec {
                 engine: self.runtime.engine,
                 shared_native,
+                precompiled: Some((wire.to_vec(), actor_ctx.to_vec())),
                 candidate: Some((bundle.to_vec(), cand_digest)),
-                initial_context: new_actor_ctx,
+                initial_context: Some(actor_ctx.to_vec()),
                 actor: Some(name.to_string()),
                 db_path: db_path.clone(),
                 library: self.runtime.library.clone(),
@@ -295,6 +297,7 @@ impl HybridCoordinator {
         match DurableActorHost::start(cfg, &mut out_buf, &mut err_buf) {
             Ok(host) => Ok((host, db_path)),
             Err(_) => {
+                remove_sqlite_store_files(&db_path);
                 let detail = String::from_utf8_lossy(&err_buf).trim().to_string();
                 Err(if detail.is_empty() {
                     format!("failed to start new durable actor `{name}`")
@@ -306,10 +309,19 @@ impl HybridCoordinator {
     }
 }
 
+fn remove_sqlite_store_files(db_path: &Path) {
+    let _ = std::fs::remove_file(db_path);
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut sidecar = OsString::from(db_path.as_os_str());
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(sidecar));
+    }
+}
+
 fn cleanup_aborted_pending(pending: PendingUpgrade) {
     for (host, db_path) in pending.new_hosts {
         host.shutdown();
-        let _ = std::fs::remove_file(&db_path);
+        remove_sqlite_store_files(&db_path);
     }
     for peer in pending.staged_peers {
         peer.abort_staged_upgrade();
@@ -320,30 +332,25 @@ impl UpgradeSync for HybridCoordinator {
     fn prepare(
         &self,
         bundle: &[u8],
-        old_bundle: Option<&[u8]>,
-        context: &[u8],
+        wire: &[u8],
+        actor_contexts: &HashMap<String, Vec<u8>>,
+        _context: &[u8],
         actor: Option<&str>,
         migration: Option<&str>,
     ) -> Result<(), String> {
-        let mut sources = SourceMap::new();
-        let mut diags = DiagBag::new();
         let selected_actor = actor.map(str::to_string).or_else(|| {
             inspect_bundle_actors(bundle).and_then(|(_, names)| names.into_iter().next())
         });
-        let existing_ctx = (!context.is_empty()).then_some(context);
-        let compiled = compile_bundle_for(
-            bundle,
-            old_bundle,
-            migration,
-            existing_ctx,
-            self.runtime.library.as_deref(),
-            self.runtime.build_digest,
-            selected_actor.as_deref(),
-            &mut diags,
-            &mut sources,
-        )
-        .ok_or_else(|| format_diags_to_string(&sources, &mut diags))?;
-        let generation = extract_generation(bundle, compiled.wire, compiled.image.file())?;
+        let bc_file =
+            load_bytecode(wire).map_err(|e| format!("bytecode failed verification: {e}"))?;
+        let generation = extract_generation(bundle, wire.to_vec(), &bc_file)?;
+        for (_, name, _) in &generation.actor_records {
+            if !actor_contexts.contains_key(name) {
+                return Err(format!(
+                    "compiled candidate is missing context for durable actor `{name}`"
+                ));
+            }
+        }
         let prepared = mo_vm::PreparedUpgrade::compile(&generation.wire, self.runtime.engine)?;
         let hosts = self.actor_hosts();
         for host in &hosts {
@@ -360,7 +367,7 @@ impl UpgradeSync for HybridCoordinator {
                 prepared,
                 generation,
                 bundle: bundle.to_vec(),
-                context: context.to_vec(),
+                actor_contexts: actor_contexts.clone(),
                 driving_actor: selected_actor,
                 migration: migration.map(str::to_string),
                 staged_peers: Vec::new(),
@@ -409,14 +416,14 @@ impl UpgradeSync for HybridCoordinator {
     }
 
     fn prepare_activation(&self) -> Result<(), String> {
-        let (bundle, context, driving_actor, migration, generation, shared_native) = {
+        let (bundle, actor_contexts, driving_actor, migration, generation, shared_native) = {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(ref p) = guard.pending else {
                 return Err("no staged candidate generation".to_string());
             };
             (
                 p.bundle.clone(),
-                p.context.clone(),
+                p.actor_contexts.clone(),
                 p.driving_actor.clone(),
                 p.migration.clone(),
                 p.generation.clone(),
@@ -433,11 +440,20 @@ impl UpgradeSync for HybridCoordinator {
             if is_driver {
                 continue;
             }
+            let Some(peer_ctx) = actor_contexts.get(host.actor_name()) else {
+                for peer in staged_peers {
+                    peer.abort_staged_upgrade();
+                }
+                return Err(format!(
+                    "compiled candidate is missing context for durable actor `{}`",
+                    host.actor_name()
+                ));
+            };
             if let Err(err) = host.stage_peer_upgrade(
                 bundle.clone(),
-                context.clone(),
+                generation.wire.clone(),
+                peer_ctx.clone(),
                 migration.clone(),
-                self.runtime.library.clone(),
                 self.runtime.build_digest,
                 Some(shared_native.clone()),
             ) {
@@ -456,9 +472,22 @@ impl UpgradeSync for HybridCoordinator {
             if existing_hosts.iter().any(|h| h.actor_name() == name) {
                 continue;
             }
+            let Some(new_ctx) = actor_contexts.get(name) else {
+                for (h, p) in new_hosts {
+                    h.shutdown();
+                    remove_sqlite_store_files(&p);
+                }
+                for peer in staged_peers {
+                    peer.abort_staged_upgrade();
+                }
+                return Err(format!(
+                    "compiled candidate is missing context for durable actor `{name}`"
+                ));
+            };
             match self.spawn_new_actor_host(
                 &bundle,
-                &context,
+                &generation.wire,
+                new_ctx,
                 &bc_file,
                 *svc_idx,
                 name,
@@ -469,7 +498,7 @@ impl UpgradeSync for HybridCoordinator {
                 Err(err) => {
                     for (h, p) in new_hosts {
                         h.shutdown();
-                        let _ = std::fs::remove_file(&p);
+                        remove_sqlite_store_files(&p);
                     }
                     for peer in staged_peers {
                         peer.abort_staged_upgrade();
@@ -483,7 +512,7 @@ impl UpgradeSync for HybridCoordinator {
         let Some(ref mut p) = guard.pending else {
             for (h, p_db) in new_hosts {
                 h.shutdown();
-                let _ = std::fs::remove_file(&p_db);
+                remove_sqlite_store_files(&p_db);
             }
             for peer in staged_peers {
                 peer.abort_staged_upgrade();
@@ -511,7 +540,7 @@ impl UpgradeSync for HybridCoordinator {
                 }
                 for (host, db_path) in next_up.new_hosts {
                     host.shutdown();
-                    let _ = std::fs::remove_file(&db_path);
+                    remove_sqlite_store_files(&db_path);
                 }
                 let msg = format!(
                     "multi-actor upgrade commit failed on durable actor `{}` ({err}); shutting down fail-closed to prevent split-brain; re-run `mo serve <source> --data {} --upgrade` to converge all actor stores",
@@ -552,7 +581,7 @@ impl UpgradeSync for HybridCoordinator {
             Err(err) => {
                 for (host, db_path) in next_up.new_hosts {
                     host.shutdown();
-                    let _ = std::fs::remove_file(&db_path);
+                    remove_sqlite_store_files(&db_path);
                 }
                 let msg = format!(
                     "multi-actor upgrade scheduler activation failed ({err}); shutting down fail-closed to prevent split-brain; re-run `mo serve <source> --data {} --upgrade` to converge",
@@ -891,105 +920,205 @@ impl Drop for MultiAdminMux {
     }
 }
 
-fn read_admin_http_request(stream: &mut UnixStream) -> Result<Vec<u8>, String> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let head_end = loop {
-        if buf.len() > 65536 {
-            return Err("admin request headers too large".to_string());
-        }
-        let n = stream
-            .read(&mut chunk)
-            .map_err(|e| format!("admin read failed: {e}"))?;
-        if n == 0 {
-            return Err("unexpected EOF reading admin request".to_string());
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-    };
-    let head_str = String::from_utf8_lossy(&buf[..head_end]);
-    let content_len = head_str
-        .lines()
-        .skip(1)
-        .find_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            k.eq_ignore_ascii_case("content-length")
-                .then(|| v.trim().parse::<usize>().ok())?
-        })
-        .unwrap_or(0);
-    if content_len > 4 * 1024 * 1024 {
-        return Err("admin request body too large".to_string());
-    }
-    while buf.len() < head_end + content_len {
-        let n = stream
-            .read(&mut chunk)
-            .map_err(|e| format!("admin body read failed: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    Ok(buf)
+struct ParsedAdminRequest {
+    forward_wire: Vec<u8>,
+    body: Vec<u8>,
+    actor_selector: Option<String>,
 }
 
-fn request_body_str(req: &[u8]) -> Option<&str> {
-    let head_end = req.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
-    std::str::from_utf8(&req[head_end..]).ok()
-}
-
-fn extract_migration_module(body: &str) -> Option<&str> {
-    let key = "\"migration\":\"";
-    let start = body.find(key)? + key.len();
-    let rest = &body[start..];
-    let end = rest.find('"')?;
-    let full = &rest[..end];
-    full.rsplit_once('.').map(|(m, _)| m)
-}
-
-fn header_actor_selector(req: &[u8]) -> Option<String> {
-    let head_end = req.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head_str = std::str::from_utf8(&req[..head_end]).ok()?;
-    for line in head_str.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("x-mo-actor")
+fn query_actor_selector(target: &[u8]) -> Option<String> {
+    let target_str = std::str::from_utf8(target).ok()?;
+    let (_, query) = target_str.split_once('?')?;
+    let query = query.split('#').next().unwrap_or(query);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "actor"
+            && !v.is_empty()
         {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
+            return Some(v.to_string());
         }
     }
     None
 }
 
+fn strip_target_query(target: &[u8]) -> &[u8] {
+    match target.iter().position(|&b| b == b'?') {
+        Some(pos) => &target[..pos],
+        None => target,
+    }
+}
+
+fn header_actor_selector_checked(
+    buf: &[u8],
+    head: &crate::mcp::http::RequestHead,
+) -> Result<Option<String>, i32> {
+    let mut found: Option<String> = None;
+    for field in &head.fields {
+        if field.name.slice(buf).eq_ignore_ascii_case(b"x-mo-actor") {
+            let val = std::str::from_utf8(field.value.slice(buf))
+                .map_err(|_| 400)?
+                .trim();
+            if val.is_empty() {
+                return Err(400);
+            }
+            if let Some(ref prev) = found
+                && prev != val
+            {
+                return Err(400);
+            }
+            found = Some(val.to_string());
+        }
+    }
+    Ok(found)
+}
+
+fn build_forward_wire(
+    head_bytes: &[u8],
+    head: &crate::mcp::http::RequestHead,
+    body: &[u8],
+    is_get: bool,
+) -> Vec<u8> {
+    let method = head.method.slice(head_bytes);
+    let clean_target = strip_target_query(head.target.slice(head_bytes));
+    let version = head.version.slice(head_bytes);
+    let mut out = Vec::with_capacity(head_bytes.len() + body.len() + 32);
+    out.extend_from_slice(method);
+    out.push(b' ');
+    out.extend_from_slice(clean_target);
+    out.push(b' ');
+    out.extend_from_slice(version);
+    out.extend_from_slice(b"\r\n");
+    for field in &head.fields {
+        let name = field.name.slice(head_bytes);
+        if name.eq_ignore_ascii_case(b"content-length")
+            || name.eq_ignore_ascii_case(b"transfer-encoding")
+            || name.eq_ignore_ascii_case(b"expect")
+        {
+            continue;
+        }
+        out.extend_from_slice(name);
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(field.value.slice(head_bytes));
+        out.extend_from_slice(b"\r\n");
+    }
+    if !is_get {
+        let cl = format!("Content-Length: {}\r\n", body.len());
+        out.extend_from_slice(cl.as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
+    out
+}
+
+fn read_admin_http_request<R: Read + Write>(stream: &mut R) -> Result<ParsedAdminRequest, i32> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_limit = MO_LIMIT_MCP_HEADER_BYTES as usize;
+    let header_len = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos + 4;
+        }
+        if buf.len() > header_limit {
+            return Err(431);
+        }
+        let n = stream.read(&mut chunk).map_err(|_| 408)?;
+        if n == 0 {
+            return Err(if buf.is_empty() { 0 } else { 400 });
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = match parse_headers(&buf[..header_len], HeaderLimits::default()) {
+        Ok(h) => h,
+        Err(HeaderProblem::TooLarge) => return Err(431),
+        Err(HeaderProblem::Incomplete | HeaderProblem::Malformed) => return Err(400),
+    };
+    let header_actor = header_actor_selector_checked(&buf[..header_len], &head)?;
+    let query_actor = query_actor_selector(head.target.slice(&buf[..header_len]));
+    let actor_selector = header_actor.or(query_actor);
+
+    let is_get = head.method.slice(&buf[..header_len]) == b"GET";
+    let mut body = Vec::new();
+    if is_get {
+        let status = stream_plan(&buf[..header_len], &head);
+        if status != 0 {
+            return Err(status);
+        }
+    } else {
+        let (mut decoder, send_continue) =
+            match body_plan(&buf[..header_len], &head, MO_LIMIT_MCP_BODY_BYTES as usize) {
+                BodyPlan::Reject(code) => return Err(code),
+                BodyPlan::Fixed {
+                    length,
+                    send_continue,
+                    ..
+                } => (BodyDecoder::fixed(length), send_continue),
+                BodyPlan::Chunked { send_continue, .. } => (BodyDecoder::chunked(), send_continue),
+            };
+        if send_continue {
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = stream.flush();
+        }
+        let leftover = &buf[header_len..];
+        if !leftover.is_empty() {
+            decoder.feed(leftover, BodyBounds::default(), &mut body)?;
+        }
+        while !decoder.is_complete() {
+            let n = stream.read(&mut chunk).map_err(|_| 408)?;
+            if n == 0 {
+                return Err(400);
+            }
+            decoder.feed(&chunk[..n], BodyBounds::default(), &mut body)?;
+        }
+    }
+
+    let forward_wire = build_forward_wire(&buf[..header_len], &head, &body, is_get);
+    Ok(ParsedAdminRequest {
+        forward_wire,
+        body,
+        actor_selector,
+    })
+}
+
+fn parse_admin_tool_call(body: &[u8]) -> Option<(String, Option<String>)> {
+    if body_marks(body)? > MO_LIMIT_MCP_ENVELOPE_NODES as usize {
+        return None;
+    }
+    let text = std::str::from_utf8(body).ok()?;
+    let root = parse_json_strict(text, 128)?;
+    let params = root.get("params")?;
+    let name = params.get("name")?.as_str()?.to_string();
+    let mig_module = params
+        .get("arguments")
+        .and_then(|a| a.get("migration"))
+        .and_then(JsonValue::as_str)
+        .and_then(|full| full.rsplit_once('.').map(|(m, _)| m.to_string()));
+    Some((name, mig_module))
+}
+
 fn select_admin_target<'a>(
-    req: &[u8],
+    req: &ParsedAdminRequest,
     hosts: &'a [Arc<DurableActorHost>],
     pinned_upgrade: &mut Option<String>,
 ) -> Option<&'a Arc<DurableActorHost>> {
-    if let Some(sel) = header_actor_selector(req) {
-        return hosts.iter().find(|h| h.matches_selector(&sel));
+    if let Some(ref sel) = req.actor_selector {
+        return hosts.iter().find(|h| h.matches_selector(sel));
     }
     if hosts.len() == 1 {
         return hosts.first();
     }
-    let body = request_body_str(req)?;
-    if body.contains("\"name\":\"mo-overview\"") {
+    let (tool_name, mig_module) = parse_admin_tool_call(&req.body)?;
+    if tool_name == "mo-overview" {
         return hosts.first();
     }
-    if body.contains("\"name\":\"mo-upgrade-open\"") {
-        let chosen = extract_migration_module(body)
+    if tool_name == "mo-upgrade-open" {
+        let chosen = mig_module
+            .as_deref()
             .and_then(|m| hosts.iter().find(|h| h.matches_selector(m)))
             .or_else(|| hosts.first());
         *pinned_upgrade = chosen.map(|h| h.actor_name().to_string());
         return chosen;
     }
-    if body.contains("\"name\":\"mo-upgrade-page\"")
-        || body.contains("\"name\":\"mo-upgrade-commit\"")
-    {
+    if tool_name == "mo-upgrade-page" || tool_name == "mo-upgrade-commit" {
         if let Some(ref pinned) = *pinned_upgrade
             && let Some(found) = hosts.iter().find(|h| h.actor_name() == pinned)
         {
@@ -998,6 +1127,22 @@ fn select_admin_target<'a>(
         return hosts.first();
     }
     None
+}
+
+fn build_admin_actor_error_response(actor_selector: Option<&str>, actor_names: &[&str]) -> Vec<u8> {
+    let msg = if let Some(sel) = actor_selector {
+        format!(
+            "durable actor `{sel}` was not found (available: {})",
+            actor_names.join(", ")
+        )
+    } else {
+        format!(
+            "multiple durable actors exist ({}); pass --actor NAME",
+            actor_names.join(", ")
+        )
+    };
+    let body = rpc_error(None, -32602, &msg).to_compact_json();
+    http_response(400, &body)
 }
 
 fn start_multi_admin_mux(
@@ -1025,36 +1170,28 @@ fn start_multi_admin_mux(
             match listener.accept() {
                 Ok((mut client, _)) => {
                     let _ = client.set_nonblocking(false);
-                    let Ok(req) = read_admin_http_request(&mut client) else {
-                        continue;
+                    let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
+                    let req = match read_admin_http_request(&mut client) {
+                        Ok(r) => r,
+                        Err(0) => continue,
+                        Err(status) => {
+                            let resp = http_response(status, "");
+                            let _ = client.write_all(&resp);
+                            let _ = client.flush();
+                            continue;
+                        }
                     };
                     let hosts = coord.actor_hosts();
                     let target = select_admin_target(&req, &hosts, &mut pinned_upgrade);
                     let Some(host) = target else {
                         let names: Vec<&str> = hosts.iter().map(|h| h.actor_name()).collect();
-                        let msg = if let Some(sel) = header_actor_selector(&req) {
-                            format!(
-                                "durable actor `{sel}` was not found (available: {})",
-                                names.join(", ")
-                            )
-                        } else {
-                            format!(
-                                "multiple durable actors exist ({}); pass --actor NAME",
-                                names.join(", ")
-                            )
-                        };
-                        let body = format!(
-                            "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32602,\"message\":\"{msg}\"}}}}"
-                        );
-                        let resp = format!(
-                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = client.write_all(resp.as_bytes());
+                        let resp =
+                            build_admin_actor_error_response(req.actor_selector.as_deref(), &names);
+                        let _ = client.write_all(&resp);
                         let _ = client.flush();
                         continue;
                     };
-                    if let Ok(mut backend) = host.forward_admin_http(&req) {
+                    if let Ok(mut backend) = host.forward_admin_http(&req.forward_wire) {
                         let _ = std::io::copy(&mut backend, &mut client);
                         let _ = client.flush();
                     }
@@ -1073,12 +1210,24 @@ fn start_multi_admin_mux(
     })
 }
 
+fn main_declares_env(file: &BytecodeFile, main_fn: u32) -> bool {
+    file.functions.get(main_fn as usize).is_some_and(|func| {
+        func.parameters
+            .iter()
+            .any(|p| file.types.get(p.ty).capability == Some(Capability::Env))
+    })
+}
+
 fn build_generation_env(
+    main_has_env: bool,
     bind: Option<&str>,
     port: Option<u16>,
     locked_port: Option<u16>,
     allow_host: Option<&str>,
 ) -> Vec<(String, String)> {
+    if !main_has_env {
+        return Vec::new();
+    }
     let mut env: Vec<(String, String)> = std::env::vars().collect();
     if let Some(b) = bind {
         set_env_var(&mut env, "MO_BIND", b.to_string());
@@ -1236,6 +1385,7 @@ pub fn run_serve_hybrid(
             bundle_spec: OwnedDurableBundleSpec {
                 engine: opts.engine,
                 shared_native: Some(shared_native.clone()),
+                precompiled: None,
                 candidate: candidate_bundle.clone(),
                 initial_context: initial_context.clone(),
                 actor: selector.clone(),
@@ -1295,7 +1445,14 @@ pub fn run_serve_hybrid(
 
     let mut exit_code = 0i32;
     let cur_locked = *locked_port.lock().unwrap_or_else(PoisonError::into_inner);
-    let env = build_generation_env(opts.bind, opts.port, cur_locked, opts.allow_host);
+    let main_has_env = main_declares_env(compiled.image.file(), initial_gen.main_fn);
+    let env = build_generation_env(
+        main_has_env,
+        opts.bind,
+        opts.port,
+        cur_locked,
+        opts.allow_host,
+    );
     match HostContext::stdio_with_roots(Vec::new(), env, Some(opts.data_dir), Some(opts.data_dir)) {
         Err(msg) => {
             let _ = writeln!(errors, "error E1409: {msg}");
@@ -1500,17 +1657,18 @@ end
         .expect("bundle write")
     }
 
-    fn setup_two_actor_coordinator(
-        tag: &str,
-        engine: mo_vm::Engine,
-    ) -> (
-        PathBuf,
-        Arc<HybridCoordinator>,
-        mo_vm::CodeUpgradeReceiver,
-        Vec<u8>,
-        Vec<u8>,
-        usize,
-    ) {
+    struct TwoActorSetup {
+        dir: PathBuf,
+        coord: Arc<HybridCoordinator>,
+        upgrade_rx: mo_vm::CodeUpgradeReceiver,
+        v1_wire: Vec<u8>,
+        v2_bundle: Vec<u8>,
+        v2_wire: Vec<u8>,
+        v2_actor_contexts: HashMap<String, Vec<u8>>,
+        v1_ptr: usize,
+    }
+
+    fn setup_two_actor_coordinator(tag: &str, engine: mo_vm::Engine) -> TwoActorSetup {
         let dir =
             std::env::temp_dir().join(format!("mo-hybrid-coord-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1532,6 +1690,20 @@ end
             &mut sources,
         )
         .expect("compile v1");
+        let mut sources_v2 = SourceMap::new();
+        let mut diags_v2 = DiagBag::new();
+        let compiled_v2 = compile_bundle_for(
+            &v2_bundle,
+            None,
+            None,
+            None,
+            None,
+            [0u8; 32],
+            Some("Alpha"),
+            &mut diags_v2,
+            &mut sources_v2,
+        )
+        .expect("compile v2");
         let v1_wire = compiled.wire.clone();
         let initial_gen = extract_generation(&v1_bundle, compiled.wire, compiled.image.file())
             .expect("initial generation");
@@ -1567,6 +1739,7 @@ end
                 bundle_spec: OwnedDurableBundleSpec {
                     engine,
                     shared_native: Some(shared_v1.clone()),
+                    precompiled: None,
                     candidate: Some((v1_bundle.clone(), v1_digest)),
                     initial_context: None,
                     actor: Some(name.clone()),
@@ -1597,65 +1770,89 @@ end
             hosts.push(host);
         }
         coord.set_actor_hosts(hosts);
-        (dir, coord, upgrade_rx, v1_wire, v2_bundle, v1_ptr)
+        TwoActorSetup {
+            dir,
+            coord,
+            upgrade_rx,
+            v1_wire,
+            v2_bundle,
+            v2_wire: compiled_v2.wire,
+            v2_actor_contexts: compiled_v2.actor_contexts,
+            v1_ptr,
+        }
     }
 
     #[test]
     fn peer_commit_failure_records_split_brain_and_does_not_promote_active() {
-        let (dir, coord, _upgrade_rx, v1_wire, v2_bundle, _) =
-            setup_two_actor_coordinator("peer-fail", mo_vm::Engine::Vm);
-        coord
-            .prepare(&v2_bundle, None, &[], Some("Alpha"), None)
+        let s = setup_two_actor_coordinator("peer-fail", mo_vm::Engine::Vm);
+        s.coord
+            .prepare(
+                &s.v2_bundle,
+                &s.v2_wire,
+                &s.v2_actor_contexts,
+                &[],
+                Some("Alpha"),
+                None,
+            )
             .expect("prepare v2");
-        coord.prepare_activation().expect("stage peer Beta");
+        s.coord.prepare_activation().expect("stage peer Beta");
 
-        let beta = coord
+        let beta = s
+            .coord
             .actor_hosts()
             .into_iter()
             .find(|h| h.actor_name() == "Beta")
             .expect("Beta host");
         beta.shutdown();
 
-        let err = coord
+        let err = s
+            .coord
             .commit()
             .expect_err("peer commit failure must return Err instead of silent split-brain");
         assert!(
             err.contains("Beta") && err.contains("--upgrade"),
             "unexpected error: {err}"
         );
-        assert!(coord.split_brain_error().is_some());
-        assert_eq!(coord.active_wire(), v1_wire);
+        assert!(s.coord.split_brain_error().is_some());
+        assert_eq!(s.coord.active_wire(), s.v1_wire);
 
-        for host in coord.actor_hosts() {
+        for host in s.coord.actor_hosts() {
             host.shutdown();
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&s.dir);
     }
 
     #[test]
     fn scheduler_activation_failure_records_split_brain_and_does_not_promote_active() {
-        let (dir, coord, upgrade_rx, v1_wire, v2_bundle, _) =
-            setup_two_actor_coordinator("sched-fail", mo_vm::Engine::Vm);
-        coord
-            .prepare(&v2_bundle, None, &[], Some("Alpha"), None)
+        let s = setup_two_actor_coordinator("sched-fail", mo_vm::Engine::Vm);
+        s.coord
+            .prepare(
+                &s.v2_bundle,
+                &s.v2_wire,
+                &s.v2_actor_contexts,
+                &[],
+                Some("Alpha"),
+                None,
+            )
             .expect("prepare v2");
-        coord.prepare_activation().expect("stage peer Beta");
-        drop(upgrade_rx);
+        s.coord.prepare_activation().expect("stage peer Beta");
+        drop(s.upgrade_rx);
 
-        let err = coord
+        let err = s
+            .coord
             .commit()
             .expect_err("scheduler activation failure must return Err");
         assert!(
             err.contains("scheduler activation failed") && err.contains("--upgrade"),
             "unexpected error: {err}"
         );
-        assert!(coord.split_brain_error().is_some());
-        assert_eq!(coord.active_wire(), v1_wire);
+        assert!(s.coord.split_brain_error().is_some());
+        assert_eq!(s.coord.active_wire(), s.v1_wire);
 
-        for host in coord.actor_hosts() {
+        for host in s.coord.actor_hosts() {
             host.shutdown();
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&s.dir);
     }
 
     #[test]
@@ -1663,28 +1860,37 @@ end
         if !mo_vm::Engine::Jit.is_available() {
             return;
         }
-        let (dir, coord, upgrade_rx, v1_wire, v2_bundle, v1_ptr) =
-            setup_two_actor_coordinator("shared-native", mo_vm::Engine::Jit);
-        assert_ne!(v1_ptr, 0);
-        for host in coord.actor_hosts() {
-            assert_eq!(host.native_ptr_id(), v1_ptr);
+        let s = setup_two_actor_coordinator("shared-native", mo_vm::Engine::Jit);
+        assert_ne!(s.v1_ptr, 0);
+        for host in s.coord.actor_hosts() {
+            assert_eq!(host.native_ptr_id(), s.v1_ptr);
         }
 
-        coord
-            .prepare(&v2_bundle, None, &[], Some("Alpha"), None)
+        s.coord
+            .prepare(
+                &s.v2_bundle,
+                &s.v2_wire,
+                &s.v2_actor_contexts,
+                &[],
+                Some("Alpha"),
+                None,
+            )
             .expect("prepare v2");
-        let v2_shared = coord
+        let v2_shared = s
+            .coord
             .pending_shared_native()
             .expect("pending shared native");
         let v2_ptr = v2_shared.ptr_id();
         assert_ne!(v2_ptr, 0);
-        assert_ne!(v2_ptr, v1_ptr);
+        assert_ne!(v2_ptr, s.v1_ptr);
 
-        let mut mismatch_img = load_generation_image(&v1_wire, mo_vm::Engine::Jit).expect("v1 img");
+        let mut mismatch_img =
+            load_generation_image(&s.v1_wire, mo_vm::Engine::Jit).expect("v1 img");
         assert!(!mismatch_img.attach_shared_native(&v2_shared));
 
-        coord.prepare_activation().expect("stage peer Beta");
-        let beta = coord
+        s.coord.prepare_activation().expect("stage peer Beta");
+        let beta = s
+            .coord
             .actor_hosts()
             .into_iter()
             .find(|h| h.actor_name() == "Beta")
@@ -1692,10 +1898,133 @@ end
         beta.commit_staged_upgrade().expect("commit Beta");
         assert_eq!(beta.native_ptr_id(), v2_ptr);
 
-        drop(upgrade_rx);
-        for host in coord.actor_hosts() {
+        drop(s.upgrade_rx);
+        for host in s.coord.actor_hosts() {
             host.shutdown();
         }
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    struct MemStream {
+        input: std::io::Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl MemStream {
+        fn new(bytes: &[u8]) -> Self {
+            Self {
+                input: std::io::Cursor::new(bytes.to_vec()),
+                output: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn multi_admin_mux_handles_query_actor_chunked_and_formatted_json() {
+        let body = "{ \"jsonrpc\" : \"2.0\" , \"id\" : 1 , \"method\" : \"tools/call\" , \"params\" : { \"name\" : \"mo-upgrade-open\" , \"arguments\" : { \"migration\" : \"BetaMod.migrate\" } } }";
+        let raw = format!(
+            "POST /mcp?actor=Beta HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        );
+        let mut stream = MemStream::new(raw.as_bytes());
+        let parsed = read_admin_http_request(&mut stream).expect("chunked admin request");
+        assert_eq!(parsed.actor_selector.as_deref(), Some("Beta"));
+        assert_eq!(parsed.body, body.as_bytes());
+        let wire = String::from_utf8(parsed.forward_wire).expect("utf8 wire");
+        assert!(wire.starts_with("POST /mcp HTTP/1.1\r\n"));
+        assert!(!wire.contains("Transfer-Encoding"));
+        assert!(wire.contains(&format!("Content-Length: {}\r\n", body.len())));
+        let (tool, mig) = parse_admin_tool_call(&parsed.body).expect("parsed tool call");
+        assert_eq!(tool, "mo-upgrade-open");
+        assert_eq!(mig.as_deref(), Some("BetaMod"));
+    }
+
+    #[test]
+    fn multi_admin_mux_rejects_smuggled_headers_and_escapes_json_errors() {
+        let smuggled = b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        let mut stream = MemStream::new(smuggled);
+        assert_eq!(read_admin_http_request(&mut stream).err(), Some(400));
+
+        let dup_cl = b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}";
+        let mut stream2 = MemStream::new(dup_cl);
+        assert_eq!(read_admin_http_request(&mut stream2).err(), Some(400));
+
+        let resp = build_admin_actor_error_response(
+            Some("bad\"actor\\inject\n{\"fake\":true}"),
+            &["Alpha", "Beta"],
+        );
+        let resp_str = String::from_utf8(resp).expect("utf8 resp");
+        let (_, json_body) = resp_str.split_once("\r\n\r\n").expect("http split");
+        let parsed = parse_json_strict(json_body, 16).expect("valid escaped json-rpc error");
+        let msg = parsed
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .expect("error message");
+        assert!(msg.contains("bad\"actor\\inject\n{\"fake\":true}"));
+    }
+
+    #[test]
+    fn remove_sqlite_store_files_removes_sidecars() {
+        let dir = std::env::temp_dir().join(format!("mo-sidecar-cleanup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let base = dir.join("Gamma.sqlite");
+        let paths = [
+            base.clone(),
+            dir.join("Gamma.sqlite-journal"),
+            dir.join("Gamma.sqlite-wal"),
+            dir.join("Gamma.sqlite-shm"),
+        ];
+        for p in &paths {
+            std::fs::write(p, b"test").expect("write sidecar");
+        }
+        remove_sqlite_store_files(&base);
+        for p in &paths {
+            assert!(!p.exists(), "expected {} to be deleted", p.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_generation_env_gates_ambient_env_on_capability() {
+        let empty = build_generation_env(false, Some("127.0.0.1"), Some(8080), None, None);
+        assert!(empty.is_empty());
+
+        let populated = build_generation_env(
+            true,
+            Some("127.0.0.1"),
+            Some(8080),
+            Some(9090),
+            Some("example.com"),
+        );
+        assert!(
+            populated
+                .iter()
+                .any(|(k, v)| k == "MO_BIND" && v == "127.0.0.1")
+        );
+        assert!(populated.iter().any(|(k, v)| k == "MO_PORT" && v == "9090"));
+        assert!(
+            populated
+                .iter()
+                .any(|(k, v)| k == "MO_ALLOW_HOST" && v == "example.com")
+        );
     }
 }

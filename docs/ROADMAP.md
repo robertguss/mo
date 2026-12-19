@@ -9,15 +9,15 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
    writing code.
 3. Each phase below gets its own deep-dive `/plan` before implementation begins.
 4. Code is the source of truth; delete stale docs and code comments rather than letting them rot.
-5. `crates/mo-def/defs/version.def` stays pre-1.0 (`0.9.5`). No `1.0` evaluation until Phases 0–4
+5. `crates/mo-def/defs/version.def` stays pre-1.0 (`0.9.5`). No `1.0` evaluation until Phases 0–5
    pass and external services survive sustained real traffic.
 
 ---
 
 ## Current Position
 
-- **Active Phase:** Phase 4 — Dogfood DX Hardening (`7.2`–`7.3`) & Pre-1.0 Re-evaluation (`4.1` `#503`, `4.2` `#504` + PR 4.3 complete; `4.3` External Production Bar next)
-- **Next Required Action:** Merge PR 4.3, then execute the **Phase 4.3 External Production Bar** checklist across 2–3 standalone external services on dedicated exe.dev VMs before opening any `1.0` evaluation.
+- **Active Phase:** Phase 5 — Pre-1.0 Security, Hardening, Honesty & macOS CI (`5.0` Security & Verifier Stop-Bleed complete; `5.1` Runtime Hardening & Bounded Resources next)
+- **Next Required Action:** Merge PR `#509` (5.0a) and PR 5.0b, then `/plan` **Phase 5.1 — Runtime Hardening & Bounded Resources** before advancing to 5.2, 5.3, and the **Phase 4.3 External Production Bar**.
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -36,7 +36,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 | **Phase 1** | Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps | Done (`#492`–`#494`) |
 | **Phase 2** | Architectural Subtraction (~25k+ LOC of duplicate/dead layers) | Done (`#495`–`#498`) |
 | **Phase 3** | Honest JIT Tiering, Stdlib Performance & Verification Quality | Done (`#499`–`#502`) |
-| **Phase 4** | Dogfood DX Hardening (`7.2`–`7.3`) & Pre-1.0 Re-evaluation | In Progress (`4.1`–`4.2` Done; `4.3` External Bar Next) |
+| **Phase 4** | Dogfood DX Hardening (`7.2`–`7.3`) & VOPR/Chaos | `4.1`–`4.2` Done (`#503`–`#508`); `4.3` Gated Behind Phase 5 |
+| **Phase 5** | Pre-1.0 Security, Hardening, Honesty & macOS CI | In Progress (`5.0` Done; `5.1`–`5.3` Next) |
 
 ---
 
@@ -277,9 +278,9 @@ Resume the deferred `mo-links` external dogfood ergonomics on the hardened, slim
   Domain 3 task-queue pressure soak (`ci/check_pressure_service.py`) passed
   (`soak=120.16s submitted=3000 acked=3000 total_durable=3000 done_durable=3000 sigkill_recovered=true pushes=2 rehearse=ok fetch=ok query=ok rss_kb=133192->164840 fds=24..27`,
   1,000-seed VOPR chaos + code-swaps clean, `mo statechart` 500 states / 0 violations).
-- [ ] **4.3 External Production Bar Check**
+- [ ] **4.3 External Production Bar Check (gated behind Phases 5.0–5.3)**
   - Dogfood 2–3 standalone external services outside `mo/` (starting with `mo-links`, an Arvo
-    web app, and an MCP durable-actor daemon) against the Phase 4 `mo` binary using `mo.toml`
+    web app, and an MCP durable-actor daemon) against the Phase 5 `mo` binary using `mo.toml`
     (`mo = ">=0.9.5"`, `entry`), `mo kit add`, `mo format --check`, and single-step `--migrate`
     upgrades.
   - Deploy on dedicated exe.dev VMs under sustained real traffic and verify:
@@ -288,3 +289,44 @@ Resume the deferred `mo-links` external dogfood ergonomics on the hardened, slim
     2. Forced `SIGKILL` recovery under active writes with full client-side reconciliation.
     3. Confined execution with zero `--unconfined` escape hatches.
     4. Flat RSS and open FD counts over sustained operation, before opening any `1.0` discussion.
+
+---
+
+## Phase 5 — Pre-1.0 Security, Hardening, Honesty & macOS CI
+
+Close every audit finding from the Brutal Pre-1.0 Project Audit before opening Phase 4.3 external
+dogfooding or any `1.0` evaluation.
+
+- [x] **5.0 Security & Verifier Stop-Bleed `[GATE]` (`#509` + PR 5.0b)**
+  - **Bytecode verifier soundness (`crates/mo-bytecode/src/verify.rs`):** Closed uninitialized-global
+    closure init ordering bypass (`verify_program_init` init-reachable closure fixed point +
+    `CallClosure`/`TailCallClosure` checks) and `Opcode::MapVal` capability-ceiling bypass (plus
+    `MapKey`/`SetElem` and `Opcode::Host` function-typed input propagation).
+  - **Host capability & confinement hardening (`crates/mo-host/src/`):** Denied `Command.allow_loopback`
+    for unnarrowed `Network`; enforced zero-DNS IP/exact-`"localhost"` bind resolution in `HttpServer.listen`;
+    enforced `RLIMIT_NOFILE` (`1024`) and `RLIMIT_FSIZE` (`256 MiB`) on confined children; expanded
+    `Command.with_env` blocklist (`PYTHON*`, `NODE_*`, `RUBY*`, `PERL5*`, `JAVA_TOOL_OPTIONS`, `GIT_*`,
+    `*_PROXY`, `SSL_CERT_*`, `IFS`, `ZDOTDIR`, etc.) applied before hardened defaults; hardened `Sqlite`
+    with `MO_LIMIT_SQL_*` resource limits, `TRUSTED_SCHEMA=false`, `max_page_count`, removed
+    `database_list` PRAGMA, and `progress_handler` step limits (`MO_LIMIT_SQL_PROGRESS_STEPS`).
+  - **Single-child confined hybrid upgrades (`crates/mo-service/src/`):** Eliminated all 3 in-process
+    unconfined compiles during live hybrid `mo push` (`HybridCoordinator::prepare`, `stage_peer_upgrade`,
+    and `spawn_new_actor_host`) via sibling `candidate.bc.actors` (`MOAC\x01`) contexts from the single
+    confined `CompileJob` child (fixing `SharedNativeCode` sharing on migrating pushes); replaced
+    post-spawn `setpgid` with safe `CommandExt::process_group(0)`; bounded `CompileJob::poll` artifact
+    reads and `Image::init_bounded`; cleaned SQLite sidecars (`-journal`/`-wal`/`-shm`) on abort;
+    hardened `MultiAdminMux` onto `crate::mcp::http`, `parse_json_strict`, `?actor=` support, and
+    escaped `rpc_error`; gated `build_generation_env` on `Capability::Env`.
+- [ ] **5.1 Runtime Hardening & Bounded Resources**
+  - Enforce `MO_LIMIT_UPGRADE_RESTART_HEAP` / bounded initialization across all remaining reload paths,
+    cap `HttpServer`/WebSocket/TLS buffers and concurrent connection/task limits under adversarial load,
+    harden `mo-jit` code-cache/memory-provider bounds and crash isolation, and audit all `mo-host` /
+    `mo-service` timeouts and cancellation paths.
+- [ ] **5.2 Honest Formal & Security Claims**
+  - Reconcile `docs/design/sandbox-properties.md`, `docs/CONSTITUTION.md`, `docs/agent-guide.md`, and
+    `README.md` with verified code truth (documenting exact Lean Core vs full-language scope, TLA+
+    abstraction boundaries, macOS Seatbelt vs Linux Landlock/Seccomp guarantees, and known gaps).
+- [ ] **5.3 macOS CI & Adversarial Soak Verification**
+  - Add real `macos-latest` (Apple Silicon) GitHub Actions CI coverage running `rust` tests,
+    Seatbelt confinement tests, and `mo-jit` AArch64 differential tests; run multi-seed VOPR/chaos
+    and adversarial hybrid-upgrade endurance sweeps before unblocking Phase 4.3.

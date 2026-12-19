@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -14,8 +15,10 @@ use mo_base::{
 };
 use mo_def::ErrorCode;
 use mo_def::limits::{
-    MO_LIMIT_CHECK_WALL_US, MO_LIMIT_UPGRADE_COMPILE_CPU_SECONDS, MO_LIMIT_UPGRADE_COMPILE_MEMORY,
-    MO_LIMIT_UPGRADE_COMPILE_WALL_US,
+    MO_LIMIT_CHECK_WALL_US, MO_LIMIT_SERVICE_METADATA, MO_LIMIT_SERVICES,
+    MO_LIMIT_UPGRADE_COMPILE_CPU_SECONDS, MO_LIMIT_UPGRADE_COMPILE_MEMORY,
+    MO_LIMIT_UPGRADE_COMPILE_WALL_US, MO_LIMIT_UPGRADE_REPORT_BYTES,
+    MO_LIMIT_UPGRADE_RETAINED_BYTES,
 };
 
 const UNICODE_METRICS: DisplayMetrics = DisplayMetrics {
@@ -85,6 +88,108 @@ fn create_private_diag_file(path: &Path) -> Result<fs::File, String> {
         .map_err(|e| format!("create diag file {}: {e}", path.display()))
 }
 
+const ACTOR_CONTEXTS_MAGIC: &[u8; 5] = b"MOAC\x01";
+
+fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let link_meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !link_meta.file_type().is_file() {
+        return Err("compiler artifact is not a regular file".to_string());
+    }
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("compiler artifact is not a regular file".to_string());
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err("compiler artifact exceeds size limit".to_string());
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > max_bytes {
+        return Err("compiler artifact exceeds size limit".to_string());
+    }
+    Ok(buf)
+}
+
+fn read_bounded_diag(path: &Path, max_bytes: usize) -> String {
+    let Ok(link_meta) = fs::symlink_metadata(path) else {
+        return String::new();
+    };
+    if !link_meta.file_type().is_file() {
+        return String::new();
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    if !meta.is_file() {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    if file.take(max_bytes as u64).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn encode_actor_contexts(map: &HashMap<String, Vec<u8>>) -> Option<Vec<u8>> {
+    if map.len() > MO_LIMIT_SERVICES as usize {
+        return None;
+    }
+    let mut entries: Vec<(&String, &Vec<u8>)> = map.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut out = Vec::with_capacity(9);
+    out.extend_from_slice(ACTOR_CONTEXTS_MAGIC);
+    out.extend_from_slice(&u32::try_from(entries.len()).ok()?.to_le_bytes());
+    for (name, ctx) in entries {
+        out.extend_from_slice(&u32::try_from(name.len()).ok()?.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&u32::try_from(ctx.len()).ok()?.to_le_bytes());
+        out.extend_from_slice(ctx);
+    }
+    Some(out)
+}
+
+fn decode_actor_contexts(bytes: &[u8]) -> Option<HashMap<String, Vec<u8>>> {
+    if bytes.len() < 9 || &bytes[..5] != ACTOR_CONTEXTS_MAGIC {
+        return None;
+    }
+    let count = u32::from_le_bytes(bytes[5..9].try_into().ok()?) as usize;
+    if count > MO_LIMIT_SERVICES as usize {
+        return None;
+    }
+    let mut pos = 9usize;
+    let mut out = HashMap::with_capacity(count);
+    for _ in 0..count {
+        let name_len = u32::from_le_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?) as usize;
+        pos += 4;
+        let name_bytes = bytes.get(pos..pos.checked_add(name_len)?)?;
+        pos += name_len;
+        let name = std::str::from_utf8(name_bytes).ok()?.to_string();
+        let ctx_len = u32::from_le_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?) as usize;
+        pos += 4;
+        if ctx_len > MO_LIMIT_SERVICE_METADATA as usize {
+            return None;
+        }
+        let ctx_bytes = bytes.get(pos..pos.checked_add(ctx_len)?)?;
+        pos += ctx_len;
+        let parsed = read_compile_context(ctx_bytes)?;
+        let meta_bytes = parsed.metadata.as_deref()?;
+        crate::binary::compile_context::read_compile_metadata(meta_bytes)?;
+        if out.insert(name, ctx_bytes.to_vec()).is_some() {
+            return None;
+        }
+    }
+    if pos != bytes.len() {
+        return None;
+    }
+    Some(out)
+}
+
 pub struct CompileJob {
     work_dir: PathBuf,
     executable: PathBuf,
@@ -94,6 +199,7 @@ pub struct CompileJob {
     ctx_path: Option<PathBuf>,
     output_bc: PathBuf,
     output_ctx: PathBuf,
+    output_actors: PathBuf,
     diag_file: PathBuf,
     check_diag_file: PathBuf,
     child: Child,
@@ -168,6 +274,7 @@ impl CompileJob {
 
         let output_bc = work_dir.join("candidate.bc");
         let output_ctx = work_dir.join("candidate.bc.context");
+        let output_actors = work_dir.join("candidate.bc.actors");
         let diag_file = work_dir.join("diagnostics.txt");
         let check_diag_file = work_dir.join("check-diagnostics.txt");
 
@@ -212,11 +319,12 @@ impl CompileJob {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(err_handle));
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let child = cmd
             .spawn()
             .map_err(|e| format!("spawn compiler child: {e}"))?;
-        mo_host::confine::set_child_process_group(child.id());
         let deadline = Instant::now() + Duration::from_micros(MO_LIMIT_UPGRADE_COMPILE_WALL_US);
         Ok(Self {
             work_dir,
@@ -227,6 +335,7 @@ impl CompileJob {
             ctx_path,
             output_bc,
             output_ctx,
+            output_actors,
             diag_file,
             check_diag_file,
             child,
@@ -278,8 +387,9 @@ impl CompileJob {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(err_handle));
+        #[cfg(unix)]
+        cmd.process_group(0);
         self.child = cmd.spawn().map_err(|e| format!("spawn check child: {e}"))?;
-        mo_host::confine::set_child_process_group(self.child.id());
         self.checking = true;
         self.deadline = Instant::now() + Duration::from_micros(MO_LIMIT_CHECK_WALL_US);
         Ok(())
@@ -334,7 +444,8 @@ impl CompileJob {
                     } else {
                         &self.diag_file
                     };
-                    let raw = fs::read_to_string(diag_path).unwrap_or_default();
+                    let raw =
+                        read_bounded_diag(diag_path, MO_LIMIT_UPGRADE_REPORT_BYTES as usize * 8);
                     let detail = raw.trim();
                     if self.checking {
                         let code = if detail.contains("E1433:") {
@@ -380,18 +491,39 @@ impl CompileJob {
                     return CompilePoll::Running;
                 }
 
-                let Ok(wire) = fs::read(&self.output_bc) else {
+                let Ok(wire) =
+                    read_bounded_file(&self.output_bc, MO_LIMIT_UPGRADE_RETAINED_BYTES as usize)
+                else {
                     return CompilePoll::Finished(Box::new(Err((
                         ErrorCode::UpgradeCompileDiagnostic as u16,
                         "compile",
                         "compiled candidate bytecode could not be read".to_string(),
                     ))));
                 };
-                let Ok(ctx_bytes) = fs::read(&self.output_ctx) else {
+                let Ok(ctx_bytes) =
+                    read_bounded_file(&self.output_ctx, MO_LIMIT_SERVICE_METADATA as usize)
+                else {
                     return CompilePoll::Finished(Box::new(Err((
                         ErrorCode::UpgradeCompileDiagnostic as u16,
                         "compile",
                         "compiled candidate context could not be read".to_string(),
+                    ))));
+                };
+                let Ok(actors_bytes) = read_bounded_file(
+                    &self.output_actors,
+                    MO_LIMIT_UPGRADE_RETAINED_BYTES as usize,
+                ) else {
+                    return CompilePoll::Finished(Box::new(Err((
+                        ErrorCode::UpgradeCompileDiagnostic as u16,
+                        "compile",
+                        "compiled candidate actor contexts could not be read".to_string(),
+                    ))));
+                };
+                let Some(actor_contexts) = decode_actor_contexts(&actors_bytes) else {
+                    return CompilePoll::Finished(Box::new(Err((
+                        ErrorCode::UpgradeCompileDiagnostic as u16,
+                        "compile",
+                        "compiled candidate actor contexts failed validation".to_string(),
                     ))));
                 };
                 let Some(ctx) = read_compile_context(&ctx_bytes) else {
@@ -451,6 +583,8 @@ impl CompileJob {
                     image,
                     service,
                     program,
+                    wire,
+                    actor_contexts,
                     schema_synthesized: false,
                 })))
             }
@@ -655,6 +789,19 @@ pub fn execute_emit_bundle_for(
         let _ = writeln!(errors, "mo: could not write compile context");
         return 1;
     }
+    let actors_out = {
+        let mut s = output_path.as_os_str().to_os_string();
+        s.push(".actors");
+        PathBuf::from(s)
+    };
+    let Some(actors_bytes) = encode_actor_contexts(&res.actor_contexts) else {
+        let _ = writeln!(errors, "mo: could not encode actor compile contexts");
+        return 1;
+    };
+    if fs::write(&actors_out, &actors_bytes).is_err() {
+        let _ = writeln!(errors, "mo: could not write actor compile contexts");
+        return 1;
+    }
     0
 }
 
@@ -763,6 +910,90 @@ pub fn compile_image_sync_for(
         image: res.image,
         service: res.service_idx,
         program: res.program,
+        wire: res.wire,
+        actor_contexts: res.actor_contexts,
         schema_synthesized: res.schema_synthesized,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::compile_context::{
+        CompileMetadata, write_compile_context, write_compile_metadata,
+    };
+
+    #[test]
+    fn actor_contexts_codec_round_trips_and_rejects_malformed_inputs() {
+        let meta = CompileMetadata {
+            token: "_MO_DURABLE_ACTOR".to_string(),
+            schema: vec![1, 2, 3],
+            tools: Vec::new(),
+            timers: Vec::new(),
+            types: Vec::new(),
+        };
+        let meta_bytes = write_compile_metadata(&meta).expect("write meta");
+        let (ctx_a, _) = write_compile_context("", &[], Some(&meta_bytes)).expect("ctx a");
+        let old_file = crate::binary::compile_context::CompileFile {
+            path: "UpgradeOld.Old.mo".to_string(),
+            source: b"module UpgradeOld.Old\n".to_vec(),
+        };
+        let (ctx_b, _) =
+            write_compile_context("M.mig", &[old_file], Some(&meta_bytes)).expect("ctx b");
+
+        let mut map = HashMap::new();
+        map.insert("Alpha".to_string(), ctx_a.clone());
+        map.insert("Beta".to_string(), ctx_b.clone());
+
+        let encoded = encode_actor_contexts(&map).expect("encode");
+        let decoded = decode_actor_contexts(&encoded).expect("decode");
+        assert_eq!(decoded, map);
+
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(decode_actor_contexts(&trailing).is_none());
+
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_actor_contexts(&bad_magic).is_none());
+
+        assert!(decode_actor_contexts(&encoded[..encoded.len() - 1]).is_none());
+
+        let mut dup = Vec::new();
+        dup.extend_from_slice(ACTOR_CONTEXTS_MAGIC);
+        dup.extend_from_slice(&2u32.to_le_bytes());
+        for _ in 0..2 {
+            dup.extend_from_slice(&5u32.to_le_bytes());
+            dup.extend_from_slice(b"Alpha");
+            dup.extend_from_slice(&(ctx_a.len() as u32).to_le_bytes());
+            dup.extend_from_slice(&ctx_a);
+        }
+        assert!(decode_actor_contexts(&dup).is_none());
+    }
+
+    #[test]
+    fn bounded_artifact_readers_enforce_size_and_regular_file_checks() {
+        let dir = std::env::temp_dir().join(format!("mo-compile-bounded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let ok_path = dir.join("ok.bin");
+        fs::write(&ok_path, b"hello").expect("write ok");
+        assert_eq!(read_bounded_file(&ok_path, 5).expect("read ok"), b"hello");
+
+        let big_path = dir.join("big.bin");
+        fs::write(&big_path, b"0123456789").expect("write big");
+        assert!(read_bounded_file(&big_path, 5).is_err());
+        assert_eq!(read_bounded_diag(&big_path, 5), "01234");
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("link.bin");
+            std::os::unix::fs::symlink(&ok_path, &link_path).expect("symlink");
+            assert!(read_bounded_file(&link_path, 16).is_err());
+            assert!(read_bounded_diag(&link_path, 16).is_empty());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

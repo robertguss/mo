@@ -26,9 +26,9 @@ enum DurableActorMsg {
     },
     StageUpgrade {
         bundle: Vec<u8>,
-        context: Vec<u8>,
+        wire: Vec<u8>,
+        actor_context: Vec<u8>,
         migration: Option<String>,
-        library: Option<PathBuf>,
         build_digest: [u8; 32],
         shared_native: Option<mo_vm::SharedNativeCode>,
         reply: mpsc::SyncSender<Result<(), String>>,
@@ -101,19 +101,19 @@ fn handle_actor_msg(
         }
         DurableActorMsg::StageUpgrade {
             bundle,
-            context,
+            wire,
+            actor_context,
             migration,
-            library,
             build_digest,
             shared_native,
             reply,
         } => {
             let res = server.stage_peer_upgrade(
                 &bundle,
-                &context,
+                &wire,
+                &actor_context,
                 actor_name,
                 migration.as_deref(),
-                library.as_deref(),
                 build_digest,
                 shared_native.as_ref(),
             );
@@ -512,9 +512,9 @@ impl DurableActorHost {
     pub fn stage_peer_upgrade(
         &self,
         bundle: Vec<u8>,
-        context: Vec<u8>,
+        wire: Vec<u8>,
+        actor_context: Vec<u8>,
         migration: Option<String>,
-        library: Option<PathBuf>,
         build_digest: [u8; 32],
         shared_native: Option<mo_vm::SharedNativeCode>,
     ) -> Result<(), String> {
@@ -530,9 +530,9 @@ impl DurableActorHost {
         sender
             .send(DurableActorMsg::StageUpgrade {
                 bundle,
-                context,
+                wire,
+                actor_context,
                 migration,
-                library,
                 build_digest,
                 shared_native,
                 reply: reply_tx,
@@ -788,6 +788,7 @@ end
             bundle_spec: OwnedDurableBundleSpec {
                 engine: mo_vm::Engine::Vm,
                 shared_native: None,
+                precompiled: None,
                 candidate: Some((bundle, digest)),
                 initial_context: None,
                 actor: Some("Counter".to_string()),
