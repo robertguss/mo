@@ -839,10 +839,22 @@ pub(crate) fn format_sim_reproduce(sim: &SimConfig, chaos: bool, sim_rate: Optio
     repro
 }
 
-fn chaos_rate_for_seed(config: &TestConfig, seed: u64) -> u8 {
+pub(crate) fn chaos_rate_for_seed(config: &TestConfig, seed: u64) -> u8 {
     config
         .sim_rate
         .unwrap_or_else(|| chaos::CHAOS_RATES[(seed as usize) % chaos::CHAOS_RATES.len()])
+}
+
+pub(crate) fn format_chaos_reproduce(seed: u64, sim: bool, sim_rate: Option<u8>) -> String {
+    let mut repro = if sim {
+        format!("mo test --sim --chaos --seed {seed}")
+    } else {
+        format!("mo test --chaos --seed {seed}")
+    };
+    if let Some(rate) = sim_rate {
+        repro.push_str(&format!(" --sim-rate {rate}"));
+    }
+    repro
 }
 
 type RunOnceOutput = (
@@ -1232,8 +1244,9 @@ fn run_one(
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
+                let chaos_repro = format_chaos_reproduce(seed, true, config.sim_rate);
                 chaos_note = Some(format!(
-                    "chaos seed {seed} rate {rate}%; minimal chaos faults ({} of {}): {host_desc}; reproduce: mo test --sim --chaos --seed {seed}",
+                    "chaos seed {seed} rate {rate}%; minimal chaos faults ({} of {}): {host_desc}; reproduce: {chaos_repro}",
                     min_host.len(),
                     host_fired.len()
                 ));
@@ -1333,8 +1346,9 @@ fn run_one(
             }
             if config.first_failure {
                 let total = controller.map_or(0, |c| c.recorded_faults().len());
+                let chaos_repro = format_chaos_reproduce(seed, false, config.sim_rate);
                 chaos_note = Some(format!(
-                    "chaos seed {seed} rate {rate}%; minimal chaos faults ({total} of {total}): unshrunk; reproduce: mo test --chaos --seed {seed}"
+                    "chaos seed {seed} rate {rate}%; minimal chaos faults ({total} of {total}): unshrunk; reproduce: {chaos_repro}"
                 ));
                 outcome_acc = Some(Some(out));
                 recorded = recording;
@@ -1364,8 +1378,9 @@ fn run_one(
                     .collect::<Vec<_>>()
                     .join(", ")
             };
+            let chaos_repro = format_chaos_reproduce(seed, false, config.sim_rate);
             chaos_note = Some(format!(
-                "chaos seed {seed} rate {rate}%; minimal chaos faults ({} of {}): {fault_desc}; reproduce: mo test --chaos --seed {seed}",
+                "chaos seed {seed} rate {rate}%; minimal chaos faults ({} of {}): {fault_desc}; reproduce: {chaos_repro}",
                 minimal.len(),
                 fired.len()
             ));

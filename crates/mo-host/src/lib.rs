@@ -510,6 +510,10 @@ impl HostContext {
         self.chaos = Some(controller);
     }
 
+    pub fn take_chaos(&mut self) -> Option<chaos::ChaosController> {
+        self.chaos.take()
+    }
+
     pub fn register_fake_clock(&mut self, cap: &Value) {
         if let Some(cell) = clock_random::clock_fake_cell(cap) {
             let ptr = Rc::as_ptr(&cell);
