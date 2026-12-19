@@ -69,21 +69,6 @@ pub fn enter_own_process_group() {
     }
 }
 
-pub fn set_child_process_group(pid: u32) {
-    #[cfg(unix)]
-    {
-        if let Ok(raw) = i32::try_from(pid)
-            && let Some(p) = rustix::process::Pid::from_raw(raw)
-        {
-            let _ = rustix::process::setpgid(Some(p), Some(p));
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-    }
-}
-
 pub fn kill_child_tree(pid: u32) {
     #[cfg(unix)]
     {

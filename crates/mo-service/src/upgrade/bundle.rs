@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
@@ -22,6 +23,7 @@ use crate::binary::compile_context::{
 };
 use crate::binary::sha256_bytes;
 use crate::store::programs::StoredProgram;
+use crate::store_path::inspect_bundle_actor_records;
 
 use super::types::{MetadataError, build_compile_metadata_for, generate_upgrade_old_sources_for};
 
@@ -369,6 +371,7 @@ pub struct CompiledBundle {
     pub image: Image,
     pub service_idx: u32,
     pub program: StoredProgram,
+    pub actor_contexts: HashMap<String, Vec<u8>>,
     pub schema_synthesized: bool,
 }
 
@@ -732,6 +735,44 @@ pub fn compile_bundle_for(
     let mig_str = selected_migration.as_deref().unwrap_or("");
     let (ctx_bytes, ctx_digest) = write_compile_context(mig_str, &old_files, Some(&meta_bytes))?;
 
+    let declared_actors = inspect_bundle_actor_records(bundle_bytes)
+        .map(|(_, pairs)| pairs)
+        .unwrap_or_default();
+    let mut actor_contexts = HashMap::new();
+    for (idx, svc) in image.file().services.iter().enumerate() {
+        if !mo_vm::is_actor_service(image.file(), idx) {
+            continue;
+        }
+        let module = image
+            .file()
+            .modules
+            .get(svc.module as usize)
+            .map_or_else(String::new, |m| image.file().string(m.name).to_string());
+        let actor_name = declared_actors
+            .iter()
+            .find(|(m, _)| m == &module)
+            .map_or_else(|| module.clone(), |(_, n)| n.clone());
+        let actor_ctx = if idx as u32 == service_idx {
+            ctx_bytes.clone()
+        } else {
+            let peer_meta = match build_compile_metadata_for(&program, &image, idx as u32) {
+                Ok(b) => b,
+                Err(MetadataError::Timer { name, defect }) => {
+                    let _ = diags.push(Diagnostic::new(
+                        ErrorCode::UpgradeTimerInterval,
+                        Span::NONE,
+                        format!("mo serve: failure: {name}: service handler failed\nbug: {defect}"),
+                    ));
+                    return None;
+                }
+                Err(MetadataError::Other) => return None,
+            };
+            let (peer_ctx, _) = write_compile_context("", &old_files, Some(&peer_meta))?;
+            peer_ctx
+        };
+        actor_contexts.insert(actor_name, actor_ctx);
+    }
+
     let image_key = image.file().program_checksum ^ (u64::from(service_idx) << 32);
     let stored = StoredProgram {
         source: bundle_digest,
@@ -749,6 +790,7 @@ pub fn compile_bundle_for(
         image,
         service_idx,
         program: stored,
+        actor_contexts,
         schema_synthesized,
     })
 }

@@ -4,6 +4,7 @@ pub mod compile;
 pub mod schema;
 pub mod types;
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use mo_bytecode::{BytecodeFile, load as load_bytecode};
@@ -57,6 +58,8 @@ pub struct UpgradeImage {
     pub image: Image,
     pub service: u32,
     pub program: StoredProgram,
+    pub wire: Vec<u8>,
+    pub actor_contexts: HashMap<String, Vec<u8>>,
     pub schema_synthesized: bool,
 }
 
@@ -890,7 +893,11 @@ pub fn load_service_image_with_hint(
             matched
         })
         .ok_or_else(|| "the program declares no matching durable actor".to_string())?;
-    let image = Image::init(bc, limits)
+    let init_limits = Limits {
+        heap_size: limits.heap_size.min(MO_LIMIT_UPGRADE_RESTART_HEAP as usize),
+        ..limits
+    };
+    let image = Image::init_bounded(bc, init_limits, MO_LIMIT_UPGRADE_RESTART_WORK)
         .map_err(|b| format!("durable actor initialization failed: {}", b.1.reason))?;
     Ok((image, service))
 }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -31,9 +32,10 @@ use crate::service_loop::swap::PreparedSwap;
 use crate::service_loop::{ServiceEvent, ServiceEventSummary, ServiceLoop, ServiceStatus};
 use crate::store::programs::{ActivationStatus, StoreActivation, StoredProgram};
 use crate::store::{StoreRecord, StoreRecordKind};
-use crate::upgrade::compile::{CompileJob, CompilePoll, compile_image_sync_for};
+use crate::upgrade::compile::{CompileJob, CompilePoll};
 use crate::upgrade::{
-    UpgradeChildren, UpgradeReport, compare_programs, program_metadata, run_migration_state,
+    UpgradeChildren, UpgradeReport, compare_programs, load_service_image_with_hint,
+    program_metadata, run_migration_state,
 };
 
 use super::codec::{CodecError, case_field, decode_tool_arguments, encode_value_json};
@@ -60,7 +62,8 @@ pub trait UpgradeSync: Send + Sync {
     fn prepare(
         &self,
         bundle: &[u8],
-        old_bundle: Option<&[u8]>,
+        wire: &[u8],
+        actor_contexts: &HashMap<String, Vec<u8>>,
         context: &[u8],
         actor: Option<&str>,
         migration: Option<&str>,
@@ -259,15 +262,15 @@ impl ProtocolServer {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "peer upgrade staging forwards coordinator bundle, context, migration, library, digest, and shared native handle"
+        reason = "peer upgrade staging forwards precompiled wire, actor context, migration, digest, and shared native handle"
     )]
     pub fn stage_peer_upgrade(
         &mut self,
         bundle: &[u8],
-        context: &[u8],
+        wire: &[u8],
+        actor_context: &[u8],
         actor_name: &str,
         migration: Option<&str>,
-        library: Option<&std::path::Path>,
         build_digest: [u8; 32],
         shared_native: Option<&mo_vm::SharedNativeCode>,
     ) -> Result<(), String> {
@@ -279,66 +282,79 @@ impl ProtocolServer {
             .or_else(|| self.service.store().read_program().ok().flatten())
             .ok_or_else(|| format!("actor `{actor_name}` has no active recorded program"))?;
         let next_ordinal = active.ordinal + 1;
-        let existing_ctx = (!context.is_empty()).then_some(context);
         let old_meta = program_metadata(&active);
 
-        let files_only_ctx = (!context.is_empty()).then(|| {
-            crate::binary::compile_context::read_compile_context(context)
-                .and_then(|c| {
-                    crate::binary::compile_context::write_compile_context("", &c.files, None)
-                        .map(|(b, _)| b)
-                })
-                .unwrap_or_else(|| context.to_vec())
-        });
-        let try_compile = |mig: Option<&str>| -> Result<
-            (crate::upgrade::UpgradeImage, Option<String>, UpgradeReport),
-            String,
-        > {
+        let parsed_ctx = crate::binary::compile_context::read_compile_context(actor_context)
+            .ok_or_else(|| {
+                format!("peer actor `{actor_name}` compile context failed validation")
+            })?;
+        let meta_bytes = parsed_ctx
+            .metadata
+            .as_deref()
+            .ok_or_else(|| format!("peer actor `{actor_name}` compile metadata is missing"))?;
+        let meta = crate::binary::compile_context::read_compile_metadata(meta_bytes)
+            .ok_or_else(|| format!("peer actor `{actor_name}` compile metadata is invalid"))?;
+        let module_hint = crate::store_path::resolve_durable_actor_module(bundle, actor_name);
+        let (mut cand_image, cand_service) = load_service_image_with_hint(
+            wire,
+            mo_vm::Limits::default(),
+            Some(actor_name),
+            module_hint.as_deref(),
+            Some(&meta.schema),
+        )?;
+        let image_key = cand_image.file().program_checksum ^ (u64::from(cand_service) << 32);
+        let cand_digest = sha256_bytes(bundle);
+        let mut cand_program = StoredProgram {
+            source: cand_digest,
+            build: build_digest,
+            schema: sha256_bytes(&meta.schema),
+            context_digest: parsed_ctx.digest,
+            image: image_key,
+            ordinal: next_ordinal,
+            bundle: bundle.to_vec(),
+            context: actor_context.to_vec(),
+        };
+        let next_meta = program_metadata(&cand_program);
+
+        let check_compat = |mig: Option<&str>| -> Result<UpgradeReport, String> {
             let mut rep = UpgradeReport {
                 base: Some(active.source),
-                candidate: Some(sha256_bytes(bundle)),
+                candidate: Some(cand_digest),
                 ordinal: active.ordinal,
                 head: self.service.sequence(),
                 ..UpgradeReport::default()
             };
-            let old_input = mig.map(|_| active.bundle.as_slice());
-            let ctx_input = if mig.is_some() {
-                existing_ctx
-            } else {
-                files_only_ctx.as_deref()
-            };
-            let Some(img) = compile_image_sync_for(
-                bundle,
-                old_input,
-                mig,
-                ctx_input,
-                library,
-                Some(actor_name),
-                build_digest,
-                next_ordinal,
-                &mut rep,
-            ) else {
-                return Err(rep.message);
-            };
-            let next_meta = program_metadata(&img.program);
             if !compare_programs(
                 &active,
                 old_meta.as_ref(),
-                &img.program,
+                &cand_program,
                 next_meta.as_ref(),
                 mig,
                 &mut rep,
             ) {
                 return Err(rep.message);
             }
-            Ok((img, mig.map(str::to_string), rep))
+            Ok(rep)
         };
 
-        let (mut cand_img, chosen_mig, mut report) = match migration {
-            None => try_compile(None)?,
-            Some(m) => match try_compile(None) {
-                Ok(ok) => ok,
-                Err(_) => try_compile(Some(m))?,
+        let (chosen_mig, mut report) = match migration {
+            None => (None, check_compat(None)?),
+            Some(m) => match check_compat(None) {
+                Ok(rep) => (None, rep),
+                Err(_) => {
+                    let rep = check_compat(Some(m))?;
+                    if let Some((rewritten, digest)) =
+                        crate::binary::compile_context::write_compile_context(
+                            m,
+                            &parsed_ctx.files,
+                            Some(meta_bytes),
+                        )
+                    {
+                        cand_program.context = rewritten;
+                        cand_program.context_digest = digest;
+                    }
+                    (Some(m.to_string()), rep)
+                }
             },
         };
 
@@ -350,13 +366,13 @@ impl ProtocolServer {
             .name
             .as_deref();
         let Some(migrated_bytes) = run_migration_state(
-            &cand_img.image,
-            cand_img.service,
+            &cand_image,
+            cand_service,
             chosen_mig.as_deref(),
             old_state_type_name,
             self.service.encoded_state(),
             true,
-            cand_img.schema_synthesized,
+            false,
             &mut report,
         ) else {
             return Err(report.message);
@@ -371,35 +387,33 @@ impl ProtocolServer {
         let next_snap = StoreRecord {
             kind: StoreRecordKind::State,
             sequence: head,
-            image: cand_img.program.image,
+            image: cand_program.image,
             bytes: migrated_bytes.clone(),
         };
         report.activated = true;
-        report.ordinal = cand_img.program.ordinal;
+        report.ordinal = cand_program.ordinal;
         report.head = head;
         report.message = format!(
             "activated ordinal {} at sequence {}",
-            cand_img.program.ordinal, head
+            cand_program.ordinal, head
         );
         let report_json = report.to_json(chosen_mig.as_deref());
         let activation = StoreActivation {
             previous: active.clone(),
-            candidate: cand_img.program.clone(),
+            candidate: cand_program.clone(),
             previous_state: prev_snap,
             candidate_state: next_snap,
             migration: chosen_mig.clone().unwrap_or_default(),
             report_json,
         };
-        let cand_prog = cand_img.program.clone();
-        let cand_digest = sha256_bytes(bundle);
         if let Some(shared) = shared_native {
-            cand_img.image.attach_shared_native(shared);
+            cand_image.attach_shared_native(shared);
         }
         let prepared = self
             .service
             .prepare_swap(
-                cand_img.image,
-                cand_img.service,
+                cand_image,
+                cand_service,
                 migrated_bytes,
                 self.now.monotonic_us,
             )
@@ -407,7 +421,7 @@ impl ProtocolServer {
         self.staged_peer_upgrade = Some(StagedPeerUpgrade {
             activation,
             prepared,
-            program: cand_prog,
+            program: cand_program,
             ordinal: next_ordinal,
             old_source: active.source,
             candidate_digest: cand_digest,
@@ -2101,7 +2115,8 @@ impl ProtocolServer {
                     if let Some(ref sync) = upgrade_sync
                         && let Err(err) = sync.prepare(
                             &cand_img.program.bundle,
-                            migration.as_ref().map(|_| active.bundle.as_slice()),
+                            &cand_img.wire,
+                            &cand_img.actor_contexts,
                             &cand_img.program.context,
                             upgrade_actor.as_deref(),
                             migration.as_deref(),
