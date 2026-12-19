@@ -165,11 +165,10 @@ pub type PreActivateHook<'a> =
     &'a mut dyn FnMut(&UpgradeImage, UpgradeChildren, &mut dyn Write) -> Result<(), i32>;
 
 fn load_precompiled_upgrade_image(
+    spec: &DurableBundleInput<'_>,
     bundle_bytes: &[u8],
     wire: &[u8],
     actor_ctx_bytes: &[u8],
-    actor: Option<&str>,
-    build_digest: [u8; 32],
     ordinal: u64,
     report: &mut UpgradeReport,
 ) -> Option<UpgradeImage> {
@@ -197,12 +196,13 @@ fn load_precompiled_upgrade_image(
         );
         return None;
     };
-    let module_hint =
-        actor.and_then(|a| crate::store_path::resolve_durable_actor_module(bundle_bytes, a));
+    let module_hint = spec
+        .actor
+        .and_then(|a| crate::store_path::resolve_durable_actor_module(bundle_bytes, a));
     let (image, service) = match load_service_image_with_hint(
         wire,
-        Limits::default(),
-        actor,
+        spec.limits,
+        spec.actor,
         module_hint.as_deref(),
         Some(&meta.schema),
     ) {
@@ -215,7 +215,7 @@ fn load_precompiled_upgrade_image(
     let image_key = image.file().program_checksum ^ (u64::from(service) << 32);
     let program = StoredProgram {
         source: sha256_bytes(bundle_bytes),
-        build: build_digest,
+        build: spec.build_digest,
         schema: sha256_bytes(&meta.schema),
         context_digest: parsed_ctx.digest,
         image: image_key,
@@ -473,11 +473,10 @@ pub fn open_or_upgrade_durable_service(
         && let Some((pre_wire, pre_ctx)) = spec.precompiled
     {
         load_precompiled_upgrade_image(
+            spec,
             &bundle_bytes,
             pre_wire,
             pre_ctx,
-            spec.actor,
-            spec.build_digest,
             next_ordinal,
             &mut report,
         )
