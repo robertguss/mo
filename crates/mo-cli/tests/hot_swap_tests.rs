@@ -56,6 +56,7 @@ impl ChildGuard {
         Self(Some(child))
     }
 
+    #[cfg(target_os = "linux")]
     fn pid(&self) -> Option<u32> {
         self.0.as_ref().map(Child::id)
     }

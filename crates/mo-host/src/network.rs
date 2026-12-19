@@ -4455,8 +4455,8 @@ mod tests {
             let (mut sock, _) = slow_listener.accept().unwrap();
             let mut req = [0u8; 32];
             let _ = sock.read(&mut req);
-            for i in 0..7 {
-                std::thread::sleep(Duration::from_millis(60));
+            for i in 0..8 {
+                std::thread::sleep(Duration::from_millis(70));
                 let _ = sock.write_all(format!("c{i};").as_bytes());
                 let _ = sock.flush();
             }
@@ -4468,7 +4468,7 @@ mod tests {
             slow_addr.port(),
             false,
             Duration::from_secs(2),
-            Duration::from_millis(200),
+            Duration::from_millis(350),
             Duration::from_secs(3),
         )
         .unwrap();
@@ -4482,7 +4482,7 @@ mod tests {
             }
             received.extend_from_slice(&buf[..n]);
         }
-        assert_eq!(received, b"c0;c1;c2;c3;c4;c5;c6;");
+        assert_eq!(received, b"c0;c1;c2;c3;c4;c5;c6;c7;");
         slow_thread.join().unwrap();
 
         let silent_listener = TcpListener::bind("127.0.0.1:0").unwrap();

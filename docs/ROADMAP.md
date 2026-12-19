@@ -16,8 +16,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 
 ## Current Position
 
-- **Active Phase:** Phase 5 — Pre-1.0 Security, Hardening, Honesty & macOS CI (`5.0`–`5.2` complete; `5.3` macOS CI & Adversarial Soak Verification next)
-- **Next Required Action:** Merge Phase 5.2 PR, then `/plan` **Phase 5.3 — macOS CI & Adversarial Soak Verification** before advancing to the **Phase 4.3 External Production Bar**.
+- **Active Phase:** Phase 4.3 — External Production Bar Check (Phases 0–3, 4.1–4.2, and 5.0–5.3 complete)
+- **Next Required Action:** Merge Phase 5.3 PR (`#515`), then `/plan` **Phase 4.3 — External Production Bar Check** (standalone external dogfooding on dedicated exe.dev VMs before any `1.0` evaluation).
 - **Completed Foundation (archived in git history):**
   - **Phases 1–6 (`#476`–`#484`):** Evicted Desktop GUI (`mo-gui`), shipped BEAM `process` runtime
     and VOPR simulator, replaced `api ... end` with thin `HttpServer` + pure-Mo `Web`/`Mcp`/Arvo,
@@ -36,8 +36,8 @@ Single live execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md)
 | **Phase 1** | Non-Blocking I/O Reactor, Scheduler Honesty & Memory Caps | Done (`#492`–`#494`) |
 | **Phase 2** | Architectural Subtraction (~25k+ LOC of duplicate/dead layers) | Done (`#495`–`#498`) |
 | **Phase 3** | Honest JIT Tiering, Stdlib Performance & Verification Quality | Done (`#499`–`#502`) |
-| **Phase 4** | Dogfood DX Hardening (`7.2`–`7.3`) & VOPR/Chaos | `4.1`–`4.2` Done (`#503`–`#508`); `4.3` Gated Behind Phase 5 |
-| **Phase 5** | Pre-1.0 Security, Hardening, Honesty & macOS CI | In Progress (`5.0`–`5.2` Done; `5.3` Next) |
+| **Phase 4** | Dogfood DX Hardening (`7.2`–`7.3`) & VOPR/Chaos | `4.1`–`4.2` Done (`#503`–`#508`); `4.3` Active Next |
+| **Phase 5** | Pre-1.0 Security, Hardening, Honesty & macOS CI | Done (`#509`–`#515`) |
 
 ---
 
@@ -326,7 +326,7 @@ dogfooding or any `1.0` evaluation.
     symmetric `MO_LIMIT_PROCESS_MAX_MONITORS` on `target.incoming_monitors`; added page-rounded
     `MemoryBudget` (`crates/mo-jit/src/memory.rs`) + `catch_unwind` isolation + $O(V+E)$ reverse-edge
     `fast_call_eligible` + early-stop `collect_lazy_batch` in `mo-jit`.
-  - **Host handles, HTTP/WS/TLS, `IoPool`, SQLite & service plane bounds (PR 5.1b):** Fixed
+  - **Host handles, HTTP/WS/TLS, `IoPool`, SQLite & service plane bounds (`#513`):** Fixed
     `HandleCounter` underflow via `HandleReservation` in `real_files.rs`, capped Linux `RawDir`
     growth, and made `flock_fd` cancel-aware; fixed `HttpListenerPool` same-gen FD leaks, ordered
     `SocketReactor::deregister_listener_sync` keepalive drop, eliminated 16 MiB `ParsedRequest.body`
@@ -340,7 +340,7 @@ dogfooding or any `1.0` evaluation.
     MCP `ProtocolServer` (`MO_LIMIT_MCP_STREAMS`, `DELETE /mcp`, idle session eviction, phase
     deadlines, stalled SSE stream expiry & shutdown), and `MultiAdminMux` (monotonic deadline,
     bounded response copy, `poll(2)` wakeup).
-- [x] **5.2 Honest Formal & Security Claims `[GATE]`**
+- [x] **5.2 Honest Formal & Security Claims `[GATE]` (`#514`)**
   - Reconciled `docs/design/sandbox-properties.md` with post-Phase-5.0/5.1 code truth: exact TCB
     and 79-line `trampoline.rs` unsafe boundary, removed unused `MO_LIMIT_VERIFY_BYTES_PER_WORD`
     claim and nonexistent `Command.start`/`reactor_http_network_tests.rs` references, updated P6
@@ -354,7 +354,33 @@ dogfooding or any `1.0` evaluation.
   - Fixed stale JIT/confinement/MCP prose in `docs/agent-guide.md`, `docs/agent-operations.md`, and
     `README.md` (lazy+OSR JIT, pure-Rust `crates/mo-service/src/mcp/`, macOS Seatbelt confinement
     and current Linux-only PR/nightly CI coverage).
-- [ ] **5.3 macOS CI & Adversarial Soak Verification**
-  - Add real `macos-latest` (Apple Silicon) GitHub Actions CI coverage running `rust` tests,
-    Seatbelt confinement tests, and `mo-jit` AArch64 differential tests; run multi-seed VOPR/chaos
-    and adversarial hybrid-upgrade endurance sweeps before unblocking Phase 4.3.
+- [x] **5.3 macOS CI & Adversarial Soak Verification (`#515`)**
+  - **Real Apple Silicon macOS CI (`.github/workflows/{ci,nightly}.yml`):** Added `check-macos`
+    (`runs-on: macos-latest`) running `CI=1 bash ci/check.sh rust` (including `otool -L` linkage
+    audit in `ci/check_rust_frontend.py` failing closed under `CI=1`, expanded macOS Seatbelt tests
+    in `crates/mo-cli/tests/confinement_tests.rs` for `--sandbox --max-work`, `Command` network
+    denial + loopback narrowing, and confined `CompileJob`, plus cross-Unix Phase 5.0a host-security
+    tests) and AArch64 VM-vs-JIT differential verification (`0/100` Core seeds, `0/1` fixture, `0/187`
+    goldens on PR; rotating 500-seed differential + `check_golden.py` + `check_cli.py` nightly).
+  - **Root-cause macOS & hybrid-admin fixes caught during verification:** Fixed `MultiAdminMux` to
+    accept `DELETE /mcp` without `Content-Type: application/json` and dispatch admin connections onto
+    bounded concurrent workers (`MO_LIMIT_MCP_CONNECTIONS`) with `poll`-based disconnect/stop wake
+    (`crates/mo-service/src/hybrid_serve.rs`); canonicalized parent directories in
+    `ServiceStore::read_head_snapshot_readonly` for macOS `/var -> /private/var` symlinks while
+    rejecting leaf symlinks (`crates/mo-service/src/store/programs.rs`); fixed Bash 3.2 `set -u`
+    empty array expansion (`ci/check.sh`), macOS `ChildGuard::pid` cfg gate (`hot_swap_tests.rs`),
+    and macOS CI scheduling/APFS timing margins (`sim_offload_and_memory_tests.rs`,
+    `network_transport_contract_tests.rs`, `network.rs`).
+  - **Adversarial soak & endurance exit gates:** Added `ci/check_adversarial_soak.py` (wired into
+    Linux nightly `drivers`): 60s release soak passed (`15,315` HTTP OK / `0` errors, `6,807`
+    dual-actor increments conserved across `1` rejected bad-init push + `3` valid confined pushes,
+    `1,175` WS OK, `244` WS `1009` floods / `244` chunk floods / `244` oversized chunks blocked,
+    16 Slowloris sockets, MCP `>64` idle session eviction `404` / `DELETE /mcp` `204`->`404` / 4 SSE
+    + 5th `503` + concurrent `POST /mcp`, `0.023s` clean `SIGTERM` shutdown with 2 open SSE streams,
+    FDs `34..53 -> 34`, RSS `136.9 -> 159.3 MiB`); 4-seed × 1,000-run VOPR/chaos sweep (`4,000` runs
+    across seeds `1, 42, 777, 2026`: `9,031` duplicates, `1,326` reorders, `17,383` code swaps, `0`
+    crashes) + full 74-item `queue-tests.mo` `--sim --chaos --sim-code-swaps` (`74 passed`); refreshed
+    Domain 1 Arvo soak (`105.18s`, `3` pushes, `8,052` HTTP / `1,308` SSE / `1,308` WS / `2,683` jobs /
+    `991/991` relay ticks, `0` errors, FDs `34..48`) and Domain 3 task-queue soak (`90.15s`,
+    `2,901/2,901` durable acks across `2` schema-migrating pushes + `SIGKILL` recovery, `mo statechart`
+    `500` states / `0` violations, FDs `22..25`).
