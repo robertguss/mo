@@ -550,3 +550,107 @@ fn manifest_mo_version_constraint_and_default_entry() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_only_supports_exact_precedence_substrings_labels_and_suggestions() {
+    let dir = temp_dir("only-fuzzy-labels");
+    let main_file = dir.join("main.mo");
+    let mut src = String::from(
+        r#"module Main
+
+fn double(x: Int) : Int
+  promise "doubles evenly"
+    result == x + x
+    allows x: 2, result: 4
+    forbids x: 2, result: 5
+  end
+  x + x
+end
+
+test "rejects invalid URL scheme"
+  assert double(3) == 6
+end
+"#,
+    );
+    for idx in 2..=10 {
+        src.push_str(&format!(
+            "\ntest \"case number {idx}\"\n  assert {idx} == {idx}\nend\n"
+        ));
+    }
+    std::fs::write(&main_file, src).expect("write main.mo");
+    let path_str = main_file.display().to_string();
+
+    let exact = Command::new(mo_bin())
+        .args(["test", "--list", "--only", "Main.test.1", &path_str])
+        .output()
+        .expect("exact --only Main.test.1");
+    assert_eq!(exact.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&exact.stdout),
+        "Main.test.1\n",
+        "exact match must not also match Main.test.10"
+    );
+
+    let sub_name = Command::new(mo_bin())
+        .args(["test", "--list", "--only", "double.promise", &path_str])
+        .output()
+        .expect("substring name --only");
+    assert_eq!(sub_name.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&sub_name.stdout),
+        "Main.double.promise.1\n"
+    );
+
+    let sub_label = Command::new(mo_bin())
+        .args(["test", "--list", "--only", "invalid url", &path_str])
+        .output()
+        .expect("substring label --only");
+    assert_eq!(sub_label.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&sub_label.stdout), "Main.test.1\n");
+
+    let sub_promise_label = Command::new(mo_bin())
+        .args(["test", "--list", "--only", "doubles evenly", &path_str])
+        .output()
+        .expect("substring promise label --only");
+    assert_eq!(sub_promise_label.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&sub_promise_label.stdout),
+        "Main.double.promise.1\n"
+    );
+
+    let typo = Command::new(mo_bin())
+        .args([
+            "test",
+            "--list",
+            "--only",
+            "Main.double.promis.1",
+            &path_str,
+        ])
+        .output()
+        .expect("typo --only");
+    assert_eq!(typo.status.code(), Some(2));
+    assert!(typo.stdout.is_empty());
+    assert_eq!(
+        typo.stderr.iter().filter(|&&b| b == b'\n').count(),
+        1,
+        "mistake must stay single-line: {}",
+        String::from_utf8_lossy(&typo.stderr)
+    );
+    let typo_err = String::from_utf8_lossy(&typo.stderr);
+    assert!(
+        typo_err.contains("did you mean:") && typo_err.contains("Main.double.promise.1"),
+        "expected suggestion in stderr: {typo_err}"
+    );
+
+    let newline_pat = Command::new(mo_bin())
+        .args(["test", "--list", "--only", "bad\npattern", &path_str])
+        .output()
+        .expect("control-char --only");
+    assert_eq!(newline_pat.status.code(), Some(2));
+    assert_eq!(
+        newline_pat.stderr.iter().filter(|&&b| b == b'\n').count(),
+        1
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

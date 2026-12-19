@@ -732,7 +732,12 @@ fn evaluate(
     }
 }
 
-fn interrupted(diags: &mut DiagBag, observation: &Observation, deadline: &Deadline) {
+fn interrupted(
+    diags: &mut DiagBag,
+    observation: &Observation,
+    deadline: &Deadline,
+    totals: &mut TestTotals,
+) {
     if deadline.state == DeadlineState::Error {
         let err = std::io::Error::from_raw_os_error(deadline.error);
         let msg = err.to_string();
@@ -743,6 +748,12 @@ fn interrupted(diags: &mut DiagBag, observation: &Observation, deadline: &Deadli
             Some(&msg),
         );
     } else {
+        if deadline.state == DeadlineState::Expired {
+            totals.timed_out += 1;
+            totals
+                .receipt
+                .record_timeout(crate::render::ObservationKind::Promise, false);
+        }
         inability(
             diags,
             observation,
@@ -1004,7 +1015,7 @@ pub fn run_promise_test(
             }
             Err(err) => {
                 let d = Deadline::with_error(err);
-                interrupted(diags, observation, &d);
+                interrupted(diags, observation, &d, totals);
                 return true;
             }
         }
@@ -1168,7 +1179,7 @@ pub fn run_promise_test(
             config.recording.as_ref(),
         );
         if !resolved {
-            interrupted(diags, observation, &deadline.borrow());
+            interrupted(diags, observation, &deadline.borrow(), totals);
             known = false;
             break;
         }
@@ -1222,7 +1233,7 @@ pub fn run_promise_test(
                     &deadline,
                     config.recording.as_ref(),
                 ) {
-                    interrupted(diags, observation, &deadline.borrow());
+                    interrupted(diags, observation, &deadline.borrow(), totals);
                     known = false;
                     failed_schedule = true;
                     break;
@@ -1354,12 +1365,12 @@ pub fn run_promise_test(
     }
 
     if deadline.borrow().state == DeadlineState::Error && known {
-        interrupted(diags, observation, &deadline.borrow());
+        interrupted(diags, observation, &deadline.borrow(), totals);
         known = best.process.is_some();
     }
     let cut = calls == 0 || (config.door_plan && best.process.is_none() && calls < config.calls);
     if known && cut && deadline.borrow().state == DeadlineState::Expired {
-        interrupted(diags, observation, &deadline.borrow());
+        interrupted(diags, observation, &deadline.borrow(), totals);
         known = false;
     }
 

@@ -1421,3 +1421,105 @@ end
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_promise_timeout_counts_in_text_summary_and_receipt() {
+    let dir = temp_dir("promise-timeout-summary");
+    let solo_file = dir.join("solo.mo");
+    std::fs::write(
+        &solo_file,
+        r#"module Solo
+
+fn slow(x: Int) : Int
+  promise "always finishes"
+    result == x
+    allows x: 13, result: 13
+    forbids x: 13, result: 14
+  end
+  if x != 13
+    while true
+    end
+  end
+  x
+end
+"#,
+    )
+    .expect("write solo.mo");
+
+    let solo = Command::new(mo_bin())
+        .args([
+            "test",
+            "--seconds",
+            "1",
+            "--receipt",
+            &solo_file.display().to_string(),
+        ])
+        .output()
+        .expect("run timed-out solo promise");
+    let solo_out = String::from_utf8_lossy(&solo.stdout);
+    let solo_err = String::from_utf8_lossy(&solo.stderr);
+    assert_eq!(solo.status.code(), Some(1), "out={solo_out} err={solo_err}");
+    assert!(solo_err.contains("E1404"), "err={solo_err}");
+    assert!(
+        solo_out.contains("0 passed, 0 failed, 0 stopped, 1 timed out\n"),
+        "expected timed out count in summary: {solo_out}"
+    );
+    assert!(solo_out.contains("verdict: FAIL\n"), "out={solo_out}");
+    assert!(
+        solo_out.contains("promises: 0/1"),
+        "expected timed out promise in receipt total: {solo_out}"
+    );
+
+    let mixed_file = dir.join("mixed.mo");
+    std::fs::write(
+        &mixed_file,
+        r#"module Mixed
+
+fn slow(x: Int) : Int
+  promise "always finishes"
+    result == x
+    allows x: 13, result: 13
+    forbids x: 13, result: 14
+  end
+  if x != 13
+    while true
+    end
+  end
+  x
+end
+
+test "passing sibling"
+  assert slow(13) == 13
+end
+"#,
+    )
+    .expect("write mixed.mo");
+
+    let mixed = Command::new(mo_bin())
+        .args([
+            "test",
+            "--seconds",
+            "1",
+            "--receipt",
+            &mixed_file.display().to_string(),
+        ])
+        .output()
+        .expect("run mixed promise + test");
+    let mixed_out = String::from_utf8_lossy(&mixed.stdout);
+    let mixed_err = String::from_utf8_lossy(&mixed.stderr);
+    assert_eq!(
+        mixed.status.code(),
+        Some(1),
+        "out={mixed_out} err={mixed_err}"
+    );
+    assert!(mixed_err.contains("E1404"), "err={mixed_err}");
+    assert!(
+        mixed_out.contains("1 passed, 0 failed, 0 stopped, 1 timed out\n"),
+        "expected mixed timed out count in summary: {mixed_out}"
+    );
+    assert!(mixed_out.contains("verdict: FAIL\n"), "out={mixed_out}");
+    assert!(mixed_out.contains("promises: 0/1"), "out={mixed_out}");
+    assert!(mixed_out.contains("white-box 1/1"), "out={mixed_out}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -159,10 +159,12 @@ def observations(binary):
         assert items[-1] == {"record": "totals", "errors": 0, "dropped": 0,
                              "passed": 0, "failed": 0, "stopped": 0, "status": 0}
         for selectors in (["--only", "Main.test.1", "--only", "Main.test.1", "--in", "Main"],
-                          ["--only", "Main.test.1"]):
+                          ["--only", "Main.test.1"],
+                          ["--only", "Main.test"],
+                          ["--only", "not run"]):
             result = run(binary, ["test", "--list", *selectors, str(path)], 0)
             assert result.stdout == b"Main.test.1\n" and not result.stderr
-        for selectors in (["--only", "Main.test"], ["--only", "Main.test.10"],
+        for selectors in (["--only", "Main.test.10"],
                           ["--in", "Mai"], ["--in", "Main.Child"],
                           ["--only", "Main.test.1", "--only", "Typo.test.1"]):
             result = run(binary, ["test", "--list", "--json", *selectors, str(path)], 2)
