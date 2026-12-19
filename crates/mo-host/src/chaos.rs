@@ -51,6 +51,7 @@ struct ChaosInner {
     max_clock_jitter_us: i64,
     allowed: Option<BTreeSet<usize>>,
     next_index: usize,
+    rng_used: bool,
     events: Vec<ChaosFaultEvent>,
 }
 
@@ -66,6 +67,9 @@ impl ChaosController {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if count >= 2 {
+            inner.rng_used = true;
+        }
         for remaining in (2..=count).rev() {
             let next = inner.rng.range_u64(remaining as u64) as usize;
             order.swap(remaining - 1, next);
@@ -81,6 +85,7 @@ impl ChaosController {
                 max_clock_jitter_us: config.max_clock_jitter_us.max(0),
                 allowed: config.allowed_faults,
                 next_index: 0,
+                rng_used: false,
                 events: Vec::new(),
             })),
         }
@@ -139,6 +144,14 @@ impl ChaosController {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.events.clone()
+    }
+
+    pub fn exercised(&self) -> bool {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.next_index > 0 || inner.rng_used
     }
 }
 
