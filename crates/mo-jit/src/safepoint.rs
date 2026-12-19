@@ -114,22 +114,42 @@ fn readable_scalars(
     function: u32,
     scalars: &[Option<Scalar>],
 ) -> Result<BTreeMap<u32, Vec<usize>>, LoadError> {
-    let registers: Vec<_> = scalars
-        .iter()
-        .enumerate()
-        .filter_map(|(r, &scalar)| scalar.map(|_| r))
-        .collect();
-    let mut snapshots = BTreeMap::new();
+    let def = &file.functions[function as usize];
+    let mut scalar_to_reg = Vec::new();
+    let mut reg_to_scalar = vec![u32::MAX; scalars.len()];
+    for (r, &scalar) in scalars.iter().enumerate() {
+        if scalar.is_some() {
+            reg_to_scalar[r] = scalar_to_reg.len() as u32;
+            scalar_to_reg.push(r);
+        }
+    }
+    let words = scalar_to_reg.len().div_ceil(64);
+    let mut pc_to_row = vec![u32::MAX; def.code.len()];
+    let mut raw_pcs = Vec::new();
+    let mut raw_bits = Vec::new();
     let mut work = 0usize;
     let result = mo_bytecode::verify::visit_readable(file, function, |pc, readable| {
-        work += registers.len().max(1);
+        work += scalar_to_reg.len().max(1);
         if work > MO_LIMIT_FUNCTION_REGISTER_BLOCKS as usize {
             return false;
         }
-        snapshots.insert(
-            pc,
-            registers.iter().copied().filter(|&r| readable[r]).collect(),
-        );
+        let pc_idx = pc as usize;
+        let row = if pc_to_row[pc_idx] == u32::MAX {
+            let next_row = raw_pcs.len();
+            pc_to_row[pc_idx] = next_row as u32;
+            raw_pcs.push(pc);
+            raw_bits.resize((next_row + 1) * words, 0);
+            next_row * words
+        } else {
+            let existing = (pc_to_row[pc_idx] as usize) * words;
+            raw_bits[existing..existing + words].fill(0);
+            existing
+        };
+        for (s_idx, &r) in scalar_to_reg.iter().enumerate() {
+            if readable[r] {
+                raw_bits[row + (s_idx >> 6)] |= 1u64 << (s_idx & 63);
+            }
+        }
         true
     });
     if work > MO_LIMIT_FUNCTION_REGISTER_BLOCKS as usize {
@@ -139,8 +159,33 @@ fn readable_scalars(
         ));
     }
     result?;
-    live_scalars(file, function, &mut snapshots)?;
-    Ok(snapshots)
+    if words == 0 {
+        return Ok(raw_pcs.into_iter().map(|pc| (pc, Vec::new())).collect());
+    }
+    let mut order: Vec<usize> = (0..raw_pcs.len()).collect();
+    order.sort_unstable_by_key(|&idx| raw_pcs[idx]);
+    let n = order.len();
+    let mut pcs = Vec::with_capacity(n);
+    let mut readable_bits = vec![0u64; n * words];
+    pc_to_row.fill(u32::MAX);
+    for (sorted_idx, &raw_idx) in order.iter().enumerate() {
+        let pc = raw_pcs[raw_idx];
+        pcs.push(pc);
+        pc_to_row[pc as usize] = sorted_idx as u32;
+        let src = raw_idx * words;
+        let dst = sorted_idx * words;
+        readable_bits[dst..dst + words].copy_from_slice(&raw_bits[src..src + words]);
+    }
+    live_scalars_bitset(
+        file,
+        function,
+        &pcs,
+        &pc_to_row,
+        &reg_to_scalar,
+        &scalar_to_reg,
+        words,
+        &readable_bits,
+    )
 }
 
 fn ends_block(op: Opcode) -> bool {
@@ -217,135 +262,37 @@ fn basic_blocks(
     Ok(blocks)
 }
 
-struct Flow<'a> {
-    successors: &'a [u32],
-    uses: Vec<usize>,
-    written: Option<usize>,
-}
-
-fn scalar_flow<'a>(inst: &'a Instruction<'a>, readable: &[usize]) -> Flow<'a> {
-    let info = inst.opcode.info();
-    let mut uses = Vec::new();
-    let mut written = None;
-    for (i, &operand) in inst.operands.iter().enumerate() {
-        let register = operand as usize;
-        let arg = if i < usize::from(info.fixed_count) {
-            info.fixed[i]
-        } else {
-            info.variable
-        };
-        if arg.kind != OperandKind::Register {
-            continue;
-        }
-        match arg.access {
-            OperandAccess::Write | OperandAccess::TokenWrite => written = Some(register),
-            _ if readable.binary_search(&register).is_ok() => uses.push(register),
-            _ => {}
-        }
-    }
-    let successors = match inst.opcode {
-        Opcode::Jump => inst.operands,
-        Opcode::Branch | Opcode::Switch => &inst.operands[1..],
-        Opcode::Ret | Opcode::Stop | Opcode::Fail | Opcode::TailCall | Opcode::TailCallClosure => {
-            &[]
-        }
-        _ => std::slice::from_ref(&inst.next),
-    };
-    Flow {
-        successors,
-        uses,
-        written,
-    }
-}
-
-fn live_scalars(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bitset liveness takes precomputed pc table, scalar register maps, and flat readable bitset"
+)]
+fn live_scalars_bitset(
     file: &BytecodeFile,
     function: u32,
-    snapshots: &mut BTreeMap<u32, Vec<usize>>,
-) -> Result<(), LoadError> {
+    pcs: &[u32],
+    pc_to_idx: &[u32],
+    reg_to_scalar: &[u32],
+    scalar_to_reg: &[usize],
+    words: usize,
+    readable_bits: &[u64],
+) -> Result<BTreeMap<u32, Vec<usize>>, LoadError> {
     let def = &file.functions[function as usize];
-    if def.register_types.len() <= 64 {
-        return live_scalars_u64(file, function, snapshots);
-    }
-    let debug = &file.debug[function as usize].names;
-    let instructions = snapshots
-        .keys()
-        .map(|&pc| Ok((pc, instruction(def, pc)?)))
-        .collect::<Result<BTreeMap<_, _>, LoadError>>()?;
-    let flow: BTreeMap<_, _> = instructions
+    let n = pcs.len();
+    let scalar_debug: Vec<(u32, u32, usize)> = file.debug[function as usize]
+        .names
         .iter()
-        .map(|(&pc, inst)| {
-            let regs = &snapshots[&pc];
-            let mut flow = scalar_flow(inst, regs);
-            flow.uses.extend(debug.iter().filter_map(|name| {
-                let reg = name.reg as usize;
-                (name.code_start <= pc && pc < name.code_end && regs.binary_search(&reg).is_ok())
-                    .then_some(reg)
-            }));
-            (pc, flow)
+        .filter_map(|name| {
+            let s_idx = *reg_to_scalar.get(name.reg as usize)?;
+            (s_idx != u32::MAX).then_some((name.code_start, name.code_end, s_idx as usize))
         })
         .collect();
-    let mut live: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    let mut work = 0usize;
-    loop {
-        let mut changed = false;
-        for (&pc, flow) in flow.iter().rev() {
-            let mut regs = flow.uses.clone();
-            for successor in flow.successors {
-                if let Some(needed) = live.get(successor) {
-                    regs.extend(
-                        needed
-                            .iter()
-                            .copied()
-                            .filter(|reg| Some(*reg) != flow.written),
-                    );
-                }
-            }
-            work += regs.len().max(1);
-            if work > MO_LIMIT_FUNCTION_REGISTER_BLOCKS as usize {
-                return Err(LoadError::limit(
-                    pc,
-                    "JIT liveness exceeds register-block limit",
-                ));
-            }
-            regs.sort_unstable();
-            regs.dedup();
-            regs.retain(|reg| snapshots[&pc].binary_search(reg).is_ok());
-            if live.get(&pc) != Some(&regs) {
-                live.insert(pc, regs);
-                changed = true;
-            }
-        }
-        if !changed {
-            *snapshots = live;
-            return Ok(());
-        }
-    }
-}
-
-fn live_scalars_u64(
-    file: &BytecodeFile,
-    function: u32,
-    snapshots: &mut BTreeMap<u32, Vec<usize>>,
-) -> Result<(), LoadError> {
-    let def = &file.functions[function as usize];
-    let debug = &file.debug[function as usize].names;
-    let pcs: Vec<u32> = snapshots.keys().copied().collect();
-    let n = pcs.len();
-    let mut readable_mask = vec![0u64; n];
-    let mut use_mask = vec![0u64; n];
-    let mut kill_mask = vec![0u64; n];
+    let mut use_bits = vec![0u64; n * words];
+    let mut kill_bits = vec![0u64; n * words];
     let mut succs: Vec<Vec<usize>> = Vec::with_capacity(n);
     for (i, &pc) in pcs.iter().enumerate() {
-        let mut rmask = 0u64;
-        for &r in &snapshots[&pc] {
-            rmask |= 1u64 << r;
-        }
-        readable_mask[i] = rmask;
+        let base = i * words;
         let inst = instruction(def, pc)?;
         let info = inst.opcode.info();
-        let mut umask = 0u64;
-        let mut kmask = 0u64;
         for (op_i, &operand) in inst.operands.iter().enumerate() {
             let arg = if op_i < usize::from(info.fixed_count) {
                 info.fixed[op_i]
@@ -355,20 +302,28 @@ fn live_scalars_u64(
             if arg.kind != OperandKind::Register {
                 continue;
             }
-            let bit = 1u64 << (operand as usize);
+            let Some(&s_idx) = reg_to_scalar.get(operand as usize) else {
+                continue;
+            };
+            if s_idx == u32::MAX {
+                continue;
+            }
+            let s = s_idx as usize;
+            let word = base + (s >> 6);
+            let bit = 1u64 << (s & 63);
             match arg.access {
-                OperandAccess::Write | OperandAccess::TokenWrite => kmask |= bit,
-                _ if rmask & bit != 0 => umask |= bit,
+                OperandAccess::Write | OperandAccess::TokenWrite => kill_bits[word] |= bit,
+                _ if readable_bits[word] & bit != 0 => use_bits[word] |= bit,
                 _ => {}
             }
         }
-        for name in debug {
-            if name.code_start <= pc && pc < name.code_end {
-                umask |= rmask & (1u64 << (name.reg as usize));
+        for &(start, end, s) in &scalar_debug {
+            if start <= pc && pc < end {
+                let word = base + (s >> 6);
+                let bit = 1u64 << (s & 63);
+                use_bits[word] |= readable_bits[word] & bit;
             }
         }
-        use_mask[i] = umask;
-        kill_mask[i] = kmask;
         let targets: &[u32] = match inst.opcode {
             Opcode::Jump => inst.operands,
             Opcode::Branch | Opcode::Switch => &inst.operands[1..],
@@ -381,48 +336,84 @@ fn live_scalars_u64(
         };
         let mut out = Vec::with_capacity(targets.len());
         for &t in targets {
-            if let Ok(idx) = pcs.binary_search(&t) {
-                out.push(idx);
+            if let Some(&idx) = pc_to_idx.get(t as usize)
+                && idx != u32::MAX
+            {
+                out.push(idx as usize);
             }
         }
         succs.push(out);
     }
-    let mut live = vec![0u64; n];
+    let live = solve_liveness_bitset(pcs, words, readable_bits, &use_bits, &kill_bits, &succs)?;
+    Ok(decode_live_snapshots(pcs, words, &live, scalar_to_reg))
+}
+
+fn solve_liveness_bitset(
+    pcs: &[u32],
+    words: usize,
+    readable_bits: &[u64],
+    use_bits: &[u64],
+    kill_bits: &[u64],
+    succs: &[Vec<usize>],
+) -> Result<Vec<u64>, LoadError> {
+    let n = pcs.len();
+    let mut live = vec![0u64; n * words];
+    let mut next_row = vec![0u64; words];
     let mut work = 0usize;
     loop {
         let mut changed = false;
         for i in (0..n).rev() {
-            let mut next = use_mask[i];
-            let keep = !kill_mask[i];
+            let base = i * words;
+            next_row.copy_from_slice(&use_bits[base..base + words]);
             for &s in &succs[i] {
-                next |= live[s] & keep;
+                let s_base = s * words;
+                for w in 0..words {
+                    next_row[w] |= live[s_base + w] & !kill_bits[base + w];
+                }
             }
-            next &= readable_mask[i];
-            work += (next.count_ones() as usize).max(1);
+            let mut count = 0usize;
+            for w in 0..words {
+                next_row[w] &= readable_bits[base + w];
+                count += next_row[w].count_ones() as usize;
+            }
+            work += count.max(1);
             if work > MO_LIMIT_FUNCTION_REGISTER_BLOCKS as usize {
                 return Err(LoadError::limit(
                     pcs[i],
                     "JIT liveness exceeds register-block limit",
                 ));
             }
-            if live[i] != next {
-                live[i] = next;
+            let row_slice = &mut live[base..base + words];
+            if row_slice != next_row.as_slice() {
+                row_slice.copy_from_slice(&next_row);
                 changed = true;
             }
         }
         if !changed {
-            break;
+            return Ok(live);
         }
     }
+}
+
+fn decode_live_snapshots(
+    pcs: &[u32],
+    words: usize,
+    live: &[u64],
+    scalar_to_reg: &[usize],
+) -> BTreeMap<u32, Vec<usize>> {
+    let mut snapshots = BTreeMap::new();
     for (i, &pc) in pcs.iter().enumerate() {
-        let mut bits = live[i];
-        let regs = snapshots.get_mut(&pc).unwrap_or_else(|| unreachable!());
-        regs.clear();
-        while bits != 0 {
-            let r = bits.trailing_zeros() as usize;
-            regs.push(r);
-            bits &= bits - 1;
+        let base = i * words;
+        let mut regs = Vec::new();
+        for w in 0..words {
+            let mut bits = live[base + w];
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                regs.push(scalar_to_reg[(w << 6) + bit]);
+                bits &= bits - 1;
+            }
         }
+        snapshots.insert(pc, regs);
     }
-    Ok(())
+    snapshots
 }
