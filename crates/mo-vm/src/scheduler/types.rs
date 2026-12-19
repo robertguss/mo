@@ -722,6 +722,7 @@ pub(crate) enum LocalWait {
     HttpAccept {
         io_id: u64,
         cancel: Arc<AtomicBool>,
+        upgrade_wake: Arc<AtomicBool>,
         budget: Arc<ChildBudget>,
         seed: Option<WorkerClosureSeed>,
         child_heap_limit: usize,

@@ -2442,3 +2442,126 @@ end
     );
     Ok(())
 }
+
+fn long_accept_http_program(version: &str) -> String {
+    format!(
+        r##"module Main
+use HttpServer
+use Process
+
+struct State
+  n: Int
+end
+
+durable actor Ping
+  state State = State(n: 0)
+  calls get
+end
+
+fn get(s: State, _t: Time) : Int
+  s.n
+end
+
+fn handle_ex(ex: HttpServer.Exchange) : Unit
+  case HttpServer.request(ex)
+    Ok(_):
+      case HttpServer.respond(ex, HttpServer.text(200, "{version}"))
+        Ok(_): Unit
+        Error(_): Unit
+      end
+    Error(_): Unit
+  end
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, _ping: Ping)
+  port_text = env.get("MO_TEST_PORT") or "0"
+  port = port_text.to_int or 0
+  listener = HttpServer.listen(http, HttpServer.config("127.0.0.1", port)) or stop "listen"
+  while not Process.code_upgraded?(procs)
+    case listener.accept_spawn(procs, 10.seconds, handle_ex)
+      Ok(_): Unit
+      Error(HttpServer.TimedOut): Unit
+      Error(HttpServer.TooManyConnections): Unit
+      Error(HttpServer.ConnectionClosed): return Unit
+      Error(_): return Unit
+    end
+  end
+end
+"##
+    )
+}
+
+#[test]
+fn live_mo_serve_wakes_old_http_accept_immediately_on_upgrade() -> TestResult<()> {
+    let dir = TempDir::new("http-accept-upgrade-wake")?;
+    let v1_dir = dir.path().join("v1");
+    let v2_dir = dir.path().join("v2");
+    let v3_dir = dir.path().join("v3");
+    let data_dir = dir.path().join("data");
+    fs::create_dir_all(&v1_dir)?;
+    fs::create_dir_all(&v2_dir)?;
+    fs::create_dir_all(&v3_dir)?;
+    fs::create_dir_all(&data_dir)?;
+    fs::write(v1_dir.join("main.mo"), long_accept_http_program("v1"))?;
+    fs::write(v2_dir.join("main.mo"), long_accept_http_program("v2"))?;
+    fs::write(v3_dir.join("main.mo"), long_accept_http_program("v3"))?;
+
+    let admin_socket = dir.path().join("admin.sock");
+    let ready_file = dir.path().join("ready.json");
+    let mut cmd = Command::new(mo_bin());
+    cmd.args([
+        "serve",
+        v1_dir.join("main.mo").to_str().ok_or("v1 path")?,
+        "--data",
+        data_dir.to_str().ok_or("data path")?,
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--schedulers",
+        "2",
+        "--admin-socket",
+        admin_socket.to_str().ok_or("sock path")?,
+        "--ready-file",
+        ready_file.to_str().ok_or("ready path")?,
+    ]);
+    cmd.env("MO_TEST_PORT", "0");
+    let mut serve = ChildGuard(Some(cmd.spawn()?));
+    let port = wait_for_ready_port(&ready_file, &mut serve)?;
+    let _ = wait_for_http_prefix(port, "/ver", "v1")?;
+
+    let push2 = Command::new(mo_bin())
+        .args([
+            "push",
+            v2_dir.join("main.mo").to_str().ok_or("v2 path")?,
+            "--admin-socket",
+            admin_socket.to_str().ok_or("sock path")?,
+        ])
+        .output()?;
+    assert!(
+        push2.status.success(),
+        "push v2 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&push2.stdout),
+        String::from_utf8_lossy(&push2.stderr)
+    );
+
+    let push3 = Command::new(mo_bin())
+        .args([
+            "push",
+            v3_dir.join("main.mo").to_str().ok_or("v3 path")?,
+            "--admin-socket",
+            admin_socket.to_str().ok_or("sock path")?,
+        ])
+        .output()?;
+    assert!(
+        push3.status.success(),
+        "push v3 without --force-purge must succeed when v1 waited on a 10s HttpAccept: stdout={} stderr={}",
+        String::from_utf8_lossy(&push3.stdout),
+        String::from_utf8_lossy(&push3.stderr)
+    );
+    let _ = wait_for_http_prefix(port, "/ver", "v3")?;
+
+    let exit = serve.terminate_and_wait()?;
+    assert!(exit.success(), "mo serve should exit 0 on SIGTERM");
+    Ok(())
+}
