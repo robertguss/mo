@@ -4,7 +4,7 @@ mod ops;
 mod wire;
 
 use std::collections::VecDeque;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -952,18 +952,20 @@ fn build_open_fake_ok(
     Ok(heap.make_result(types, result_ty, Ok(tup))?)
 }
 
-fn parse_ip_host(host: &str) -> Option<IpAddr> {
+fn resolve_bind_ip(host: &str) -> Option<IpAddr> {
     let stripped = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
+    if stripped.eq_ignore_ascii_case("localhost") {
+        return Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
     stripped.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
 }
 
 fn hosts_match(rule_host: &str, req_host: &str) -> bool {
-    match (parse_ip_host(rule_host), parse_ip_host(req_host)) {
+    match (resolve_bind_ip(rule_host), resolve_bind_ip(req_host)) {
         (Some(a), Some(b)) => a == b,
-        (None, None) => rule_host.eq_ignore_ascii_case(req_host),
         _ => false,
     }
 }
@@ -1714,6 +1716,14 @@ fn op_listen(
             &HttpServerErr::BindDenied(host, port_i64),
         );
     };
+    let Some(bind_ip) = resolve_bind_ip(&host) else {
+        return make_http_err(
+            heap,
+            types,
+            result_ty,
+            &HttpServerErr::BindDenied(host, port_i64),
+        );
+    };
     if !bind_allowed(&cap.allowed_binds, &host, port) {
         return make_http_err(
             heap,
@@ -1785,9 +1795,10 @@ fn op_listen(
     };
 
     let is_tls = tls_cfg.is_some();
+    let bind_addr = SocketAddr::new(bind_ip, port);
     let listener = match RealListenerInner::bind(
         &host,
-        port,
+        bind_addr,
         tls_cfg,
         max_body_bytes,
         idle_timeout_ms,

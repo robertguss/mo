@@ -241,12 +241,15 @@ use Command
 
 fn main(console: Console, cmd: Command, net: Network) : Unit
   py_default = cmd.allow_programs(["python3"])
-  py_loop = py_default.allow_loopback(net)
+  py_unnarrowed = py_default.allow_loopback(net)
+  py_loop = py_default.allow_loopback(net.allow_hosts(["127.0.0.1"]))
   py_disallowed = py_default.allow_loopback(net.allow_hosts(["example.com"]))
 
   probe = "import socket, sys\ntry:\n with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=2) as s:\n  if len(sys.argv) > 2:\n   s.sendall(b'ping-loopback')\n   print('OPEN:' + s.recv(64).decode())\n  else:\n   print('OPEN')\nexcept PermissionError:\n print('BLOCKED')\n"
   assert py_default.run("python3", ["-c", probe, "{loop_port}"], 5.seconds) is Ok(default)
   assert default.stdout.trim == "BLOCKED"
+  assert py_unnarrowed.run("python3", ["-c", probe, "{loop_port}"], 5.seconds) is Ok(unnarrowed)
+  assert unnarrowed.stdout.trim == "BLOCKED"
   assert py_disallowed.run("python3", ["-c", probe, "{loop_port}"], 5.seconds) is Ok(disallowed)
   assert disallowed.stdout.trim == "BLOCKED"
   assert py_loop.run("python3", ["-c", probe, "{loop_port}", "echo"], 5.seconds) is Ok(loopback)
@@ -496,7 +499,7 @@ use Http
 use Json
 
 fn main(console: Console, cmd: Command, files: Files, clock: Clock, net: Network) : Unit
-  mo_cmd = cmd.allow_programs(["mo"]).allow_loopback(net)
+  mo_cmd = cmd.allow_programs(["mo"]).allow_loopback(net.allow_hosts(["127.0.0.1"]))
   srv = case mo_cmd.spawn(
     "mo",
     ["serve", "app.mo", "--port", "0", "--data", "data", "--ready-file", "ready.json"]

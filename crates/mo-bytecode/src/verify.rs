@@ -1517,11 +1517,13 @@ fn compute_required_summaries(g: &mut CallGraph, nodes: usize, required: &mut [u
 }
 
 fn verify_program_init(file: &BytecodeFile) -> Result<ProgramInit, LoadError> {
-    let nodes = file.functions.len();
+    let fn_count = file.functions.len();
+    let type_count = file.types.items.len();
+    let total_nodes = fn_count + type_count;
     let mut global_rank = vec![0u32; file.globals.len()];
-    let mut init_rank = vec![0u32; nodes];
-    let mut required = vec![0u32; nodes];
-    let mut g = CallGraph::new(nodes);
+    let mut init_rank = vec![0u32; fn_count];
+    let mut required = vec![0u32; total_nodes];
+    let mut g = CallGraph::new(total_nodes);
 
     for (i, &fn_idx) in file.init.iter().enumerate() {
         let fn_def = &file.functions[fn_idx as usize];
@@ -1565,6 +1567,95 @@ fn verify_program_init(file: &BytecodeFile) -> Result<ProgramInit, LoadError> {
         }
     }
 
+    let mut init_reachable = vec![false; fn_count];
+    let mut worklist: Vec<usize> = Vec::with_capacity(file.init.len());
+    for &fn_idx in &file.init {
+        let idx = fn_idx as usize;
+        if !init_reachable[idx] {
+            init_reachable[idx] = true;
+            worklist.push(idx);
+        }
+    }
+    let mut init_closures: Vec<Vec<u32>> = vec![Vec::new(); type_count];
+    let mut called_types = vec![false; type_count];
+    while let Some(i) = worklist.pop() {
+        let fn_def = &file.functions[i];
+        let mut pc = 0u32;
+        while (pc as usize) < fn_def.code.len() {
+            let head = fn_def.code[pc as usize];
+            let op_num = (head & OPCODE_MASK) as u16;
+            if op_num == Opcode::Call.number() {
+                let callee = fn_def.code[pc as usize + 2] as usize;
+                if !init_reachable[callee] {
+                    init_reachable[callee] = true;
+                    worklist.push(callee);
+                }
+            } else if op_num == Opcode::TailCall.number() {
+                let callee = fn_def.code[pc as usize + 1] as usize;
+                if !init_reachable[callee] {
+                    init_reachable[callee] = true;
+                    worklist.push(callee);
+                }
+            } else if op_num == Opcode::MakeClosure.number() {
+                let dst = fn_def.code[pc as usize + 1] as usize;
+                let callee = fn_def.code[pc as usize + 2];
+                let ty = fn_def.register_types[dst] as usize;
+                if !init_closures[ty].contains(&callee) {
+                    init_closures[ty].push(callee);
+                    if called_types[ty] && !init_reachable[callee as usize] {
+                        init_reachable[callee as usize] = true;
+                        worklist.push(callee as usize);
+                    }
+                }
+            } else if op_num == Opcode::Const.number() {
+                let const_idx = fn_def.code[pc as usize + 2] as usize;
+                let c = &file.constants[const_idx];
+                if let ConstantValue::Closure(callee) = c.value {
+                    let ty = c.ty as usize;
+                    if !init_closures[ty].contains(&callee) {
+                        init_closures[ty].push(callee);
+                        if called_types[ty] && !init_reachable[callee as usize] {
+                            init_reachable[callee as usize] = true;
+                            worklist.push(callee as usize);
+                        }
+                    }
+                }
+            } else if op_num == Opcode::CallClosure.number() {
+                let cl_reg = fn_def.code[pc as usize + 2] as usize;
+                let ty = fn_def.register_types[cl_reg] as usize;
+                if !called_types[ty] {
+                    called_types[ty] = true;
+                    for &callee in &init_closures[ty] {
+                        if !init_reachable[callee as usize] {
+                            init_reachable[callee as usize] = true;
+                            worklist.push(callee as usize);
+                        }
+                    }
+                }
+            } else if op_num == Opcode::TailCallClosure.number() {
+                let cl_reg = fn_def.code[pc as usize + 1] as usize;
+                let ty = fn_def.register_types[cl_reg] as usize;
+                if !called_types[ty] {
+                    called_types[ty] = true;
+                    for &callee in &init_closures[ty] {
+                        if !init_reachable[callee as usize] {
+                            init_reachable[callee as usize] = true;
+                            worklist.push(callee as usize);
+                        }
+                    }
+                }
+            }
+            pc = next_pc(fn_def, pc)?;
+        }
+    }
+
+    for (ty, callees) in init_closures.iter().enumerate() {
+        let type_node = (fn_count + ty) as u32;
+        for &callee in callees {
+            g.add(type_node, callee);
+        }
+    }
+
     for (i, fn_def) in file.functions.iter().enumerate() {
         let mut pc = 0u32;
         while (pc as usize) < fn_def.code.len() {
@@ -1579,12 +1670,20 @@ fn verify_program_init(file: &BytecodeFile) -> Result<ProgramInit, LoadError> {
                 g.add(i as u32, fn_def.code[pc as usize + 2]);
             } else if op_num == Opcode::TailCall.number() {
                 g.add(i as u32, fn_def.code[pc as usize + 1]);
+            } else if op_num == Opcode::CallClosure.number() {
+                let cl_reg = fn_def.code[pc as usize + 2] as usize;
+                let ty = fn_def.register_types[cl_reg] as usize;
+                g.add(i as u32, (fn_count + ty) as u32);
+            } else if op_num == Opcode::TailCallClosure.number() {
+                let cl_reg = fn_def.code[pc as usize + 1] as usize;
+                let ty = fn_def.register_types[cl_reg] as usize;
+                g.add(i as u32, (fn_count + ty) as u32);
             }
             pc = next_pc(fn_def, pc)?;
         }
     }
 
-    compute_required_summaries(&mut g, nodes, &mut required);
+    compute_required_summaries(&mut g, total_nodes, &mut required);
 
     Ok(ProgramInit {
         global_rank,
@@ -2198,6 +2297,14 @@ impl<'a> Flow<'a> {
                 Opcode::Global => program.global_rank[a[1] as usize],
                 Opcode::Call => program.required[a[1] as usize],
                 Opcode::TailCall => program.required[a[0] as usize],
+                Opcode::CallClosure => {
+                    let ty = self.fn_def.register_types[a[1] as usize] as usize;
+                    program.required[self.file.functions.len() + ty]
+                }
+                Opcode::TailCallClosure => {
+                    let ty = self.fn_def.register_types[a[0] as usize] as usize;
+                    program.required[self.file.functions.len() + ty]
+                }
                 _ => 0,
             };
             let available = program.init_rank[self.fn_idx as usize] - 1 + state[reg_count];
@@ -2771,9 +2878,27 @@ fn verify_closure_capability_flow(
                         add_edge(&mut edges, total_regs + ty, dst);
                     }
                 }
-                Opcode::CaseField | Opcode::Global | Opcode::Host if is_fn_reg(f, a[0]) => {
+                Opcode::CaseField
+                | Opcode::Global
+                | Opcode::MapVal
+                | Opcode::MapKey
+                | Opcode::SetElem
+                    if is_fn_reg(f, a[0]) =>
+                {
                     let ty = f.register_types[a[0] as usize] as usize;
                     add_edge(&mut edges, total_regs + ty, base + a[0] as usize);
+                }
+                Opcode::Host => {
+                    if is_fn_reg(f, a[0]) {
+                        let ty = f.register_types[a[0] as usize] as usize;
+                        add_edge(&mut edges, total_regs + ty, base + a[0] as usize);
+                    }
+                    for &r in &a[2..] {
+                        if is_fn_reg(f, r) {
+                            let ty = f.register_types[r as usize] as usize;
+                            add_edge(&mut edges, base + r as usize, total_regs + ty);
+                        }
+                    }
                 }
                 Opcode::Prim => {
                     if is_fn_reg(f, a[0]) {
