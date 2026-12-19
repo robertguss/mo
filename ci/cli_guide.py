@@ -11,6 +11,7 @@ from cli_common import (
 flags = {
     "--json": ([], {"check", "run", "test", "fix", "doc", "replay", "query", "history", "push", "diff", "kit", "statechart", "bench"}),
     "--list": ([], {"test", "doc"}),
+    "--check": ([], {"format"}),
     "--dry-run": ([], {"fix", "kit"}),
     "--force": ([], {"kit"}),
     "--dir": (["."], {"kit"}),

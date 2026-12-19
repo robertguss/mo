@@ -1050,13 +1050,10 @@ using the alias. A module may
 declare a type with its own name, as the module `Account` declares `Account`:
 `Account.open(...)` calls the module's function, and `Account` in a type is the
 type. There are no wildcards. A clash between names or aliases is an error that suggests the
-qualified form, and so is a cycle of modules that use each other. The
-library's `Command`, `Crypto`, `Date`, `Http`, `HttpServer`, `JobPool`, `Json`, `Mcp`, `Process`, `PubSub`, `Supervisor`, `Task`, `Unicode16` and `Web` modules are used the same way. Every
-library module reserves its name, so a program can't declare a module named
-`Command`, `Crypto`, `Date`, `FileError`, `Files`, `Http`, `HttpServer`, `JobPool`, `Json`, `List`, `Map`, `Mcp`, `Option`, `Process`, `PubSub`, `ReadFiles`,
-`Result`, `Set`, `Supervisor`, `Task`, `Text`, `Time`, `Unicode16` or `Web`. The built-in `Actor` and `Sqlite` modules also reserve their names. When a `mo.toml` manifest sits in
-the entry module's folder or an ancestor folder (with `[package]` `name = "..."`
-and optional `[dependencies]` entries `pkg = { path = "../dir" }` with optional
+qualified form, and so is a cycle of modules that use each other. The library's `BTreeMap`, `Base64`, `Cli`, `Command`, `Compress`, `Crypto`, `Csv`, `Date`, `Http`, `HttpServer`, `JobPool`, `Json`, `Mcp`, `Ndjson`, `Network`, `Path`, `PriorityQueue`, `Process`, `PubSub`, `Regex`, `Sqlite`, `Supervisor`, `Task`, `Toml`, `Tz`, `Unicode16`, `Url`, `Uuid`, `Web` and `Websocket` modules are used the same way. Every library module reserves its name, so a program can't declare a module named `BTreeMap`, `Base64`, `BigInt`, `Bytes`, `BytesBuilder`, `Cli`, `Command`, `Compress`, `Crypto`, `Csv`, `Date`, `FileError`, `Files`, `Float`, `Http`, `HttpServer`, `Inspect`, `JobPool`, `Json`, `List`, `Map`, `Mcp`, `Ndjson`, `Network`, `Option`, `Path`, `PriorityQueue`, `Process`, `PubSub`, `ReadFiles`, `Regex`, `Result`, `Set`, `Sqlite`, `Supervisor`, `Task`, `Text`, `Time`, `Toml`, `Tz`, `Unicode16`, `Url`, `Uuid`, `Web` or `Websocket`. The built-in `Actor` module also reserves its name. When a `mo.toml` manifest sits in
+the entry module's folder or an ancestor folder (with `[package]` `name = "..."`,
+optional `version = "..."`, `mo = ">=0.9.5"` toolchain constraint, `entry = "src/main.mo"`
+default entry file, and optional `[dependencies]` entries `pkg = { path = "../dir" }` with optional
 `src = "..."`), module names are scoped per package (`(PackageId, LocalName)`):
 `use` resolves first in the built-in library, then inside the importing package's
 own roots, and finally across that package's declared `[dependencies]`. In a
@@ -1949,7 +1946,7 @@ and `--force-purge`) to a running durable actor and hot-swaps live `process`es
 via two-version bytecode retention.
 `mo fetch --admin-socket PATH [--actor NAME] --export state|failure ID --out FILE`,
 run on the same host, saves an export of the state or of one retained failure
-over the admin socket to a new private file. `mo format` and `mo fix` rewrite the files they are given, and `mo format --stdin` formats standard input to standard output. `mo deps [--update]` fetches and locks git dependencies (including SemVer MVS `version` requirements and `subdir` monorepo subpackages) into `.mo/deps` and `mo.lock` (section 10.3), `mo kit list|show|add [NAME] [--dir PATH] [--from DIR] [--dry-run] [--force] [--json]` lists, inspects, and copies offline embedded or local `--from` owned kit source files directly into a project directory without modifying `mo.toml`, `mo mcp` runs the stdio MCP tool server for coding agents, and `mo lsp` runs the stdio Language Server Protocol server for editors.
+over the admin socket to a new private file. `mo format` and `mo fix` rewrite the files they are given, `mo format --check` checks formatting without rewriting (exiting 1 if any file would change), and `mo format --stdin` formats standard input to standard output. `mo deps [--update]` fetches and locks git dependencies (including SemVer MVS `version` requirements and `subdir` monorepo subpackages) into `.mo/deps` and `mo.lock` (section 10.3), `mo kit list|show|add [NAME...] [--dir PATH] [--from DIR] [--dry-run] [--force] [--json]` lists, inspects, and atomically copies offline embedded (including transitive `requires`) or local `--from` owned kit source files directly into a project directory without modifying `mo.toml`, `mo mcp` runs the stdio MCP tool server for coding agents, and `mo lsp` runs the stdio Language Server Protocol server for editors.
 `mo guide` needs no file. It prints a short guide for agents writing Mo,
 matched to the installed version: how to work with the `mo` command, a small
 complete program with its tests, and when a task is done. `mo guide operations`

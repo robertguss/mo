@@ -314,7 +314,7 @@ pub fn run_kit(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32
         "add" => run_add(cli, output, errors),
         _ => fail_kit_usage(
             cli,
-            "usage: mo kit <list | show <name> | add <name> [--dir PATH] [--from DIR] [--dry-run] [--force]>",
+            "usage: mo kit <list | show <name> | add <name...> [--dir PATH] [--from DIR] [--dry-run] [--force]>",
             output,
             errors,
         ),
@@ -422,8 +422,77 @@ fn run_show(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     0
 }
 
+fn resolve_kit_graph(
+    roots: Vec<LoadedKit>,
+) -> Result<(Vec<LoadedKit>, HashSet<String>), (i32, String)> {
+    let explicit: HashSet<String> = roots.iter().map(|k| k.name.clone()).collect();
+    let mut ordered = Vec::new();
+    let mut visited = HashSet::new();
+    let mut visiting = HashSet::new();
+
+    fn visit(
+        kit: LoadedKit,
+        visited: &mut HashSet<String>,
+        visiting: &mut HashSet<String>,
+        ordered: &mut Vec<LoadedKit>,
+    ) -> Result<(), (i32, String)> {
+        if visited.contains(&kit.name) {
+            return Ok(());
+        }
+        if !visiting.insert(kit.name.clone()) {
+            return Err((1, format!("cyclic kit dependency involving '{}'", kit.name)));
+        }
+        for req in &kit.requires {
+            if !visited.contains(req) {
+                let dep = find_embedded_kit(req).map_err(|e| (1, e))?;
+                visit(dep, visited, visiting, ordered)?;
+            }
+        }
+        visiting.remove(&kit.name);
+        visited.insert(kit.name.clone());
+        ordered.push(kit);
+        Ok(())
+    }
+
+    for kit in roots {
+        visit(kit, &mut visited, &mut visiting, &mut ordered)?;
+    }
+    Ok((ordered, explicit))
+}
+
+fn resolve_add_kits(cli: &Cli) -> Result<(Vec<LoadedKit>, HashSet<String>), (i32, String)> {
+    let name_args: Vec<&str> = cli
+        .files
+        .iter()
+        .skip(1)
+        .map(|b| {
+            std::str::from_utf8(b).map_err(|_| (2, "kit name must be valid UTF-8".to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let roots = match (&cli.kit.from, name_args.is_empty()) {
+        (Some(_), false) => {
+            return Err((
+                2,
+                "pass either kit name(s) or --from DIR, not both".to_string(),
+            ));
+        }
+        (None, true) => return Err((2, "specify a kit name or --from DIR".to_string())),
+        (Some(from_bytes), true) => {
+            vec![load_local_kit(&bytes_to_path(from_bytes)).map_err(|e| (1, e))?]
+        }
+        (None, false) => {
+            let mut loaded = Vec::with_capacity(name_args.len());
+            for name in name_args {
+                loaded.push(find_embedded_kit(name).map_err(|e| (1, e))?);
+            }
+            loaded
+        }
+    };
+    resolve_kit_graph(roots)
+}
+
 fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
-    let kit = match resolve_target_kit(cli) {
+    let (resolved_kits, explicit_names) = match resolve_add_kits(cli) {
         Ok(k) => k,
         Err((status, msg)) => return fail_kit_status(cli, status, &msg, output, errors),
     };
@@ -467,24 +536,59 @@ fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
         }
     }
 
-    let mut conflicts = Vec::new();
+    let mut kits_to_install = Vec::with_capacity(resolved_kits.len());
     let mut unsafe_targets = Vec::new();
-    for f in &kit.files {
-        let target = dest_dir.join(&f.name);
-        if let Ok(meta) = fs::symlink_metadata(&target) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                unsafe_targets.push(target.display().to_string());
-            } else {
-                conflicts.push(target.display().to_string());
+    let mut conflicts = Vec::new();
+    let mut duplicate_files = Vec::new();
+    let mut planned_files = HashSet::new();
+
+    for kit in resolved_kits {
+        let is_explicit = explicit_names.contains(&kit.name);
+        let mut kit_existing = Vec::new();
+        let mut kit_unsafe = Vec::new();
+        for f in &kit.files {
+            let target = dest_dir.join(&f.name);
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    kit_unsafe.push(target.display().to_string());
+                } else {
+                    kit_existing.push(target.display().to_string());
+                }
             }
         }
+        if !kit_unsafe.is_empty() {
+            unsafe_targets.extend(kit_unsafe);
+            continue;
+        }
+        if !is_explicit && !cli.kit.force && kit_existing.len() == kit.files.len() {
+            continue;
+        }
+        conflicts.extend(kit_existing);
+        for f in &kit.files {
+            if !planned_files.insert(f.name.clone()) {
+                duplicate_files.push(f.name.clone());
+            }
+        }
+        kits_to_install.push(kit);
     }
+
     if !unsafe_targets.is_empty() {
         return fail_kit(
             cli,
             &format!(
                 "refusing to overwrite symbolic link or non-regular target(s): {}",
                 unsafe_targets.join(", ")
+            ),
+            output,
+            errors,
+        );
+    }
+    if !duplicate_files.is_empty() {
+        return fail_kit(
+            cli,
+            &format!(
+                "refusing to install kits with conflicting file name(s): {}",
+                duplicate_files.join(", ")
             ),
             output,
             errors,
@@ -502,7 +606,8 @@ fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
         );
     }
 
-    let mut written_paths = Vec::with_capacity(kit.files.len());
+    let mut per_kit_written: Vec<(&LoadedKit, Vec<String>)> =
+        Vec::with_capacity(kits_to_install.len());
     if !cli.dry_run {
         if let Err(e) = fs::create_dir_all(&dest_dir) {
             return fail_kit(
@@ -513,75 +618,90 @@ fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
             );
         }
         let dir_bytes = dest_dir.as_os_str().as_encoded_bytes();
-        for f in &kit.files {
-            let target = dest_dir.join(&f.name);
-            let write_res = if cli.kit.force {
-                write_atomic_file(
-                    dir_bytes,
-                    &f.name,
-                    target.as_os_str().as_encoded_bytes(),
-                    f.content.as_bytes(),
-                    0o644,
-                )
-            } else {
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&target)
-                    .and_then(|mut file| file.write_all(f.content.as_bytes()))
-                    .map_err(|e| e.to_string())
-            };
-            if let Err(e) = write_res {
-                return fail_kit(
-                    cli,
-                    &format!("cannot write '{}': {e}", target.display()),
-                    output,
-                    errors,
-                );
+        for kit in &kits_to_install {
+            let mut written_paths = Vec::with_capacity(kit.files.len());
+            for f in &kit.files {
+                let target = dest_dir.join(&f.name);
+                let write_res = if cli.kit.force {
+                    write_atomic_file(
+                        dir_bytes,
+                        &f.name,
+                        target.as_os_str().as_encoded_bytes(),
+                        f.content.as_bytes(),
+                        0o644,
+                    )
+                } else {
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&target)
+                        .and_then(|mut file| file.write_all(f.content.as_bytes()))
+                        .map_err(|e| e.to_string())
+                };
+                if let Err(e) = write_res {
+                    return fail_kit(
+                        cli,
+                        &format!("cannot write '{}': {e}", target.display()),
+                        output,
+                        errors,
+                    );
+                }
+                written_paths.push(target.display().to_string());
             }
-            written_paths.push(target.display().to_string());
+            per_kit_written.push((kit, written_paths));
         }
     } else {
-        for f in &kit.files {
-            written_paths.push(dest_dir.join(&f.name).display().to_string());
+        for kit in &kits_to_install {
+            let written_paths: Vec<String> = kit
+                .files
+                .iter()
+                .map(|f| dest_dir.join(&f.name).display().to_string())
+                .collect();
+            per_kit_written.push((kit, written_paths));
         }
     }
 
     if cli.json {
         let _ = write_version(output, Command::Kit);
-        let mut line = String::from("{\"record\":\"kit-add\",\"kit\":");
-        push_json_string(&mut line, &kit.name);
-        line.push_str(",\"dir\":");
-        push_json_string(&mut line, &dest_dir.display().to_string());
-        line.push_str(",\"dry_run\":");
-        line.push_str(if cli.dry_run { "true" } else { "false" });
-        line.push_str(",\"requires\":");
-        push_json_str_list(&mut line, &kit.requires);
-        line.push_str(",\"files\":");
-        push_json_str_list(&mut line, &written_paths);
-        line.push_str("}\n{\"record\":\"totals\",\"errors\":0,\"dropped\":0,\"status\":0}\n");
+        let mut line = String::new();
+        for (kit, written_paths) in &per_kit_written {
+            line.push_str("{\"record\":\"kit-add\",\"kit\":");
+            push_json_string(&mut line, &kit.name);
+            line.push_str(",\"dir\":");
+            push_json_string(&mut line, &dest_dir.display().to_string());
+            line.push_str(",\"dry_run\":");
+            line.push_str(if cli.dry_run { "true" } else { "false" });
+            line.push_str(",\"requires\":");
+            push_json_str_list(&mut line, &kit.requires);
+            line.push_str(",\"files\":");
+            push_json_str_list(&mut line, written_paths);
+            line.push_str("}\n");
+        }
+        line.push_str("{\"record\":\"totals\",\"errors\":0,\"dropped\":0,\"status\":0}\n");
         if output.write_all(line.as_bytes()).is_err() {
             return 1;
         }
     } else {
         let verb = if cli.dry_run { "would copy" } else { "added" };
-        let _ = writeln!(
-            output,
-            "{verb} kit {} ({} files) into {}",
-            kit.name,
-            written_paths.len(),
-            dest_dir.display()
-        );
-        for p in &written_paths {
-            let _ = writeln!(output, "  {p}");
-        }
-        if !kit.requires.is_empty() {
+        for (kit, written_paths) in &per_kit_written {
             let _ = writeln!(
                 output,
-                "note: kit '{}' uses modules from: {}",
+                "{verb} kit {} ({} files) into {}",
                 kit.name,
-                kit.requires.join(", ")
+                written_paths.len(),
+                dest_dir.display()
             );
+            for p in written_paths {
+                let _ = writeln!(output, "  {p}");
+            }
+            if !kit.requires.is_empty() {
+                let _ = writeln!(
+                    output,
+                    "note: kit '{}' uses modules from: {}",
+                    kit.name,
+                    kit.requires.join(", ")
+                );
+            }
         }
     }
     0

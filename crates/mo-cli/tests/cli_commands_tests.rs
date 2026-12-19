@@ -97,8 +97,24 @@ fn cli_doc_renders_module_json_and_function_signature() {
     );
     let json = String::from_utf8_lossy(&doc_out.stdout);
     assert!(
-        json.contains("\"query\":\"Text\"") && json.contains("\"Text.contains?\""),
+        json.contains("\"query\":\"Text\"")
+            && json.contains("\"Text.contains?\"")
+            && json.contains("\"Text.words\""),
         "{json}"
+    );
+    let text_list = Command::new(mo_bin())
+        .args(["doc", "Text"])
+        .output()
+        .expect("mo doc Text");
+    assert!(text_list.status.success());
+    let text_lines: Vec<_> = String::from_utf8_lossy(&text_list.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(
+        text_lines.len() > 20,
+        "mo doc Text must not truncate at 12 symbols: got {}",
+        text_lines.len()
     );
 
     let doc_fn = Command::new(mo_bin())
@@ -112,8 +128,32 @@ fn cli_doc_renders_module_json_and_function_signature() {
     );
     let fn_out = String::from_utf8_lossy(&doc_fn.stdout);
     assert!(
-        fn_out.contains("split") && fn_out.contains("Text"),
+        fn_out.contains("fn(text: Text, separator: Text) : List(Text)"),
         "{fn_out}"
+    );
+
+    let doc_host = Command::new(mo_bin())
+        .args(["doc", "Files.write_text"])
+        .output()
+        .expect("mo doc Files.write_text");
+    assert!(doc_host.status.success());
+    let host_out = String::from_utf8_lossy(&doc_host.stdout);
+    assert!(
+        host_out.contains("fn(files: Files, path: Text, content: Text) : Result(Unit, FileError)"),
+        "{host_out}"
+    );
+
+    let doc_help = Command::new(mo_bin())
+        .args(["doc", "--help"])
+        .output()
+        .expect("mo doc --help");
+    assert!(doc_help.status.success());
+    let help_out = String::from_utf8_lossy(&doc_help.stdout);
+    assert!(
+        help_out.contains("list all available modules and symbols")
+            && help_out.contains("emit JSON documentation object")
+            && !help_out.contains("list tests"),
+        "{help_out}"
     );
 }
 
@@ -382,6 +422,130 @@ fn cli_run_enforces_max_depth_and_rejects_unknown_engine() {
     assert!(
         engine_err.contains("bogus") || engine_err.contains("--engine"),
         "{engine_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manifest_mo_version_constraint_and_default_entry() {
+    let dir = temp_dir("manifest-mo-entry");
+    let src_dir = dir.join("src");
+    let sub_dir = dir.join("sub");
+    std::fs::create_dir_all(&src_dir).expect("create src");
+    std::fs::create_dir_all(&sub_dir).expect("create sub");
+
+    std::fs::write(
+        dir.join("mo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nmo = \">=0.9.5, <1.0.0\"\nentry = \"src/main.mo\"\n",
+    )
+    .expect("write mo.toml");
+    std::fs::write(
+        src_dir.join("main.mo"),
+        "module Main\n\nfn main(io: Console)\n  io.print(\"entry-ok\")\nend\n\ntest \"entry test\"\n  assert 2 + 2 == 4\nend\n",
+    )
+    .expect("write src/main.mo");
+
+    let chk = Command::new(mo_bin())
+        .current_dir(&dir)
+        .args(["check"])
+        .output()
+        .expect("mo check default entry");
+    assert!(
+        chk.status.success(),
+        "mo check failed: {}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    let tst = Command::new(mo_bin())
+        .current_dir(&sub_dir)
+        .args(["test"])
+        .output()
+        .expect("mo test from subdir");
+    assert!(
+        tst.status.success(),
+        "mo test failed: {}",
+        String::from_utf8_lossy(&tst.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&tst.stdout).contains("1 passed, 0 failed, 0 stopped"),
+        "{}",
+        String::from_utf8_lossy(&tst.stdout)
+    );
+
+    let run_out = Command::new(mo_bin())
+        .current_dir(&dir)
+        .args(["run"])
+        .output()
+        .expect("mo run default entry");
+    assert!(
+        run_out.status.success(),
+        "mo run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout), "entry-ok\n");
+
+    let serve_missing = Command::new(mo_bin())
+        .current_dir(&dir)
+        .args(["serve", "--data", "./does-not-exist"])
+        .output()
+        .expect("folder-only mo serve not hijacked");
+    assert_eq!(serve_missing.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&serve_missing.stderr).contains("directory does not exist"),
+        "{}",
+        String::from_utf8_lossy(&serve_missing.stderr)
+    );
+
+    std::fs::write(
+        dir.join("mo.toml"),
+        "[package]\nname = \"demo\"\nmo = \">=99.0.0\"\nentry = \"src/main.mo\"\n",
+    )
+    .expect("write too-new mo.toml");
+    let unsat = Command::new(mo_bin())
+        .current_dir(&dir)
+        .args(["check"])
+        .output()
+        .expect("unsatisfied mo version");
+    assert_eq!(unsat.status.code(), Some(1));
+    let unsat_err = String::from_utf8_lossy(&unsat.stderr);
+    assert!(
+        unsat_err.contains("E1110") && unsat_err.contains("requires mo >=99.0.0"),
+        "{unsat_err}"
+    );
+
+    std::fs::write(
+        dir.join("mo.toml"),
+        "[package]\nname = \"demo\"\nmo = \"^0.9.5\"\nentry = \"src/main.mo\"\n",
+    )
+    .expect("write malformed mo constraint");
+    let bad_ver = Command::new(mo_bin())
+        .current_dir(&dir)
+        .args(["check"])
+        .output()
+        .expect("malformed mo version");
+    assert_eq!(bad_ver.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_ver.stderr).contains("E1110"),
+        "{}",
+        String::from_utf8_lossy(&bad_ver.stderr)
+    );
+
+    std::fs::write(
+        dir.join("mo.toml"),
+        "[package]\nname = \"demo\"\nentry = \"../escape.mo\"\n",
+    )
+    .expect("write traversal entry");
+    let bad_entry = Command::new(mo_bin())
+        .current_dir(&dir)
+        .args(["check"])
+        .output()
+        .expect("traversal entry");
+    assert_eq!(bad_entry.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_entry.stderr).contains("invalid package entry path"),
+        "{}",
+        String::from_utf8_lossy(&bad_entry.stderr)
     );
 
     let _ = std::fs::remove_dir_all(&dir);

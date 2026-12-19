@@ -464,17 +464,18 @@ fn drain[Job](processes: Processes, pool: JobPool(Job), timeout: Duration) : Boo
   end
 end
 
-fn shutdown[Job](processes: Processes, pool: JobPool(Job)) : Unit
+fn shutdown[Job](processes: Processes, pool: JobPool(Job)) : Bool
   ignore_res(pool.supervisor.send(Supervisor.Shutdown))
   ignore_res(pool.admission.send(StopAdmission))
-  ignore_res(
-    Process.ask[JobQueueInternal(Job), Unit](
-      processes,
-      pool.queue,
-      5.seconds,
-      fn(reply) StopQueueInternal(reply: reply) end
-    )
+  case Process.ask[JobQueueInternal(Job), Unit](
+    processes,
+    pool.queue,
+    5.seconds,
+    fn(reply) StopQueueInternal(reply: reply) end
   )
+    Ok(_): true
+    Error(_): false
+  end
 end
 
 test "JobPool recovers crashed workers under sim"
@@ -507,10 +508,11 @@ test "JobPool recovers crashed workers under sim"
   end
   assert results.sort == [10, 30, 40]
   done_mb.close
-  shutdown(procs, pool)
+  assert shutdown(procs, pool)
+  assert not shutdown(procs, pool)
 
   big_pool = start[Int, Unit](procs, Unit, 24, fn(_u, _n) Unit end) or stop "big_pool"
-  shutdown(procs, big_pool)
+  assert shutdown(procs, big_pool)
 end
 
 test "JobPool.enqueue returns Full instead of dropping accepted jobs"
@@ -560,7 +562,7 @@ test "JobPool.enqueue returns Full instead of dropping accepted jobs"
     end
   end
   assert tail_done == accepted - 4095
-  shutdown(procs, pool)
+  assert shutdown(procs, pool)
   gate_box.close
   started_box.close
   done_box.close

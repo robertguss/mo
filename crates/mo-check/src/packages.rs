@@ -2,10 +2,12 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
+use mo_base::parse_toml_bytes;
 use mo_def::limits::{
-    MO_LIMIT_DEPENDENCIES, MO_LIMIT_LOCK_SIZE, MO_LIMIT_PACKAGE_FILES, MO_LIMIT_PACKAGE_SIZE,
+    MO_LIMIT_DEPENDENCIES, MO_LIMIT_LOCK_SIZE, MO_LIMIT_MANIFEST_SIZE, MO_LIMIT_PACKAGE_FILES,
+    MO_LIMIT_PACKAGE_SIZE,
 };
 use sha2::{Digest, Sha256};
 
@@ -46,6 +48,127 @@ impl SemVer {
     pub fn compatible_with(self, other: Self) -> bool {
         self.stream_key() == other.stream_key()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionOp {
+    Eq,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionComparator {
+    pub op: VersionOp,
+    pub version: SemVer,
+}
+
+impl VersionComparator {
+    #[must_use]
+    pub fn matches(self, actual: SemVer) -> bool {
+        match self.op {
+            VersionOp::Eq => actual == self.version,
+            VersionOp::Gt => actual > self.version,
+            VersionOp::Ge => actual >= self.version,
+            VersionOp::Lt => actual < self.version,
+            VersionOp::Le => actual <= self.version,
+        }
+    }
+}
+
+#[must_use]
+pub fn parse_semver_constraint(raw: &str) -> Option<Vec<VersionComparator>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut comparators = Vec::new();
+    for clause in trimmed.split(',') {
+        let clause = clause.trim();
+        if clause.is_empty() {
+            return None;
+        }
+        let (op, rest) = if let Some(r) = clause.strip_prefix(">=") {
+            (VersionOp::Ge, r)
+        } else if let Some(r) = clause.strip_prefix("<=") {
+            (VersionOp::Le, r)
+        } else if let Some(r) = clause.strip_prefix("==") {
+            (VersionOp::Eq, r)
+        } else if let Some(r) = clause.strip_prefix('>') {
+            (VersionOp::Gt, r)
+        } else if let Some(r) = clause.strip_prefix('<') {
+            (VersionOp::Lt, r)
+        } else if let Some(r) = clause.strip_prefix('=') {
+            (VersionOp::Eq, r)
+        } else {
+            (VersionOp::Eq, clause)
+        };
+        let version = SemVer::parse(rest.trim())?;
+        comparators.push(VersionComparator { op, version });
+    }
+    (!comparators.is_empty()).then_some(comparators)
+}
+
+#[must_use]
+pub fn semver_satisfies(actual: SemVer, constraint: &str) -> Option<bool> {
+    let comparators = parse_semver_constraint(constraint)?;
+    Some(comparators.iter().all(|c| c.matches(actual)))
+}
+
+#[must_use]
+pub fn valid_manifest_entry_path(raw: &str) -> bool {
+    if raw.is_empty()
+        || !raw.ends_with(".mo")
+        || raw.starts_with('/')
+        || raw.contains('\\')
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    raw.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+pub fn find_manifest_entry_from(start_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let mut cur = start_dir;
+    for _ in 0..64 {
+        let candidate = cur.join("mo.toml");
+        if let Ok(meta) = fs::metadata(&candidate)
+            && meta.is_file()
+        {
+            if meta.len() > MO_LIMIT_MANIFEST_SIZE {
+                return Err("mo.toml exceeds its size limit".to_string());
+            }
+            let raw = fs::read(&candidate).map_err(|_| "could not read mo.toml".to_string())?;
+            let doc =
+                parse_toml_bytes(&raw).map_err(|_| "mo.toml could not be parsed".to_string())?;
+            for section in &doc.sections {
+                if section.name != "package" {
+                    continue;
+                }
+                for (key, val) in &section.entries {
+                    if key != "entry" {
+                        continue;
+                    }
+                    let Some(rel) = val.as_str() else {
+                        return Err("package entry in mo.toml must be a string".to_string());
+                    };
+                    if !valid_manifest_entry_path(rel) {
+                        return Err("invalid package entry path in mo.toml".to_string());
+                    }
+                    return Ok(Some(cur.join(rel)));
+                }
+            }
+            return Ok(None);
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    Ok(None)
 }
 
 impl fmt::Display for SemVer {

@@ -110,9 +110,10 @@ fn read_regular_file_bytes(path: &[u8]) -> Result<Vec<u8>, SourceError> {
 fn format_one_file(
     path: &[u8],
     options: FormatOptions,
+    check_mode: bool,
     sources: &mut SourceMap,
     diags: &mut DiagBag,
-) {
+) -> bool {
     if (path.len() as u64) > MO_LIMIT_PATH_SIZE {
         format_problem(
             diags,
@@ -121,7 +122,7 @@ fn format_one_file(
             path,
             "the source path exceeds this build's limit",
         );
-        return;
+        return false;
     }
     let Some(original) = lstat_regular(path) else {
         format_problem(
@@ -131,7 +132,7 @@ fn format_one_file(
             path,
             "format needs a readable regular file, not a symlink or special file",
         );
-        return;
+        return false;
     };
     let raw = match read_regular_file_bytes(path) {
         Ok(bytes) => bytes,
@@ -151,7 +152,7 @@ fn format_one_file(
                 path,
                 "the source file could not be read for formatting",
             );
-            return;
+            return false;
         }
     };
     let file_id = match sources.add_bytes(path.to_vec(), raw) {
@@ -172,7 +173,7 @@ fn format_one_file(
                 path,
                 "the source file could not be read for formatting",
             );
-            return;
+            return false;
         }
     };
     let rendered = match run_parse_and_format(sources, diags, options) {
@@ -185,17 +186,22 @@ fn format_one_file(
                 path,
                 "the source stack could not be prepared for formatting",
             );
-            return;
+            return false;
         }
     };
     if let Some(output_bytes) = rendered
         && let Some(src) = sources.get(file_id)
         && output_bytes.as_slice() != src.bytes()
-        && let Err(reason) = replace_file(src.path_bytes(), &output_bytes, &original)
     {
-        let detail = format!("could not replace the formatted file ({reason})");
-        format_problem(diags, file_id, ErrorCode::ToolFormatIo, path, &detail);
+        if check_mode {
+            return true;
+        }
+        if let Err(reason) = replace_file(src.path_bytes(), &output_bytes, &original) {
+            let detail = format!("could not replace the formatted file ({reason})");
+            format_problem(diags, file_id, ErrorCode::ToolFormatIo, path, &detail);
+        }
     }
+    false
 }
 
 fn write_format_diags(
@@ -234,7 +240,12 @@ fn write_format_diags(
     true
 }
 
-fn format_stdin(options: FormatOptions, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
+fn format_stdin(
+    options: FormatOptions,
+    check_mode: bool,
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> i32 {
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
 
@@ -244,6 +255,7 @@ fn format_stdin(options: FormatOptions, output: &mut dyn Write, errors: &mut dyn
         .read_to_end(&mut input);
 
     let mut wrote_out = true;
+    let mut needs_format = false;
     match read_res {
         Err(err) => {
             let _ = io_error_message(&err);
@@ -289,7 +301,17 @@ fn format_stdin(options: FormatOptions, output: &mut dyn Write, errors: &mut dyn
                     );
                 }
                 Ok(Some(formatted)) if !diags.has_any() => {
-                    if output.write_all(&formatted).is_err() || output.flush().is_err() {
+                    if check_mode {
+                        if sources
+                            .get(file_id)
+                            .is_some_and(|src| formatted.as_slice() != src.bytes())
+                        {
+                            needs_format = true;
+                            if writeln!(errors, "<stdin>").is_err() || errors.flush().is_err() {
+                                wrote_out = false;
+                            }
+                        }
+                    } else if output.write_all(&formatted).is_err() || output.flush().is_err() {
                         wrote_out = false;
                         format_problem(
                             &mut diags,
@@ -305,7 +327,7 @@ fn format_stdin(options: FormatOptions, output: &mut dyn Write, errors: &mut dyn
         },
     }
 
-    let failed = !wrote_out || diags.has_any();
+    let failed = !wrote_out || needs_format || diags.has_any();
     let mut shown = 0u64;
     let mut dropped = 0u64;
     if !write_format_diags(&sources, &mut diags, errors, &mut shown, &mut dropped) {
@@ -343,7 +365,7 @@ pub(crate) fn format_source_str(text: &str) -> Option<String> {
 pub fn format_files(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     let options = FormatOptions::new(100, display_width_bytes);
     if cli.stdin_mode {
-        return format_stdin(options, output, errors);
+        return format_stdin(options, cli.check_mode, output, errors);
     }
     let mut shown = 0u64;
     let mut dropped = 0u64;
@@ -351,7 +373,16 @@ pub fn format_files(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -
     for path in &cli.files {
         let mut sources = SourceMap::new();
         let mut diags = DiagBag::new();
-        format_one_file(path, options, &mut sources, &mut diags);
+        let needs_format = format_one_file(path, options, cli.check_mode, &mut sources, &mut diags);
+        if needs_format {
+            failed = true;
+            if errors.write_all(path).is_err()
+                || errors.write_all(b"\n").is_err()
+                || errors.flush().is_err()
+            {
+                return 1;
+            }
+        }
         failed = failed || diags.has_any();
         if !write_format_diags(&sources, &mut diags, errors, &mut shown, &mut dropped) {
             return 1;
