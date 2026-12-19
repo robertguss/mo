@@ -162,6 +162,13 @@
 #define MO_LIMIT_SQL_BYTES (1024 * 1024)
 #define MO_LIMIT_SQL_PARAMETERS 32766
 #define MO_LIMIT_SQL_STATS_STATEMENTS 4096
+#define MO_LIMIT_SQL_VALUE_BYTES (16 * 1024 * 1024)
+#define MO_LIMIT_SQL_EXPR_DEPTH 128
+#define MO_LIMIT_SQL_COMPOUND_SELECT 64
+#define MO_LIMIT_SQL_LIKE_PATTERN_BYTES 4096
+#define MO_LIMIT_SQL_TRIGGER_DEPTH 32
+#define MO_LIMIT_SQL_MAX_PAGES 65536
+#define MO_LIMIT_SQL_PROGRESS_STEPS 50000000
 #define MO_LIMIT_OPEN_CONNECTIONS 64
 #define MO_LIMIT_RECEIVE_BYTES (1U << 20)
 #define MO_LIMIT_HOST_NAME 253
@@ -435,6 +442,8 @@ static inline struct mo_limits mo_limits_default(void) {
 #define MO_LIMIT_COMMAND_ARG_BYTES 65536
 #define MO_LIMIT_COMMAND_DURATION_US (INT64_C(3600) * 1000000)
 #define MO_LIMIT_COMMAND_MEMORY (UINT64_C(2) * 1024 * 1024 * 1024)
+#define MO_LIMIT_CHILD_NOFILE 1024
+#define MO_LIMIT_CHILD_FSIZE_BYTES (UINT64_C(256) * 1024 * 1024)
 #define MO_LIMIT_OPEN_PROCESSES 32
 
 #define MO_LIMIT_SECURE_RANDOM_BYTES 65536
@@ -494,6 +503,14 @@ _Static_assert(MO_LIMIT_HTTP_SERVER_WRITE_TIMEOUT_MS > 0,
                "http server write timeout is positive");
 _Static_assert(MO_LIMIT_ACTOR_CALL_TIMEOUT_MS > 0,
                "actor call timeout is positive");
+_Static_assert(MO_LIMIT_CHILD_NOFILE >= 64,
+               "child nofile ceiling accommodates stdlib and compiler descriptors");
+_Static_assert(MO_LIMIT_CHILD_FSIZE_BYTES >= MO_LIMIT_BYTECODE_SIZE,
+               "child fsize ceiling fits maximum bytecode output");
+_Static_assert(MO_LIMIT_SQL_VALUE_BYTES > 0 && MO_LIMIT_SQL_VALUE_BYTES <= MO_LIMIT_VALUE_BYTES,
+               "sql value ceiling fits within runtime value bound");
+_Static_assert(MO_LIMIT_SQL_MAX_PAGES > 0 && MO_LIMIT_SQL_PROGRESS_STEPS >= 10000,
+               "sql page and progress ceilings are positive");
 
 _Static_assert(MO_LIMIT_FILE_SIZE < UINT32_MAX, "spans hold byte offsets in 32 bits");
 _Static_assert(MO_LIMIT_PROGRAM_SIZE >= MO_LIMIT_FILE_SIZE, "a program can be one large file");

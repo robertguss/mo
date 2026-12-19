@@ -12,7 +12,9 @@ use mo_bytecode::{Capability, TypeKind};
 use mo_def::HostOpId;
 use mo_def::limits::{
     MO_LIMIT_HOST_PATH_SIZE, MO_LIMIT_OPEN_DATABASES, MO_LIMIT_OPEN_FOLDERS, MO_LIMIT_SQL_BYTES,
-    MO_LIMIT_SQL_PARAMETERS, MO_LIMIT_SQL_STATS_STATEMENTS, MO_LIMIT_VALUE_BYTES,
+    MO_LIMIT_SQL_COMPOUND_SELECT, MO_LIMIT_SQL_EXPR_DEPTH, MO_LIMIT_SQL_LIKE_PATTERN_BYTES,
+    MO_LIMIT_SQL_MAX_PAGES, MO_LIMIT_SQL_PARAMETERS, MO_LIMIT_SQL_PROGRESS_STEPS,
+    MO_LIMIT_SQL_STATS_STATEMENTS, MO_LIMIT_SQL_TRIGGER_DEPTH, MO_LIMIT_SQL_VALUE_BYTES,
 };
 use mo_heap::{Heap, Value};
 use rusqlite::config::DbConfig;
@@ -401,6 +403,9 @@ fn is_sqlite_auth(err: &rusqlite::Error) -> bool {
 
 fn sqlite_err_message(err: &rusqlite::Error) -> String {
     match err {
+        rusqlite::Error::SqliteFailure(code, _) if code.code == ErrorCode::OperationInterrupted => {
+            "SQL query step limit exceeded".to_string()
+        }
         rusqlite::Error::SqliteFailure(_, Some(msg)) => msg.clone(),
         other => other.to_string(),
     }
@@ -408,6 +413,7 @@ fn sqlite_err_message(err: &rusqlite::Error) -> String {
 
 fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
     let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
+    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false);
     let _ = conn.set_limit(
         Limit::SQLITE_LIMIT_SQL_LENGTH,
         i32::try_from(MO_LIMIT_SQL_BYTES).unwrap_or(i32::MAX),
@@ -418,9 +424,28 @@ fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
     );
     let _ = conn.set_limit(
         Limit::SQLITE_LIMIT_LENGTH,
-        i32::try_from(MO_LIMIT_VALUE_BYTES).unwrap_or(i32::MAX),
+        i32::try_from(MO_LIMIT_SQL_VALUE_BYTES).unwrap_or(i32::MAX),
+    );
+    let _ = conn.set_limit(
+        Limit::SQLITE_LIMIT_EXPR_DEPTH,
+        i32::try_from(MO_LIMIT_SQL_EXPR_DEPTH).unwrap_or(i32::MAX),
+    );
+    let _ = conn.set_limit(
+        Limit::SQLITE_LIMIT_COMPOUND_SELECT,
+        i32::try_from(MO_LIMIT_SQL_COMPOUND_SELECT).unwrap_or(i32::MAX),
+    );
+    let _ = conn.set_limit(
+        Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH,
+        i32::try_from(MO_LIMIT_SQL_LIKE_PATTERN_BYTES).unwrap_or(i32::MAX),
+    );
+    let _ = conn.set_limit(
+        Limit::SQLITE_LIMIT_TRIGGER_DEPTH,
+        i32::try_from(MO_LIMIT_SQL_TRIGGER_DEPTH).unwrap_or(i32::MAX),
     );
     let _ = conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 1);
+    let _ = conn.execute_batch(&format!(
+        "PRAGMA max_page_count = {MO_LIMIT_SQL_MAX_PAGES};"
+    ));
     conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON;")
 }
 
@@ -784,7 +809,6 @@ fn pragma_allowed(pragma_name: &str, argument: Option<&str>) -> bool {
         || pragma_name.eq_ignore_ascii_case("data_version")
         || pragma_name.eq_ignore_ascii_case("synchronous")
         || pragma_name.eq_ignore_ascii_case("wal_autocheckpoint")
-        || pragma_name.eq_ignore_ascii_case("database_list")
         || pragma_name.eq_ignore_ascii_case("table_list")
         || pragma_name.eq_ignore_ascii_case("compile_options")
 }
@@ -844,6 +868,31 @@ impl Drop for ClearAuthorizerGuard<'_> {
         let _ = self
             .0
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    }
+}
+
+const SQL_PROGRESS_INTERVAL: i32 = 10_000;
+
+struct ClearProgressHandlerGuard<'a>(&'a Connection);
+
+impl<'a> ClearProgressHandlerGuard<'a> {
+    fn install(conn: &'a Connection) -> Self {
+        let max_ticks = (MO_LIMIT_SQL_PROGRESS_STEPS / SQL_PROGRESS_INTERVAL as u64).max(1);
+        let mut ticks = 0u64;
+        let _ = conn.progress_handler(
+            SQL_PROGRESS_INTERVAL,
+            Some(move || {
+                ticks = ticks.saturating_add(1);
+                ticks > max_ticks
+            }),
+        );
+        Self(conn)
+    }
+}
+
+impl Drop for ClearProgressHandlerGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.progress_handler(0, None::<fn() -> bool>);
     }
 }
 
@@ -1494,6 +1543,7 @@ fn exec_sql(
             eval_authorizer(&auth_cb, ctx)
         }));
         let _clear_guard = ClearAuthorizerGuard(conn);
+        let _progress_guard = ClearProgressHandlerGuard::install(conn);
 
         let mut stmt = match conn.prepare(sql) {
             Ok(s) => s,
@@ -1747,6 +1797,7 @@ fn exec_batch(
             eval_authorizer(&auth_cb, ctx)
         }));
         let _clear_guard = ClearAuthorizerGuard(conn);
+        let _progress_guard = ClearProgressHandlerGuard::install(conn);
 
         if let DbHandle::Shared { stats, .. } = &db_cap.handle {
             let mut st = stats.borrow_mut();

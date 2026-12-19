@@ -743,6 +743,89 @@ end
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn phase_5_0a_host_security_hardening_blocks_dns_env_rlimit_and_sqlite_abuses() {
+        let dir = unique_temp_dir("p50a-sec").expect("temp dir");
+        let prog = dir.join("main.mo");
+        fs::write(
+            &prog,
+            r##"module Main
+use Command
+use HttpServer
+
+fn main(console: Console, http: HttpServer, cmd: Command, sql: Sqlite) : Unit
+  case HttpServer.listen(http, HttpServer.config("exfil.invalid.example", 0))
+    Error(HttpServer.BindDenied(host: h, port: _)):
+      assert h == "exfil.invalid.example"
+    else:
+      stop "HttpServer.listen must refuse non-IP hostnames without DNS"
+  end
+
+  local_srv = HttpServer.listen(http, HttpServer.config("localhost", 0)) or stop "localhost bind"
+  assert local_srv.port > 0
+  local_srv.close
+
+  for blocked in [
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "NODE_OPTIONS",
+    "RUBYOPT",
+    "PERL5OPT",
+    "GIT_SSH_COMMAND",
+    "GIT_CONFIG_NOSYSTEM",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "SSL_CERT_FILE",
+    "LANG"
+  ]
+    assert cmd.with_env({blocked: "poison"}) is Error(_)
+  end
+
+  sh_cmd = cmd.allow_programs(["sh"])
+  lim_out = sh_cmd.run("sh", ["-c", "ulimit -n; ulimit -f"], 5.seconds) or stop "ulimit"
+  assert lim_out.ok?
+  lines = lim_out.stdout.trim.lines
+  assert lines.size == 2
+  nofile = (lines.get(0) or stop "nofile").to_int or stop "nofile int"
+  fsize = (lines.get(1) or stop "fsize").to_int or stop "fsize int"
+  assert nofile > 0 and nofile <= 1024
+  assert fsize > 0 and fsize <= 524288
+
+  db = sql.open("sec.db") or stop "open db"
+  case db.query("PRAGMA database_list", [])
+    Error(Sqlite.NotPermitted(reason: _)): Unit
+    else: stop "PRAGMA database_list must be rejected"
+  end
+  case db.query("SELECT zeroblob(32000000)", [])
+    Error(Sqlite.SqlFailed(message: _)): Unit
+    else: stop "oversized zeroblob must fail SQLITE_LIMIT_LENGTH"
+  end
+  case db.query("WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM cnt) SELECT sum(x) FROM cnt", [])
+    Error(Sqlite.SqlFailed(message: msg)):
+      assert msg.contains?("step limit")
+    else:
+      stop "infinite recursive CTE must hit progress_handler"
+  end
+
+  console.print("PHASE_5_0A_OK")
+end
+"##,
+        )
+        .expect("write main.mo");
+
+        let out = Command::new(mo_bin())
+            .args(["run", "--root"])
+            .arg(&dir)
+            .arg(&prog)
+            .output()
+            .expect("run phase 5.0a security probe");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+        assert_eq!(stdout.trim(), "PHASE_5_0A_OK");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64", test))]

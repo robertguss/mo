@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
 #[cfg(unix)]
@@ -671,14 +671,15 @@ impl HttpListenerPool {
     pub(crate) fn get_or_bind(
         &self,
         host: &str,
-        port: u16,
+        addr: SocketAddr,
     ) -> Result<(TcpListener, u16, u64), HttpServerErr> {
+        let port = addr.port();
         let mut guard = self
             .listeners
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let cur_gen = self.current_gen.load(Ordering::Acquire);
-        let key_host = host.to_ascii_lowercase();
+        let key_host = addr.ip().to_string();
         if port != 0
             && let Some(entry) = guard.get_mut(&(key_host.clone(), port))
             && let Ok(cloned) = entry.tcp.try_clone()
@@ -704,7 +705,7 @@ impl HttpListenerPool {
                 return Ok((cloned, key.1, cur_gen));
             }
         }
-        let listener = TcpListener::bind((host, port)).map_err(|e| match e.kind() {
+        let listener = TcpListener::bind(addr).map_err(|e| match e.kind() {
             ErrorKind::AddrInUse => HttpServerErr::AddressInUse(host.to_owned(), i64::from(port)),
             ErrorKind::PermissionDenied => {
                 HttpServerErr::BindDenied(host.to_owned(), i64::from(port))
@@ -779,7 +780,7 @@ impl RealListenerInner {
     )]
     pub(crate) fn bind(
         host: &str,
-        port: u16,
+        addr: SocketAddr,
         tls: Option<Arc<ServerConfig>>,
         max_body_bytes: usize,
         idle_timeout_ms: u64,
@@ -788,19 +789,17 @@ impl RealListenerInner {
         listener_pool: Option<&Arc<HttpListenerPool>>,
         drain: Option<Arc<AtomicBool>>,
     ) -> Result<Self, HttpServerErr> {
+        let port = addr.port();
+        let key_host = addr.ip().to_string();
         let (listener, bound_port, pool_lease) = if let Some(pool) = listener_pool {
-            let (listener, bound_port, bound_gen) = pool.get_or_bind(host, port)?;
+            let (listener, bound_port, bound_gen) = pool.get_or_bind(host, addr)?;
             (
                 listener,
                 bound_port,
-                Some((
-                    Arc::clone(pool),
-                    (host.to_ascii_lowercase(), bound_port),
-                    bound_gen,
-                )),
+                Some((Arc::clone(pool), (key_host, bound_port), bound_gen)),
             )
         } else {
-            let listener = TcpListener::bind((host, port)).map_err(|e| match e.kind() {
+            let listener = TcpListener::bind(addr).map_err(|e| match e.kind() {
                 ErrorKind::AddrInUse => {
                     HttpServerErr::AddressInUse(host.to_owned(), i64::from(port))
                 }
@@ -2372,7 +2371,7 @@ mod wire_hardening_tests {
         let g1 = OwnedHandleGuard::try_acquire(&listeners, 8).expect("guard 1");
         let l1 = RealListenerInner::bind(
             "127.0.0.1",
-            0,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
             None,
             1024,
             1000,
@@ -2393,7 +2392,7 @@ mod wire_hardening_tests {
         let g2 = OwnedHandleGuard::try_acquire(&listeners, 8).expect("guard 2");
         let l2 = RealListenerInner::bind(
             "127.0.0.1",
-            port_b,
+            SocketAddr::from(([127, 0, 0, 1], port_b)),
             None,
             1024,
             1000,

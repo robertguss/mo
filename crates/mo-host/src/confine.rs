@@ -177,6 +177,16 @@ fn apply_limits(memory_bytes: Option<u64>, cpu_seconds: u64) -> Result<(), &'sta
 
         set_bound(Resource::Core, 0, "setrlimit(RLIMIT_CORE)")?;
         set_bound(Resource::Cpu, cpu_seconds, "setrlimit(RLIMIT_CPU)")?;
+        set_bound(
+            Resource::Nofile,
+            mo_def::limits::MO_LIMIT_CHILD_NOFILE,
+            "setrlimit(RLIMIT_NOFILE)",
+        )?;
+        set_bound(
+            Resource::Fsize,
+            mo_def::limits::MO_LIMIT_CHILD_FSIZE_BYTES,
+            "setrlimit(RLIMIT_FSIZE)",
+        )?;
         if let Some(bytes) = memory_bytes {
             set_bound(Resource::As, bytes, "setrlimit(RLIMIT_AS)")?;
         }

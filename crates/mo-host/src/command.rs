@@ -949,12 +949,12 @@ fn spawn_confined_child(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear()
+        .envs(root.profile.env.iter().map(|(key, value)| (key, value)))
         .env("PATH", &path_env)
         .env("HOME", &workdir_path)
         .env("TMPDIR", &tmp_guard.0)
         .env("LANG", "C.UTF-8")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .envs(root.profile.env.iter().map(|(key, value)| (key, value)));
+        .env("GIT_CONFIG_NOSYSTEM", "1");
     if let Some((_, path)) = &exec_status {
         cmd.env(crate::confine::EXEC_STATUS_PATH, path);
     }
@@ -2292,11 +2292,15 @@ fn collect_command_env(entries: &Value) -> Option<Vec<(String, String)>> {
             || upper.starts_with("LD_")
             || upper.starts_with("DYLD_")
             || upper.starts_with("MO_")
+            || upper.starts_with("PYTHON")
+            || upper.starts_with("GIT_CONFIG")
+            || upper.starts_with("GIT_SSH")
             || matches!(
                 upper.as_str(),
                 "PATH"
                     | "TMPDIR"
                     | "HOME"
+                    | "LANG"
                     | "BASH_ENV"
                     | "ENV"
                     | "GCONV_PATH"
@@ -2304,6 +2308,29 @@ fn collect_command_env(entries: &Value) -> Option<Vec<(String, String)>> {
                     | "GLIBC_TUNABLES"
                     | "LIBPATH"
                     | "SHLIB_PATH"
+                    | "NODE_OPTIONS"
+                    | "NODE_PATH"
+                    | "RUBYOPT"
+                    | "RUBYLIB"
+                    | "PERL5OPT"
+                    | "PERL5LIB"
+                    | "JAVA_TOOL_OPTIONS"
+                    | "_JAVA_OPTIONS"
+                    | "GIT_EXEC_PATH"
+                    | "GIT_TEMPLATE_DIR"
+                    | "GIT_EXTERNAL_DIFF"
+                    | "HTTP_PROXY"
+                    | "HTTPS_PROXY"
+                    | "ALL_PROXY"
+                    | "NO_PROXY"
+                    | "SSL_CERT_FILE"
+                    | "SSL_CERT_DIR"
+                    | "CURL_CA_BUNDLE"
+                    | "REQUESTS_CA_BUNDLE"
+                    | "IFS"
+                    | "CDPATH"
+                    | "ZDOTDIR"
+                    | "PROMPT_COMMAND"
             )
         {
             return None;

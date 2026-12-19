@@ -762,7 +762,7 @@ pub(crate) fn network_loopback_access(cap_val: &Value, require_real: bool) -> Lo
         }
     };
     let Some(rules) = allowed else {
-        return LoopbackAccess::AllPorts;
+        return LoopbackAccess::Denied;
     };
     let mut ports = Vec::new();
     let mut any_loopback = false;

@@ -3228,3 +3228,181 @@ fn module_capability_mask_blocks_sim_escape_closure_escape_and_mutating_file_ops
         }
     }
 }
+
+#[test]
+fn init_closure_call_reading_unset_global_is_rejected_while_uncalled_dispatch_table_passes() {
+    let build_init_closure = |call_in_init: bool| {
+        let mut b = BcBuilder::new();
+        let int = b.add_prim(TypeKind::Int);
+        let unit = b.add_prim(TypeKind::Unit);
+        let fn_ty = b.add_fn_type(vec![], int);
+        let env_ty = b.add_env_type(0);
+        let c_unit = b.add_const(unit, ConstantValue::Immediate64(0u64.to_le_bytes()));
+        let c_42 = b.add_const(int, ConstantValue::Immediate64(42i64.to_le_bytes()));
+
+        let g0 = b.add_global(int, "g0");
+        let g1 = b.add_global(int, "g1");
+
+        let mut reader_code = Vec::new();
+        emit(&mut reader_code, Opcode::Drop, 0, &[0]);
+        emit(&mut reader_code, Opcode::Global, 0, &[1, g1]);
+        emit(&mut reader_code, Opcode::Ret, 0, &[1]);
+        let reader_fn = b.add_fn(
+            "read_g1",
+            FunctionKind::Closure,
+            false,
+            vec![],
+            int,
+            vec![],
+            vec![env_ty, int],
+            reader_code,
+        );
+        b.add_layout(LayoutKind::Closure, fn_ty, NO_INDEX, reader_fn, vec![]);
+
+        let mut init0_code = Vec::new();
+        emit(&mut init0_code, Opcode::MakeClosure, 0, &[0, reader_fn]);
+        if call_in_init {
+            emit(&mut init0_code, Opcode::CallClosure, 0, &[1, 0]);
+        } else {
+            emit(&mut init0_code, Opcode::Drop, 0, &[0]);
+            emit(&mut init0_code, Opcode::Const, 0, &[1, c_42]);
+        }
+        emit(&mut init0_code, Opcode::SetGlobal, 0, &[g0, 1]);
+        emit(&mut init0_code, Opcode::Const, 0, &[2, c_unit]);
+        emit(&mut init0_code, Opcode::Ret, 0, &[2]);
+        let init0 = b.add_fn(
+            "init_g0",
+            FunctionKind::Init,
+            false,
+            vec![],
+            unit,
+            vec![],
+            vec![fn_ty, int, unit],
+            init0_code,
+        );
+
+        let mut init1_code = Vec::new();
+        emit(&mut init1_code, Opcode::Const, 0, &[0, c_42]);
+        emit(&mut init1_code, Opcode::SetGlobal, 0, &[g1, 0]);
+        emit(&mut init1_code, Opcode::Const, 0, &[1, c_unit]);
+        emit(&mut init1_code, Opcode::Ret, 0, &[1]);
+        let init1 = b.add_fn(
+            "init_g1",
+            FunctionKind::Init,
+            false,
+            vec![],
+            unit,
+            vec![],
+            vec![int, unit],
+            init1_code,
+        );
+
+        b.init = vec![init0, init1];
+        b
+    };
+
+    assert_reject(&build_init_closure(true), "init reads an unset global");
+    build_init_closure(false)
+        .load_checked()
+        .expect("uncalled closure reading later global must pass init verification");
+}
+
+#[test]
+fn module_capability_mask_blocks_map_val_closure_extraction() {
+    let mut b = BcBuilder::new();
+    let int = b.add_prim(TypeKind::Int);
+    let console = b.add_cap(Capability::Console);
+    let fn_ty = b.add_fn_type(vec![int], int);
+    let map_ty = b.add_map(int, fn_ty);
+    let map_set_fn_ty = b.add_fn_type(vec![map_ty, int, fn_ty], map_ty);
+    let c_zero = b.add_const(int, ConstantValue::Immediate64(0i64.to_le_bytes()));
+
+    let dep_name = b.add_string("JailedDep");
+    b.modules.push(ModuleDef {
+        name: dep_name,
+        types: Vec::new(),
+        functions: Vec::new(),
+        globals: Vec::new(),
+        capability_mask: 0,
+    });
+
+    let env_cap = b.add_env_type(0);
+    let mut cap_clos_code = Vec::new();
+    emit(&mut cap_clos_code, Opcode::Drop, 0, &[1]);
+    emit(&mut cap_clos_code, Opcode::Ret, 0, &[0]);
+    let cap_clos = b.add_fn(
+        "cap_clos",
+        FunctionKind::Closure,
+        false,
+        vec![(int, ParamOwnership::Owned)],
+        int,
+        vec![console],
+        vec![int, env_cap],
+        cap_clos_code,
+    );
+    b.add_layout(
+        LayoutKind::Closure,
+        fn_ty,
+        NO_INDEX,
+        cap_clos,
+        vec![console],
+    );
+
+    let mut store_in_map_code = Vec::new();
+    emit(
+        &mut store_in_map_code,
+        Opcode::MakeClosure,
+        1,
+        &[2, cap_clos, 0],
+    );
+    emit(&mut store_in_map_code, Opcode::Const, 0, &[3, c_zero]);
+    emit(
+        &mut store_in_map_code,
+        Opcode::Prim,
+        3,
+        &[4, PrimId::MapSet as u32, map_set_fn_ty, 1, 3, 2],
+    );
+    emit(&mut store_in_map_code, Opcode::Ret, 0, &[4]);
+    let _store_fn = b.add_fn(
+        "store_cap_closure",
+        FunctionKind::Function,
+        false,
+        vec![
+            (console, ParamOwnership::Owned),
+            (map_ty, ParamOwnership::Owned),
+        ],
+        map_ty,
+        vec![],
+        vec![console, map_ty, fn_ty, int, map_ty],
+        store_in_map_code,
+    );
+
+    let mut jailed_code = Vec::new();
+    emit(&mut jailed_code, Opcode::Const, 0, &[2, c_zero]);
+    emit(&mut jailed_code, Opcode::MapNext, 0, &[3, 0, 2]);
+    emit(&mut jailed_code, Opcode::MapVal, 0, &[4, 0, 3]);
+    emit(&mut jailed_code, Opcode::Drop, 0, &[0]);
+    emit(&mut jailed_code, Opcode::CallClosure, 1, &[5, 4, 1]);
+    emit(&mut jailed_code, Opcode::Ret, 0, &[5]);
+    let jailed_fn = b.add_fn(
+        "run_from_map",
+        FunctionKind::Function,
+        false,
+        vec![
+            (map_ty, ParamOwnership::Owned),
+            (int, ParamOwnership::Owned),
+        ],
+        int,
+        vec![],
+        vec![map_ty, int, int, int, fn_ty, int],
+        jailed_code,
+    );
+    b.functions[jailed_fn as usize].module = 1;
+    b.modules[0].functions.retain(|&f| f != jailed_fn);
+    b.modules[1].functions.push(jailed_fn);
+
+    assert_reject(&b, "module capability ceiling exceeded");
+    b.modules[1].capability_mask = Capability::allow_list_to_mask(&["Console"]);
+    b.load_checked()
+        .expect("MapVal closure extraction passes once Console capability is allowed");
+}
