@@ -99,6 +99,7 @@ enum DurableActorMsg {
 }
 
 pub(crate) type ActorCallAbi = Vec<(usize, String, bool, Vec<Vec<u8>>)>;
+pub(crate) type ActorToolAbiMap = std::collections::HashMap<String, (bool, bool, Vec<Vec<u8>>)>;
 
 pub(crate) fn actor_call_abi(bc: &mo_bytecode::BytecodeFile, service: u32) -> Option<ActorCallAbi> {
     bc.services
@@ -125,6 +126,52 @@ pub(crate) fn actor_call_abi(bc: &mo_bytecode::BytecodeFile, service: u32) -> Op
             Some((ordinal, name.to_string(), tool.read_only, schemas))
         })
         .collect()
+}
+
+fn wire_reply_types(
+    bc: &mo_bytecode::BytecodeFile,
+    tool: &mo_bytecode::ServiceTool,
+) -> Option<(bool, Vec<u32>)> {
+    if tool.read_only {
+        return Some((false, vec![tool.result_type]));
+    }
+    let rdef = bc.types.get(tool.result_type);
+    if rdef.kind == mo_bytecode::TypeKind::Choice {
+        let pair_ty = rdef.cases.first()?.fields.first()?.ty;
+        let reply_ty = bc.types.get(pair_ty).parameters.get(1).copied()?;
+        let err_ty = rdef.cases.get(1)?.fields.first()?.ty;
+        Some((true, vec![reply_ty, err_ty]))
+    } else {
+        let reply_ty = rdef.parameters.get(1).copied()?;
+        Some((false, vec![reply_ty]))
+    }
+}
+
+pub(crate) fn actor_tool_abi_map(
+    bc: &mo_bytecode::BytecodeFile,
+    service: u32,
+) -> Option<ActorToolAbiMap> {
+    let mut out = std::collections::HashMap::new();
+    for tool in &bc.services.get(service as usize)?.tools {
+        let name = bc.string(tool.name);
+        if name.starts_with('%') {
+            continue;
+        }
+        let (is_result_reply, reply_types) = wire_reply_types(bc, tool)?;
+        let schemas = tool
+            .argument_types
+            .iter()
+            .copied()
+            .chain(reply_types)
+            .map(|ty| {
+                let mut schema = Vec::new();
+                mo_heap::saved::write_schema(&bc.types, ty, &mut schema).ok()?;
+                Some(schema)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        out.insert(name.to_string(), (tool.read_only, is_result_reply, schemas));
+    }
+    Some(out)
 }
 
 fn handle_actor_msg(

@@ -3193,6 +3193,34 @@ fn instruction_at(f: &FunctionDef, pc: u32) -> Result<(Opcode, &[u32], u32), Loa
     Ok((op, &f.code[pc as usize + 1..end as usize], end))
 }
 
+pub fn called_actor_tools(file: &BytecodeFile) -> std::collections::BTreeSet<(u32, u32)> {
+    let mut called = std::collections::BTreeSet::new();
+    for fn_def in &file.functions {
+        if fn_def.spec_code
+            || !matches!(
+                fn_def.kind,
+                FunctionKind::Function | FunctionKind::Closure | FunctionKind::Init
+            )
+        {
+            continue;
+        }
+        let mut pc = 0u32;
+        while (pc as usize) < fn_def.code.len() {
+            let Ok((op, args, next)) = instruction_at(fn_def, pc) else {
+                break;
+            };
+            if op == Opcode::Sim
+                && args.len() >= 4
+                && SimOpId::from_u32(args[1]) == Some(SimOpId::Send)
+            {
+                called.insert((args[2], args[3]));
+            }
+            pc = next;
+        }
+    }
+    called
+}
+
 fn promise_subject_map(file: &BytecodeFile) -> std::collections::HashMap<usize, usize> {
     let mut by_name = std::collections::HashMap::<(u32, &str), usize>::new();
     for (i, f) in file.functions.iter().enumerate() {

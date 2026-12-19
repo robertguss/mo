@@ -13,8 +13,8 @@ use cranelift_module::{FuncId, Linkage, Module, ModuleError, ModuleReloc};
 use mo_bytecode::{BytecodeFile, ConstantValue, FunctionKind, LoadError, VerifiedBytecode};
 use mo_def::Opcode;
 use mo_def::limits::{
-    MO_LIMIT_JIT_CALL_THRESHOLD, MO_LIMIT_JIT_CODE_BYTES, MO_LIMIT_JIT_FUNCTIONS,
-    MO_LIMIT_JIT_LOOP_THRESHOLD,
+    MO_LIMIT_FUNCTION_REGISTER_BLOCKS, MO_LIMIT_JIT_CALL_THRESHOLD, MO_LIMIT_JIT_CODE_BYTES,
+    MO_LIMIT_JIT_FUNCTIONS, MO_LIMIT_JIT_LOOP_THRESHOLD,
 };
 
 use crate::safepoint::{self, Scalar};
@@ -155,7 +155,9 @@ impl CompiledJitImage {
             .functions
             .iter()
             .map(|def| {
-                let initial = if eligible(def.kind) && !def.spec_code {
+                let within_lazy_budget = def.code.len().saturating_mul(def.register_types.len())
+                    <= MO_LIMIT_FUNCTION_REGISTER_BLOCKS as usize;
+                let initial = if eligible(def.kind) && !def.spec_code && within_lazy_budget {
                     UNCOMPILED
                 } else {
                     NOT_COMPILABLE

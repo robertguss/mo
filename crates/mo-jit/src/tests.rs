@@ -404,3 +404,105 @@ fn fast_call_eligible_deep_chain_is_linear_and_lazy_batch_stops_at_limit() {
     );
     assert!(fast.iter().all(|&f| !f));
 }
+
+#[test]
+fn wide_register_bitset_liveness_and_oversized_lazy_skip() {
+    if !host_supports_jit() {
+        return;
+    }
+    let types = TypeTable::finish(vec![scalar_type(TypeKind::Int)], Vec::new()).expect("types");
+    let param = ParameterDef {
+        ty: 0,
+        ownership: ParamOwnership::Owned,
+    };
+    let wide_code = [
+        op(Opcode::AddInt, 0, &[65, 0, 0]),
+        op(Opcode::AddInt, 0, &[129, 65, 0]),
+        op(Opcode::AddInt, 0, &[129, 129, 65]),
+        op(Opcode::Ret, 0, &[129]),
+    ]
+    .concat();
+    let oversized_regs = 1024usize;
+    let repeat_ops =
+        (mo_def::limits::MO_LIMIT_FUNCTION_REGISTER_BLOCKS as usize / oversized_regs) / 4 + 2;
+    let mut oversized_code = Vec::with_capacity(repeat_ops * 4 + 2);
+    for _ in 0..repeat_ops {
+        oversized_code.extend_from_slice(&op(Opcode::AddInt, 0, &[1, 0, 0]));
+    }
+    oversized_code.extend_from_slice(&op(Opcode::Ret, 0, &[1]));
+    assert!(
+        oversized_code.len() * oversized_regs
+            > mo_def::limits::MO_LIMIT_FUNCTION_REGISTER_BLOCKS as usize
+    );
+    let raw = BytecodeFile {
+        header: Header {
+            magic: BYTECODE_MAGIC,
+            major: BYTECODE_MAJOR,
+            minor: BYTECODE_MINOR,
+            flags: BYTECODE_FLAGS_NONE,
+            checksum: 0,
+        },
+        program_checksum: 0,
+        strings: vec![
+            "Main".to_string(),
+            "Main.wide".to_string(),
+            "Main.oversized".to_string(),
+        ],
+        types,
+        constants: Vec::new(),
+        globals: Vec::new(),
+        init: Vec::new(),
+        functions: vec![
+            FunctionDef {
+                name: 1,
+                module: 0,
+                kind: FunctionKind::Function,
+                spec_code: false,
+                parameters: vec![param],
+                result_type: 0,
+                capture_types: Vec::new(),
+                register_types: vec![0; 130],
+                code: wide_code,
+            },
+            FunctionDef {
+                name: 2,
+                module: 0,
+                kind: FunctionKind::Function,
+                spec_code: false,
+                parameters: vec![param],
+                result_type: 0,
+                capture_types: Vec::new(),
+                register_types: vec![0; oversized_regs],
+                code: oversized_code,
+            },
+        ],
+        code_offsets: Vec::new(),
+        modules: vec![ModuleDef {
+            name: 0,
+            capability_mask: 0,
+            types: Vec::new(),
+            functions: vec![0, 1],
+            globals: Vec::new(),
+        }],
+        files: Vec::new(),
+        debug: vec![empty_debug(); 2],
+        services: Vec::new(),
+    };
+    let verified = mo_bytecode::verify_file(&raw).expect("verify");
+    let scalars: Vec<_> = verified.functions[0]
+        .register_types
+        .iter()
+        .map(|&ty| crate::safepoint::Scalar::for_type(&verified, ty))
+        .collect();
+    let analysis = crate::safepoint::analyze(&verified, 0, &scalars).expect("analyze wide");
+    assert_eq!(analysis.readable[&0], vec![0]);
+    assert_eq!(analysis.readable[&4], vec![0, 65]);
+    assert_eq!(analysis.readable[&8], vec![65, 129]);
+    assert_eq!(analysis.readable[&12], vec![129]);
+
+    let jit = CompiledJitImage::new_lazy(verified).expect("lazy jit");
+    assert!(jit.compile_hot(0));
+    assert!(jit.can_enter(0));
+    assert!(!jit.compile_hot(1));
+    assert!(!jit.can_enter(1));
+}
