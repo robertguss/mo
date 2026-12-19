@@ -15,21 +15,24 @@ use mo_def::limits::{
     MO_LIMIT_HTTP_SERVER_BODY_BYTES, MO_LIMIT_HTTP_SERVER_CONNECTIONS,
     MO_LIMIT_HTTP_SERVER_HEADER_BYTES, MO_LIMIT_HTTP_SERVER_HEADER_TIMEOUT_MS,
     MO_LIMIT_HTTP_SERVER_HEADERS, MO_LIMIT_HTTP_SERVER_KEEPALIVE_REQUESTS,
-    MO_LIMIT_HTTP_SERVER_TLS_HANDSHAKE_MS, MO_LIMIT_HTTP_SERVER_WRITE_TIMEOUT_MS,
-    MO_LIMIT_HTTP_SERVER_WS_MESSAGE_BYTES,
+    MO_LIMIT_HTTP_SERVER_LISTENERS, MO_LIMIT_HTTP_SERVER_TLS_HANDSHAKE_MS,
+    MO_LIMIT_HTTP_SERVER_WRITE_TIMEOUT_MS, MO_LIMIT_HTTP_SERVER_WS_MESSAGE_BYTES,
+    MO_LIMIT_MCP_CHUNKS,
 };
 use rustls::{ServerConfig, ServerConnection};
 
 use crate::HandleCounter;
 #[cfg(unix)]
 use crate::reactor::ReactorControl;
-use crate::websocket::{self, BINARY, PING, Step, TEXT, WebSocketFramer};
+use crate::websocket::{self, BINARY, MAX_WS_BUF_BYTES, PING, Step, TEXT, WebSocketFramer};
 
 use super::{HttpServerErr, ParsedRequest};
 
 const TLS_RECORD_BUF_LIMIT: usize = 64 << 10;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
 const TLS_STEP_BUDGET: usize = 16;
+const BUF_SHRINK_THRESHOLD: usize = 16 * 1024;
+const MAX_HTTP_SERVER_CHUNKS: usize = MO_LIMIT_MCP_CHUNKS as usize;
 
 static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -659,8 +662,8 @@ impl HttpListenerPool {
         let Some(entry) = guard.get_mut(key) else {
             return;
         };
-        if entry.last_gen == bound_gen && entry.last_gen < cur_gen {
-            if has_cur_gen {
+        if entry.last_gen == bound_gen {
+            if entry.last_gen == cur_gen || has_cur_gen {
                 guard.remove(key);
             } else {
                 entry.old_closed = true;
@@ -720,15 +723,18 @@ impl HttpListenerPool {
             .map_err(|e| HttpServerErr::IoError(e.to_string()))?
             .port();
         if let Ok(saved) = listener.try_clone() {
-            guard.insert(
-                (key_host, bound_port),
-                PooledListener {
-                    tcp: saved,
-                    last_gen: cur_gen,
-                    old_closed: false,
-                },
-            );
+            let max_pooled = (MO_LIMIT_HTTP_SERVER_LISTENERS as usize).saturating_mul(2);
             guard.retain(|_, e| !(e.last_gen < cur_gen && e.old_closed));
+            if guard.len() < max_pooled || guard.contains_key(&(key_host.clone(), bound_port)) {
+                guard.insert(
+                    (key_host, bound_port),
+                    PooledListener {
+                        tcp: saved,
+                        last_gen: cur_gen,
+                        old_closed: false,
+                    },
+                );
+            }
         }
         Ok((listener, bound_port, cur_gen))
     }
@@ -867,8 +873,15 @@ impl RealListenerInner {
 
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        let dropped = self
+            .open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         #[cfg(unix)]
         {
+            let keepalive: Option<Arc<dyn std::any::Any + Send + Sync>> =
+                dropped.map(|o| Arc::new(o) as Arc<dyn std::any::Any + Send + Sync>);
             let attached: Vec<Arc<ReactorControl>> = {
                 let mut list = self.reactors.lock().unwrap_or_else(PoisonError::into_inner);
                 let live: Vec<_> = list.iter().filter_map(Weak::upgrade).collect();
@@ -876,14 +889,11 @@ impl RealListenerInner {
                 live
             };
             for control in attached {
-                control.deregister_listener_sync(self.listener_id);
+                control.deregister_listener_sync(self.listener_id, keepalive.clone());
             }
+            drop(keepalive);
         }
-        let dropped = self
-            .open
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        #[cfg(not(unix))]
         drop(dropped);
         if let Some((pool, key, bound_gen)) = &self.pool_lease {
             pool.release_listener(key, *bound_gen);
@@ -984,8 +994,8 @@ pub(crate) enum ChunkedState {
 pub(crate) enum BodyReadMode {
     Eof,
     Fixed { remaining: usize },
-    Chunked(ChunkedState),
-    Buffered { data: Vec<u8>, pos: usize },
+    Chunked { state: ChunkedState, chunks: usize },
+    Buffered { data: Arc<Vec<u8>>, pos: usize },
 }
 
 pub(crate) enum ExchangePhase {
@@ -999,7 +1009,7 @@ pub(crate) enum ExchangePhase {
     AwaitingResponse {
         head: ParsedHead,
         head_delivered: bool,
-        buffered_body: Vec<u8>,
+        buffered_body: Arc<Vec<u8>>,
     },
     StreamingResponse {
         keep_alive: bool,
@@ -1171,7 +1181,7 @@ impl RealExchangeInner {
                     path: head.path.clone(),
                     query: head.query.clone(),
                     headers: head.headers.clone(),
-                    body: Vec::new(),
+                    body: Arc::new(Vec::new()),
                     peer: self.peer_addr.clone(),
                 }));
             }
@@ -1226,28 +1236,31 @@ impl RealExchangeInner {
     }
 
     pub(crate) fn finish_read_request(&mut self, head: ParsedHead, body: Vec<u8>) -> ParsedRequest {
+        let shared_body = Arc::new(body);
         let result = ParsedRequest {
             method: head.method.clone(),
             path: head.path.clone(),
             query: head.query.clone(),
             headers: head.headers.clone(),
-            body: body.clone(),
+            body: Arc::clone(&shared_body),
             peer: self.peer_addr.clone(),
         };
         self.phase = ExchangePhase::AwaitingResponse {
             head,
             head_delivered: true,
-            buffered_body: body,
+            buffered_body: shared_body,
         };
         result
     }
 
     pub(crate) fn enter_body_too_large(&mut self, mut head: ParsedHead, head_delivered: bool) {
         head.keep_alive = false;
+        self.pos = 0;
+        self.buf = Vec::new();
         self.phase = ExchangePhase::AwaitingResponse {
             head,
             head_delivered,
-            buffered_body: Vec::new(),
+            buffered_body: Arc::new(Vec::new()),
         };
     }
 
@@ -1331,6 +1344,9 @@ impl RealExchangeInner {
             }
             self.pos = 0;
         }
+        if self.buf.is_empty() && self.buf.capacity() > BUF_SHRINK_THRESHOLD {
+            self.buf.shrink_to(4096);
+        }
     }
 
     pub(crate) fn try_parse_buffered_head(&mut self) -> HeadParseStep {
@@ -1391,8 +1407,8 @@ impl RealExchangeInner {
                 }
                 BodyStep::Chunk(out)
             }
-            BodyReadMode::Chunked(state) => {
-                let step = self.try_step_chunked(state, max_bytes);
+            BodyReadMode::Chunked { state, chunks } => {
+                let step = self.try_step_chunked(state, chunks, max_bytes);
                 if matches!(state, ChunkedState::Done) {
                     *mode = BodyReadMode::Eof;
                 }
@@ -1419,13 +1435,7 @@ impl RealExchangeInner {
             BodyStep::Chunk(bytes) => {
                 streamed_bytes = streamed_bytes.saturating_add(bytes.len());
                 if streamed_bytes > self.max_body_bytes {
-                    let mut non_ka = head;
-                    non_ka.keep_alive = false;
-                    self.phase = ExchangePhase::AwaitingResponse {
-                        head: non_ka,
-                        head_delivered,
-                        buffered_body: Vec::new(),
-                    };
+                    self.enter_body_too_large(head, head_delivered);
                     return BodyStep::Err(HttpServerErr::BodyTooLarge(self.max_body_bytes as i64));
                 }
                 self.phase = ExchangePhase::ReadingBody {
@@ -1440,7 +1450,7 @@ impl RealExchangeInner {
                 self.phase = ExchangePhase::AwaitingResponse {
                     head,
                     head_delivered,
-                    buffered_body: Vec::new(),
+                    buffered_body: Arc::new(Vec::new()),
                 };
                 BodyStep::Eof
             }
@@ -1452,6 +1462,10 @@ impl RealExchangeInner {
                     streamed_bytes,
                 };
                 BodyStep::NeedMore
+            }
+            BodyStep::Err(HttpServerErr::BodyTooLarge(limit)) => {
+                self.enter_body_too_large(head, head_delivered);
+                BodyStep::Err(HttpServerErr::BodyTooLarge(limit))
             }
             BodyStep::Err(err) => BodyStep::Err(err),
         }
@@ -1477,7 +1491,12 @@ impl RealExchangeInner {
         Ok(None)
     }
 
-    fn try_step_chunked(&mut self, state: &mut ChunkedState, max_bytes: usize) -> BodyStep {
+    fn try_step_chunked(
+        &mut self,
+        state: &mut ChunkedState,
+        chunks: &mut usize,
+        max_bytes: usize,
+    ) -> BodyStep {
         loop {
             match state {
                 ChunkedState::Done => return BodyStep::Eof,
@@ -1515,6 +1534,17 @@ impl RealExchangeInner {
                     if size == 0 {
                         *state = ChunkedState::Trailers { count: 0, bytes: 0 };
                     } else {
+                        if size > self.max_body_bytes {
+                            return BodyStep::Err(HttpServerErr::BodyTooLarge(
+                                self.max_body_bytes as i64,
+                            ));
+                        }
+                        *chunks = chunks.saturating_add(1);
+                        if *chunks > MAX_HTTP_SERVER_CHUNKS {
+                            return BodyStep::Err(HttpServerErr::ProtocolError(
+                                "too many HTTP chunks".to_string(),
+                            ));
+                        }
                         *state = ChunkedState::Data { remaining: size };
                     }
                 }
@@ -1833,7 +1863,7 @@ impl RealExchangeInner {
             self.phase = ExchangePhase::AwaitingResponse {
                 head: non_ka,
                 head_delivered: true,
-                buffered_body: Vec::new(),
+                buffered_body: Arc::new(Vec::new()),
             };
             return Err(HttpServerErr::ProtocolError(
                 "invalid WebSocket upgrade request".to_string(),
@@ -1901,10 +1931,11 @@ impl RealExchangeInner {
                 Ok(ExchangeWriteComplete::WsUpgraded(RealWsInner {
                     stream: Some(stream),
                     buf: leftover,
+                    pos: 0,
                     framer: WebSocketFramer::default(),
                     idle_timeout_ms: self.idle_timeout_ms,
                     closed: false,
-                    _conn_guard: conn_guard,
+                    conn_guard: Some(conn_guard),
                 }))
             }
         }
@@ -1912,9 +1943,12 @@ impl RealExchangeInner {
 
     pub(crate) fn close_stream(&mut self) {
         self.phase = ExchangePhase::Closed;
+        self.pos = 0;
+        self.buf = Vec::new();
         if let Some(mut s) = self.stream.take() {
             s.shutdown();
         }
+        self.conn_guard = None;
     }
 }
 
@@ -1928,17 +1962,21 @@ pub(crate) fn body_mode_from_framing(framing: BodyFraming) -> BodyReadMode {
     match framing {
         BodyFraming::Empty => BodyReadMode::Eof,
         BodyFraming::ContentLength(n) => BodyReadMode::Fixed { remaining: n },
-        BodyFraming::Chunked => BodyReadMode::Chunked(ChunkedState::SizeLine),
+        BodyFraming::Chunked => BodyReadMode::Chunked {
+            state: ChunkedState::SizeLine,
+            chunks: 0,
+        },
     }
 }
 
 pub(crate) struct RealWsInner {
     stream: Option<ConnStream>,
     buf: Vec<u8>,
+    pos: usize,
     framer: WebSocketFramer,
     idle_timeout_ms: u64,
     closed: bool,
-    _conn_guard: OwnedHandleGuard,
+    conn_guard: Option<OwnedHandleGuard>,
 }
 
 impl RealWsInner {
@@ -1959,17 +1997,43 @@ impl RealWsInner {
     }
 
     pub(crate) fn step_framer(&mut self) -> Option<Step> {
-        self.framer.step(&mut self.buf)
+        let (consumed, step) = self.framer.step_slice(&self.buf[self.pos..])?;
+        self.pos += consumed;
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+            if self.buf.capacity() > BUF_SHRINK_THRESHOLD {
+                self.buf.shrink_to(4096);
+            }
+        } else if self.pos >= 4096 && self.pos * 2 >= self.buf.len() {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        Some(step)
     }
 
     #[cfg(unix)]
     pub(crate) fn step_read_into_buf(&mut self) -> IoStep<usize> {
+        if self.pos > 0 {
+            if self.pos >= self.buf.len() {
+                self.buf.clear();
+            } else {
+                self.buf.drain(..self.pos);
+            }
+            self.pos = 0;
+        }
+        if self.buf.len() >= MAX_WS_BUF_BYTES {
+            return IoStep::Err(HttpServerErr::BodyTooLarge(
+                MO_LIMIT_HTTP_SERVER_WS_MESSAGE_BYTES as i64,
+            ));
+        }
+        let max_read = (MAX_WS_BUF_BYTES - self.buf.len()).min(8192);
         let Some(stream) = self.stream.as_mut() else {
             self.closed = true;
             return IoStep::Closed;
         };
         let mut tmp = [0u8; 8192];
-        match stream.step_read(&mut tmp) {
+        match stream.step_read(&mut tmp[..max_read]) {
             IoStep::Ready(0) => IoStep::Ready(0),
             IoStep::Ready(n) => {
                 self.buf.extend_from_slice(&tmp[..n]);
@@ -2056,9 +2120,13 @@ impl RealWsInner {
 
     pub(crate) fn close_transport(&mut self) {
         self.closed = true;
+        self.pos = 0;
+        self.buf = Vec::new();
+        self.framer = WebSocketFramer::default();
         if let Some(mut s) = self.stream.take() {
             s.shutdown();
         }
+        self.conn_guard = None;
     }
 }
 
@@ -2339,7 +2407,8 @@ mod wire_hardening_tests {
                 conn_guard: None,
             };
             let mut state = ChunkedState::SizeLine;
-            let step = ex.try_step_chunked(&mut state, 1024);
+            let mut chunks = 0;
+            let step = ex.try_step_chunked(&mut state, &mut chunks, 1024);
             assert!(
                 matches!(step, BodyStep::Err(HttpServerErr::ProtocolError(_))),
                 "expected protocol error for leading OWS"
@@ -2359,7 +2428,8 @@ mod wire_hardening_tests {
             conn_guard: None,
         };
         let mut state = ChunkedState::SizeLine;
-        let step = ok_ex.try_step_chunked(&mut state, 1024);
+        let mut chunks = 0;
+        let step = ok_ex.try_step_chunked(&mut state, &mut chunks, 1024);
         assert!(matches!(step, BodyStep::Chunk(ref chunk) if chunk.as_slice() == b"hello"));
     }
 
@@ -2430,5 +2500,129 @@ mod wire_hardening_tests {
         drop(rebound);
         l2.close();
         pool.clear();
+    }
+
+    #[test]
+    fn listener_pool_same_gen_rebind_stays_bounded_and_releases_fd_on_close() {
+        let pool = Arc::new(HttpListenerPool::new());
+        let listeners = Arc::new(HandleCounter::new(0));
+        let connections = Arc::new(HandleCounter::new(0));
+
+        let g0 = OwnedHandleGuard::try_acquire(&listeners, 8).expect("guard 0");
+        let l0 = RealListenerInner::bind(
+            "127.0.0.1",
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+            1024,
+            1000,
+            g0,
+            Arc::clone(&connections),
+            Some(&pool),
+            None,
+        )
+        .expect("initial bind");
+        let port = l0.port();
+        l0.close();
+        drop(l0);
+
+        for _ in 0..6 {
+            let g = OwnedHandleGuard::try_acquire(&listeners, 8).expect("guard");
+            let l = RealListenerInner::bind(
+                "127.0.0.1",
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                None,
+                1024,
+                1000,
+                g,
+                Arc::clone(&connections),
+                Some(&pool),
+                None,
+            )
+            .expect("rebind same port in same generation");
+            l.close();
+            drop(l);
+            let count = pool
+                .listeners
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len();
+            assert!(
+                count <= 1,
+                "same-gen bind/close must not accumulate pooled entries (got {count})"
+            );
+        }
+        assert_eq!(listeners.get(), 0);
+        let rebound = TcpListener::bind(("127.0.0.1", port));
+        assert!(
+            rebound.is_ok(),
+            "closing same-gen listener must release the underlying TCP socket: {rebound:?}"
+        );
+        pool.clear();
+    }
+
+    #[test]
+    fn chunked_rejects_oversized_chunk_and_chunk_flood_and_close_releases_guard() {
+        let conns = Arc::new(HandleCounter::new(0));
+        let guard = OwnedHandleGuard::try_acquire(&conns, 4).expect("conn guard");
+        assert_eq!(conns.get(), 1);
+
+        let mut oversize = RealExchangeInner {
+            stream: None,
+            buf: b"401\r\n".to_vec(),
+            pos: 0,
+            peer_addr: "127.0.0.1:0".to_string(),
+            max_body_bytes: 1024,
+            idle_timeout_ms: 500,
+            requests_served: 0,
+            phase: ExchangePhase::Ready,
+            drain: None,
+            conn_guard: Some(guard),
+        };
+        let mut state = ChunkedState::SizeLine;
+        let mut chunks = 0usize;
+        let step = oversize.try_step_chunked(&mut state, &mut chunks, 1024);
+        assert!(matches!(
+            step,
+            BodyStep::Err(HttpServerErr::BodyTooLarge(1024))
+        ));
+
+        oversize.close_stream();
+        assert_eq!(conns.get(), 0);
+        assert_eq!(oversize.buf.capacity(), 0);
+
+        let mut flood_wire = Vec::new();
+        for _ in 0..=MAX_HTTP_SERVER_CHUNKS {
+            flood_wire.extend_from_slice(b"1\r\na\r\n");
+        }
+        flood_wire.extend_from_slice(b"0\r\n\r\n");
+        let mut flood_ex = RealExchangeInner {
+            stream: None,
+            buf: flood_wire,
+            pos: 0,
+            peer_addr: "127.0.0.1:0".to_string(),
+            max_body_bytes: 1024 * 1024,
+            idle_timeout_ms: 500,
+            requests_served: 0,
+            phase: ExchangePhase::Ready,
+            drain: None,
+            conn_guard: None,
+        };
+        let mut flood_state = ChunkedState::SizeLine;
+        let mut flood_chunks = 0usize;
+        let mut hit_protocol_err = false;
+        for _ in 0..=(MAX_HTTP_SERVER_CHUNKS + 2) {
+            match flood_ex.try_step_chunked(&mut flood_state, &mut flood_chunks, 1024) {
+                BodyStep::Chunk(_) => {}
+                BodyStep::Err(HttpServerErr::ProtocolError(_)) => {
+                    hit_protocol_err = true;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        assert!(
+            hit_protocol_err,
+            "expected chunk count flood to fail with ProtocolError"
+        );
     }
 }

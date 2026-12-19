@@ -29,6 +29,7 @@ pub struct WorkerHost {
     folders: Arc<HandleCounter>,
     files: Arc<HandleCounter>,
     connections: Arc<HandleCounter>,
+    net_pools: Arc<network::ConnectionPoolRegistry>,
     databases: Arc<HandleCounter>,
     processes: Arc<HandleCounter>,
     http_listeners: Arc<HandleCounter>,
@@ -123,6 +124,7 @@ impl HostContext {
             folders: Arc::clone(&self.open_folders),
             files: Arc::clone(&self.open_files),
             connections: Arc::clone(&self.open_connections),
+            net_pools: Arc::clone(&self.net_pools),
             databases: Arc::clone(&self.open_databases),
             processes: Arc::clone(&self.open_processes),
             http_listeners: Arc::clone(&self.open_http_listeners),
@@ -340,6 +342,7 @@ impl WorkerHost {
         host.open_folders = Arc::clone(&self.folders);
         host.open_files = Arc::clone(&self.files);
         host.open_connections = Arc::clone(&self.connections);
+        host.net_pools = Arc::clone(&self.net_pools);
         host.open_databases = Arc::clone(&self.databases);
         host.open_processes = Arc::clone(&self.processes);
         host.open_http_listeners = Arc::clone(&self.http_listeners);
@@ -393,9 +396,12 @@ impl WorkerCapability {
                 Rc::new(ConsoleState::Real),
             )?),
             Seed::Clock(start) => clock_random::make_worker_clock(heap, self.ty, *start),
-            Seed::Network(allowed) => {
-                network::make_real_network_restricted(heap, self.ty, allowed.clone())
-            }
+            Seed::Network(allowed) => network::make_real_network_restricted(
+                heap,
+                self.ty,
+                allowed.clone(),
+                &host.net_pools,
+            ),
             Seed::HttpServer(seed) => http_server::restore_worker_http_server(heap, self.ty, seed),
             Seed::SecureRandom => clock_random::make_real_secure_random(heap, self.ty),
             #[cfg(unix)]

@@ -449,9 +449,15 @@ fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON;")
 }
 
-fn check_db_header(conn: &Connection) -> Result<(), String> {
+fn check_db_header(
+    conn: &Connection,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
     configure_connection(conn).map_err(|e| sqlite_err_message(&e))?;
     for _ in 0..100 {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err("SQL operation cancelled".to_string());
+        }
         match conn.execute_batch("SELECT count(*) FROM sqlite_schema;") {
             Ok(()) => return Ok(()),
             Err(ref e) if is_sqlite_busy(e) => std::thread::sleep(Duration::from_millis(5)),
@@ -462,8 +468,14 @@ fn check_db_header(conn: &Connection) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn ensure_wal_mode(conn: &Connection) -> Result<(), String> {
+fn ensure_wal_mode(
+    conn: &Connection,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
     for _ in 0..100 {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err("SQL operation cancelled".to_string());
+        }
         let mode_res: Result<String, rusqlite::Error> =
             conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0));
         match mode_res {
@@ -485,10 +497,16 @@ fn ensure_wal_mode(conn: &Connection) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn init_real_wal_connection(conn: &Connection) -> Result<(), String> {
-    check_db_header(conn)?;
-    ensure_wal_mode(conn)?;
+fn init_real_wal_connection(
+    conn: &Connection,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    check_db_header(conn, cancel)?;
+    ensure_wal_mode(conn, cancel)?;
     for _ in 0..100 {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err("SQL operation cancelled".to_string());
+        }
         match conn.execute_batch("SELECT count(*) FROM sqlite_schema;") {
             Ok(()) => return Ok(()),
             Err(ref e) if is_sqlite_busy(e) => std::thread::sleep(Duration::from_millis(5)),
@@ -872,27 +890,78 @@ impl Drop for ClearAuthorizerGuard<'_> {
 }
 
 const SQL_PROGRESS_INTERVAL: i32 = 10_000;
+const SQL_BUSY_TIMEOUT_MS: u64 = 5_000;
 
-struct ClearProgressHandlerGuard<'a>(&'a Connection);
+thread_local! {
+    static SQL_BUSY_STATE: RefCell<Option<(Option<Arc<std::sync::atomic::AtomicBool>>, std::time::Instant)>> =
+        const { RefCell::new(None) };
+}
+
+fn cancel_aware_busy_handler(attempts: i32) -> bool {
+    let keep_trying = SQL_BUSY_STATE.with(|cell| {
+        let borrowed = cell.borrow();
+        let Some((cancel, deadline)) = borrowed.as_ref() else {
+            return false;
+        };
+        if cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return false;
+        }
+        std::time::Instant::now() < *deadline
+    });
+    if !keep_trying {
+        return false;
+    }
+    let delay_ms = (u64::from(attempts.clamp(0, 20) as u32) + 1).min(25);
+    std::thread::sleep(Duration::from_millis(delay_ms));
+    true
+}
+
+struct ClearProgressHandlerGuard<'a> {
+    conn: &'a Connection,
+    prev_busy: Option<(
+        Option<Arc<std::sync::atomic::AtomicBool>>,
+        std::time::Instant,
+    )>,
+}
 
 impl<'a> ClearProgressHandlerGuard<'a> {
-    fn install(conn: &'a Connection) -> Self {
+    fn install(conn: &'a Connection, cancel: Option<Arc<std::sync::atomic::AtomicBool>>) -> Self {
+        let deadline = std::time::Instant::now() + Duration::from_millis(SQL_BUSY_TIMEOUT_MS);
+        let prev_busy =
+            SQL_BUSY_STATE.with(|cell| cell.borrow_mut().replace((cancel.clone(), deadline)));
+        let _ = conn.busy_handler(Some(cancel_aware_busy_handler));
         let max_ticks = (MO_LIMIT_SQL_PROGRESS_STEPS / SQL_PROGRESS_INTERVAL as u64).max(1);
         let mut ticks = 0u64;
         let _ = conn.progress_handler(
             SQL_PROGRESS_INTERVAL,
             Some(move || {
+                if cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    return true;
+                }
                 ticks = ticks.saturating_add(1);
                 ticks > max_ticks
             }),
         );
-        Self(conn)
+        Self { conn, prev_busy }
     }
 }
 
 impl Drop for ClearProgressHandlerGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.0.progress_handler(0, None::<fn() -> bool>);
+        let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
+        let _ = self
+            .conn
+            .busy_timeout(Duration::from_millis(SQL_BUSY_TIMEOUT_MS));
+        let prev = self.prev_busy.take();
+        SQL_BUSY_STATE.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
     }
 }
 
@@ -1013,7 +1082,7 @@ pub(crate) fn sqlite_fake(
                             false,
                         )
                         .is_ok()
-                        && check_db_header(&conn).is_ok()
+                        && check_db_header(&conn, None).is_ok()
                     {
                         loaded = Some(Rc::new(RefCell::new(conn)));
                     }
@@ -1197,6 +1266,7 @@ fn open_real(
     result_ty: u32,
     path_val: &Value,
     norm: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Value, HostError> {
     if root.protect_service_stores && is_reserved_service_store_path(norm) {
         return error_failed(heap, types, result_ty, "reserved durable actor store path");
@@ -1388,8 +1458,8 @@ fn open_real(
 
     drop(guard);
 
-    let _ = conn.busy_timeout(Duration::from_millis(5000));
-    if let Err(msg) = init_real_wal_connection(&conn) {
+    let _ = conn.busy_timeout(Duration::from_millis(SQL_BUSY_TIMEOUT_MS));
+    if let Err(msg) = init_real_wal_connection(&conn, cancel) {
         let cleanup_guard = SQLITE_OPEN_MUTEX
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1518,6 +1588,7 @@ fn exec_sql(
     mode: SqlExecMode,
     result_ty: u32,
     args: &[Value],
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Value, HostError> {
     let db_cap = crate::downcast_cap::<DatabaseCap>(&args[0], "Sqlite.Database capability");
     let sql = args[1].as_text();
@@ -1543,7 +1614,7 @@ fn exec_sql(
             eval_authorizer(&auth_cb, ctx)
         }));
         let _clear_guard = ClearAuthorizerGuard(conn);
-        let _progress_guard = ClearProgressHandlerGuard::install(conn);
+        let _progress_guard = ClearProgressHandlerGuard::install(conn, cancel);
 
         let mut stmt = match conn.prepare(sql) {
             Ok(s) => s,
@@ -1778,6 +1849,7 @@ fn exec_batch(
     types: &TypeTable,
     result_ty: u32,
     args: &[Value],
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Value, HostError> {
     let db_cap = crate::downcast_cap::<DatabaseCap>(&args[0], "Sqlite.Database capability");
     let sql = args[1].as_text();
@@ -1797,7 +1869,7 @@ fn exec_batch(
             eval_authorizer(&auth_cb, ctx)
         }));
         let _clear_guard = ClearAuthorizerGuard(conn);
-        let _progress_guard = ClearProgressHandlerGuard::install(conn);
+        let _progress_guard = ClearProgressHandlerGuard::install(conn, cancel);
 
         if let DbHandle::Shared { stats, .. } = &db_cap.handle {
             let mut st = stats.borrow_mut();
@@ -1841,6 +1913,7 @@ pub(crate) fn call_sqlite(
     op: HostOpId,
     result_ty: u32,
     args: &[Value],
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Value, HostError> {
     match op {
         HostOpId::SqliteOpen => {
@@ -1872,13 +1945,14 @@ pub(crate) fn call_sqlite(
                     result_ty,
                     &args[1],
                     &norm,
+                    cancel.as_deref(),
                 ),
             }
         }
-        HostOpId::SqliteRun => exec_sql(heap, types, SqlExecMode::Run, result_ty, args),
-        HostOpId::SqliteExecBatch => exec_batch(heap, types, result_ty, args),
-        HostOpId::SqliteExecute => exec_sql(heap, types, SqlExecMode::Raw, result_ty, args),
-        HostOpId::SqliteQuery => exec_sql(heap, types, SqlExecMode::Query, result_ty, args),
+        HostOpId::SqliteRun => exec_sql(heap, types, SqlExecMode::Run, result_ty, args, cancel),
+        HostOpId::SqliteExecBatch => exec_batch(heap, types, result_ty, args, cancel),
+        HostOpId::SqliteExecute => exec_sql(heap, types, SqlExecMode::Raw, result_ty, args, cancel),
+        HostOpId::SqliteQuery => exec_sql(heap, types, SqlExecMode::Query, result_ty, args, cancel),
         HostOpId::SqliteStats => {
             let db_cap = crate::downcast_cap::<DatabaseCap>(&args[0], "Sqlite.Database capability");
             let DbHandle::Shared { stats, .. } = &db_cap.handle else {
@@ -2232,7 +2306,7 @@ mod tests {
             std::fs::create_dir_all(&dir).expect("mkdir");
             let db_path = dir.join("wal.db");
             let real_conn = Connection::open(&db_path).expect("open wal");
-            init_real_wal_connection(&real_conn).expect("init wal");
+            init_real_wal_connection(&real_conn, None).expect("init wal");
             drop(real_conn);
             let dir_fd = crate::real_files::open_root_dir(&dir).expect("open dir");
             assert!(check_leaf_and_sidecars(dir_fd.as_fd(), "wal.db").is_ok());
@@ -2245,5 +2319,39 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn progress_handler_interrupts_long_query_when_cancelled() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let conn = Connection::open_in_memory().expect("mem db");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let _guard = ClearProgressHandlerGuard::install(&conn, Some(Arc::clone(&cancel)));
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            cancel_bg.store(true, Ordering::Release);
+        });
+
+        let start = Instant::now();
+        let res: Result<i64, _> = conn.query_row(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000000) SELECT count(*) FROM cnt",
+            [],
+            |row| row.get(0),
+        );
+        let elapsed = start.elapsed();
+        let _ = trigger.join();
+
+        assert!(
+            res.is_err(),
+            "expected long recursive query to be interrupted"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancelled sqlite query took too long: {elapsed:?}"
+        );
     }
 }

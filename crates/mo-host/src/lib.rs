@@ -290,6 +290,7 @@ pub struct HostContext {
     open_folders: std::sync::Arc<crate::HandleCounter>,
     open_files: std::sync::Arc<crate::HandleCounter>,
     open_connections: std::sync::Arc<crate::HandleCounter>,
+    net_pools: std::sync::Arc<network::ConnectionPoolRegistry>,
     open_databases: std::sync::Arc<crate::HandleCounter>,
     open_processes: std::sync::Arc<crate::HandleCounter>,
     open_http_listeners: std::sync::Arc<crate::HandleCounter>,
@@ -333,6 +334,7 @@ impl HostContext {
             open_folders: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_files: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_connections: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            net_pools: std::sync::Arc::new(network::ConnectionPoolRegistry::default()),
             open_databases: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_processes: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_http_listeners: std::sync::Arc::new(crate::HandleCounter::new(0)),
@@ -424,6 +426,7 @@ impl HostContext {
             open_folders: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_files: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_connections: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            net_pools: std::sync::Arc::new(network::ConnectionPoolRegistry::default()),
             open_databases: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_processes: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_http_listeners: std::sync::Arc::new(crate::HandleCounter::new(0)),
@@ -706,9 +709,12 @@ impl HostContext {
             Capability::Clock => clock_random::make_real_clock(heap, ty),
             Capability::Random => clock_random::make_real_random(heap, ty),
             Capability::SecureRandom => clock_random::make_real_secure_random(heap, ty),
-            Capability::Network => {
-                network::make_real_network_restricted(heap, ty, self.allowed_hosts.clone())
-            }
+            Capability::Network => network::make_real_network_restricted(
+                heap,
+                ty,
+                self.allowed_hosts.clone(),
+                &self.net_pools,
+            ),
             #[cfg(unix)]
             Capability::Sqlite => {
                 let open_folders = std::sync::Arc::clone(&self.open_folders);
@@ -1360,9 +1366,15 @@ impl HostContext {
                         fake_files::call_fake_file(heap, types, fake, op, result_ty, args)
                     }
                     #[cfg(unix)]
-                    OpenFileCap::Real(real) => {
-                        real_files::call_real_file(heap, types, real, op, result_ty, args)
-                    }
+                    OpenFileCap::Real(real) => real_files::call_real_file(
+                        heap,
+                        types,
+                        real,
+                        op,
+                        result_ty,
+                        args,
+                        self.task_cancel.as_deref(),
+                    ),
                 }
             }
 
@@ -1411,6 +1423,7 @@ impl HostContext {
                 op,
                 result_ty,
                 args,
+                self.task_cancel.clone(),
             ),
 
             HostOpId::CommandFake => command::command_fake(heap, result_ty, args[0].clone()),
@@ -4078,6 +4091,80 @@ mod tests {
             .expect("worker read actor");
         assert!(value_print(&fx.types, fx.res_text, &wread).starts_with("Error(NotAllowed("));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_within_and_open_never_underflow_handle_counters() {
+        let base =
+            std::env::temp_dir().join(format!("mo-counter-underflow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let fx = HostFixture::new();
+        let heap = Heap::new(1 << 20);
+        let mut ctx = HostContext::stdio(Vec::new(), Vec::new());
+        ctx.set_root_dir(&base).expect("root dir");
+        let files = ctx
+            .make_real_capability(&heap, &fx.types, fx.files_cap)
+            .expect("files cap");
+
+        assert_eq!(ctx.open_folders.get(), 1);
+        assert_eq!(ctx.open_files.get(), 0);
+
+        for _ in 0..(mo_def::limits::MO_LIMIT_OPEN_FOLDERS + 10) {
+            let missing = heap.alloc_text("does-not-exist".into()).expect("text");
+            let narrowed = ctx
+                .call(
+                    &heap,
+                    &fx.types,
+                    HostOpId::FilesWithin,
+                    fx.files_cap,
+                    &[files.clone(), missing],
+                )
+                .expect("within missing");
+            let read_res = ctx
+                .call(
+                    &heap,
+                    &fx.types,
+                    HostOpId::FilesReadText,
+                    fx.res_text,
+                    &[narrowed, heap.alloc_text("a.txt".into()).expect("a.txt")],
+                )
+                .expect("read missing");
+            assert!(value_print(&fx.types, fx.res_text, &read_res).starts_with("Error("));
+        }
+        assert_eq!(ctx.open_folders.get(), 1);
+
+        let ro_files = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::FilesReadOnly,
+                fx.readfiles_cap,
+                std::slice::from_ref(&files),
+            )
+            .expect("read_only");
+        for _ in 0..8 {
+            let open_res = ctx
+                .call(
+                    &heap,
+                    &fx.types,
+                    HostOpId::ReadfilesOpen,
+                    fx.res_file,
+                    &[
+                        ro_files.clone(),
+                        heap.alloc_text("missing.bin".into()).expect("missing"),
+                    ],
+                )
+                .expect("readfiles open missing");
+            assert!(value_print(&fx.types, fx.res_file, &open_res).starts_with("Error("));
+        }
+        assert_eq!(ctx.open_files.get(), 0);
+
+        drop(ro_files);
+        drop(files);
+        assert_eq!(ctx.open_folders.get(), 0);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

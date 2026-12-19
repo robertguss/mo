@@ -463,6 +463,7 @@ impl ReactorOp for HeadAndBodyOp {
         let exchange = Arc::clone(&self.exchange);
         let mut ex = exchange.lock().unwrap_or_else(PoisonError::into_inner);
         let mut reads_done = 0usize;
+        let mut body_steps = 0usize;
 
         loop {
             self.watching_drain = false;
@@ -629,6 +630,20 @@ impl ReactorOp for HeadAndBodyOp {
                     ..
                 } => {
                     let dl = *deadline;
+                    if self.cancel.load(Ordering::Acquire) {
+                        close_exchange_with_reg(&mut ex, reg);
+                        self.set_err(HttpServerErr::ConnectionClosed);
+                        return StepStatus::Done;
+                    }
+                    if now >= dl {
+                        close_exchange_with_reg(&mut ex, reg);
+                        self.set_err(HttpServerErr::TimedOut);
+                        return StepStatus::Done;
+                    }
+                    if body_steps >= READ_STEP_BUDGET {
+                        return StepStatus::Yield { deadline: Some(dl) };
+                    }
+                    body_steps += 1;
                     match ex.try_read_body_step(reader, 65_536) {
                         BodyStep::Chunk(bytes) => {
                             if body.len().saturating_add(bytes.len()) > ex.max_body_bytes() {
@@ -652,6 +667,14 @@ impl ReactorOp for HeadAndBodyOp {
                             };
                             let parsed = ex.finish_read_request(head, body);
                             self.result_req = Some(Ok(parsed));
+                            return StepStatus::Done;
+                        }
+                        BodyStep::Err(HttpServerErr::BodyTooLarge(limit)) => {
+                            let prev = std::mem::replace(&mut self.phase, HeadPhase::Init);
+                            if let HeadPhase::ReadBody { head, .. } = prev {
+                                ex.enter_body_too_large(head, true);
+                            }
+                            self.set_err(HttpServerErr::BodyTooLarge(limit));
                             return StepStatus::Done;
                         }
                         BodyStep::Err(HttpServerErr::ProtocolError(reason)) => {
@@ -1158,6 +1181,7 @@ impl ReactorOp for WsReceiveOp {
     fn step(&mut self, reg: &mut OpReg<'_>, now: Instant) -> StepStatus {
         let mut ws = self.ws.lock().unwrap_or_else(PoisonError::into_inner);
         let mut reads_done = 0usize;
+        let mut frame_steps = 0usize;
 
         loop {
             if let Some(reply) = &mut self.pending_reply {
@@ -1212,7 +1236,21 @@ impl ReactorOp for WsReceiveOp {
                 self.result = Some(Err(HttpServerErr::ConnectionClosed));
                 return StepStatus::Done;
             }
+            if self.cancel.load(Ordering::Acquire) {
+                self.result = Some(Err(HttpServerErr::ConnectionClosed));
+                return StepStatus::Done;
+            }
+            if now >= self.deadline {
+                self.result = Some(Err(HttpServerErr::TimedOut));
+                return StepStatus::Done;
+            }
+            if frame_steps >= READ_STEP_BUDGET {
+                return StepStatus::Yield {
+                    deadline: Some(self.deadline),
+                };
+            }
             if let Some(step) = ws.step_framer() {
+                frame_steps += 1;
                 match step {
                     Step::Nothing | Step::Pong => continue,
                     Step::Ping(payload) => {
@@ -1220,7 +1258,7 @@ impl ReactorOp for WsReceiveOp {
                         self.pending_reply = Some(PendingWsReply {
                             bytes: pong,
                             written: 0,
-                            deadline: now + ws.write_timeout(),
+                            deadline: self.deadline.min(now + ws.write_timeout()),
                             close_result: None,
                         });
                         continue;
@@ -1252,7 +1290,7 @@ impl ReactorOp for WsReceiveOp {
                         self.pending_reply = Some(PendingWsReply {
                             bytes: websocket::close_frame(reply_code),
                             written: 0,
-                            deadline: now + ws.write_timeout(),
+                            deadline: self.deadline.min(now + ws.write_timeout()),
                             close_result: Some(close_res),
                         });
                         continue;
