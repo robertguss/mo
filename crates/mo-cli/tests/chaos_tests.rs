@@ -648,3 +648,155 @@ end
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn parallel_promise_seed_fanout_matches_serial_lowest_failing_seed_and_receipt()
+-> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("promise-parallel-det")?;
+
+    let race_src = r#"module Main
+use Process
+
+fn race_pair(procs: Processes, a: Int, b: Int) : List(Int)
+  promise "buggy assumption that distinct values arrive in spawn order"
+    a == b or result == [a, b]
+  end
+
+  (tx, rx) = Processes.open_mailbox[Int](procs, 8) or stop "open"
+  _ = Process.spawn[Unit](procs, fn(_in)
+    case tx.send(a)
+      Ok(_): Unit
+      Error(_): Unit
+    end
+  end) or stop "spawn a"
+  _ = Process.spawn[Unit](procs, fn(_in)
+    case tx.send(b)
+      Ok(_): Unit
+      Error(_): Unit
+    end
+  end) or stop "spawn b"
+  x = rx.receive(5.seconds) or stop "r1"
+  y = rx.receive(5.seconds) or stop "r2"
+  rx.close
+  [x, y]
+end
+"#;
+    let race_file = write_main(&dir, race_src)?;
+    let race_path = race_file.to_str().ok_or("utf8")?;
+    let serial_fail = run_mo(&[
+        "test",
+        "--sim",
+        "--seed",
+        "1",
+        "--sim-runs",
+        "48",
+        "--calls",
+        "20",
+        "--jobs",
+        "1",
+        race_path,
+    ])?;
+    let parallel_fail = run_mo(&[
+        "test",
+        "--sim",
+        "--seed",
+        "1",
+        "--sim-runs",
+        "48",
+        "--calls",
+        "20",
+        "--jobs",
+        "4",
+        race_path,
+    ])?;
+    assert!(!serial_fail.status.success());
+    assert!(!parallel_fail.status.success());
+    let s_out = String::from_utf8_lossy(&serial_fail.stdout);
+    let p_out = String::from_utf8_lossy(&parallel_fail.stdout);
+    let s_sim = s_out
+        .lines()
+        .find(|l| l.contains("sim seed "))
+        .ok_or("serial promise sim line")?;
+    let p_sim = p_out
+        .lines()
+        .find(|l| l.contains("sim seed "))
+        .ok_or("parallel promise sim line")?;
+    assert_eq!(
+        s_sim, p_sim,
+        "parallel --jobs 4 promise scan must match --jobs 1 lowest failing seed"
+    );
+
+    let chaos_pass_src = r#"module Main
+
+fn save_resilient(files: Files, body: Text) : Result(Text, FileError)
+  promise "saved content matches returned body when Ok"
+    case result
+      Ok(v): files.read_text("p.txt") == Ok(v)
+      Error(_): true
+    end
+  end
+
+  case files.write_text("p.txt", body)
+    Ok(_): Ok(body)
+    Error(e): Error(e)
+  end
+end
+"#;
+    let pass_file = write_main(&dir, chaos_pass_src)?;
+    let pass_path = pass_file.to_str().ok_or("utf8")?;
+    let serial_pass = run_mo(&[
+        "test",
+        "--chaos",
+        "--seed",
+        "1",
+        "--chaos-runs",
+        "40",
+        "--sim-rate",
+        "50",
+        "--calls",
+        "15",
+        "--jobs",
+        "1",
+        "--receipt",
+        pass_path,
+    ])?;
+    let parallel_pass = run_mo(&[
+        "test",
+        "--chaos",
+        "--seed",
+        "1",
+        "--chaos-runs",
+        "40",
+        "--sim-rate",
+        "50",
+        "--calls",
+        "15",
+        "--jobs",
+        "4",
+        "--receipt",
+        pass_path,
+    ])?;
+    assert!(serial_pass.status.success());
+    assert!(parallel_pass.status.success());
+    let s_pass_out = String::from_utf8_lossy(&serial_pass.stdout);
+    let p_pass_out = String::from_utf8_lossy(&parallel_pass.stdout);
+    let s_chaos = s_pass_out
+        .lines()
+        .find(|l| l.starts_with("chaos: "))
+        .ok_or("serial chaos receipt line")?;
+    let p_chaos = p_pass_out
+        .lines()
+        .find(|l| l.starts_with("chaos: "))
+        .ok_or("parallel chaos receipt line")?;
+    assert_eq!(
+        s_chaos, p_chaos,
+        "parallel --jobs 4 promise chaos receipt must exactly match --jobs 1"
+    );
+    assert!(
+        p_chaos.contains("runs=600 "),
+        "expected exactly 15*40=600 runs, got: {p_chaos}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
