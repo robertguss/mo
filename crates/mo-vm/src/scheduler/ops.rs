@@ -662,7 +662,10 @@ impl WorkerRuntime<'_, '_, '_> {
             ChildSeed::Local(s) => s.function,
             ChildSeed::Send(s) => s.function,
         };
-        let image = self.code_server.image_for(gen_id);
+        let Some(code_gen) = self.code_server.get(gen_id) else {
+            return Err(ExitReason::OutOfMemory);
+        };
+        let image = code_gen.image();
         if let Some(ref cell) = image.trace {
             let mut tr = cell.borrow_mut();
             if let Some(ref mut entered) = tr.entered
@@ -798,6 +801,8 @@ impl WorkerRuntime<'_, '_, '_> {
                 Err(Some(PROC_ERR_NOT_OWNER))
             } else if st.procs.get(&pid).is_some_and(|p| {
                 p.outgoing_monitors.len() >= MO_LIMIT_PROCESS_MAX_MONITORS as usize
+            }) || st.procs.get(&target_pid).is_some_and(|t| {
+                t.incoming_monitors.len() >= MO_LIMIT_PROCESS_MAX_MONITORS as usize
             }) {
                 Err(Some(PROC_ERR_TOO_MANY_MONITORS))
             } else {
@@ -836,13 +841,28 @@ impl WorkerRuntime<'_, '_, '_> {
             }
         };
 
+        enum MonitorCommit {
+            Gone,
+            TooMany,
+            Attached,
+        }
         let active_workers = self.driver.active_workers();
         let mut wakes = Vec::new();
-        let alive = self.driver.with_coord(|st, mut sim| {
+        let commit = self.driver.with_coord(|st, mut sim| {
             if !st.procs.contains_key(&pid) || !st.mailboxes.contains_key(&mailbox_id) {
-                return false;
+                return MonitorCommit::Gone;
+            }
+            if st.procs.get(&pid).is_some_and(|p| {
+                p.outgoing_monitors.len() >= MO_LIMIT_PROCESS_MAX_MONITORS as usize
+            }) {
+                return MonitorCommit::TooMany;
             }
             if st.procs.contains_key(&target_pid) {
+                if st.procs.get(&target_pid).is_some_and(|t| {
+                    t.incoming_monitors.len() >= MO_LIMIT_PROCESS_MAX_MONITORS as usize
+                }) {
+                    return MonitorCommit::TooMany;
+                }
                 st.monitors.insert(
                     monitor_id,
                     MonitorEntry {
@@ -889,11 +909,24 @@ impl WorkerRuntime<'_, '_, '_> {
                     }
                 }
             }
-            true
+            MonitorCommit::Attached
         });
-        if alive {
-            self.finish_op_ok(pid, req.dest_reg, req.next_pc, val);
-            self.deliver_wakes(wakes);
+        match commit {
+            MonitorCommit::Gone => {}
+            MonitorCommit::TooMany => {
+                self.finish_proc_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    PROC_ERR_TOO_MANY_MONITORS,
+                );
+                self.deliver_wakes(wakes);
+            }
+            MonitorCommit::Attached => {
+                self.finish_op_ok(pid, req.dest_reg, req.next_pc, val);
+                self.deliver_wakes(wakes);
+            }
         }
     }
 

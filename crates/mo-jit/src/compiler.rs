@@ -35,6 +35,18 @@ pub enum JitError {
     Lowering(#[from] LoadError),
     #[error("Cranelift failed: {0}")]
     Module(#[source] Box<ModuleError>),
+    #[error("JIT compiler panicked: {0}")]
+    Panicked(String),
+}
+
+fn panic_payload_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
 }
 
 impl From<ModuleError> for JitError {
@@ -76,6 +88,11 @@ pub struct CompiledJitImage {
 
 impl CompiledJitImage {
     pub fn compile(file: &VerifiedBytecode) -> Result<Self, JitError> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::compile_inner(file)))
+            .unwrap_or_else(|payload| Err(JitError::Panicked(panic_payload_text(payload))))
+    }
+
+    fn compile_inner(file: &VerifiedBytecode) -> Result<Self, JitError> {
         if !host_supports_jit() {
             return Err(JitError::UnsupportedTarget);
         }
@@ -104,8 +121,12 @@ impl CompiledJitImage {
 
         let fast = fast_call_eligible(file, &worth)?;
         let mut module = create_module(memory.memory_handle(), &[])?;
-        let (ptrs, code_bytes) = compile_functions(file, &mut module, &worth, &fast)?;
+        let (ptrs, raw_bytes) = compile_functions(file, &mut module, &worth, &fast)?;
         drop(module);
+        let code_bytes = raw_bytes.max(memory.allocated_bytes());
+        if code_bytes > MO_LIMIT_JIT_CODE_BYTES as usize {
+            return Err(JitError::CodeBudgetExceeded(code_bytes));
+        }
         let code_ptrs = ptrs
             .into_iter()
             .map(|addr| AtomicUsize::new(if addr == 0 { NOT_COMPILABLE } else { addr }))
@@ -240,9 +261,12 @@ impl CompiledJitImage {
                 .iter()
                 .map(|def| eligible(def.kind) && !def.spec_code)
                 .collect();
-            match fast_call_eligible(file, &all_eligible) {
-                Ok(fast) => state.fast_eligible = Some(fast),
-                Err(_) => {
+            let fast_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fast_call_eligible(file, &all_eligible)
+            }));
+            match fast_res {
+                Ok(Ok(fast)) => state.fast_eligible = Some(fast),
+                Ok(Err(_)) | Err(_) => {
                     state.exhausted = true;
                     self.code_ptrs[idx].store(NOT_COMPILABLE, Ordering::Release);
                     return false;
@@ -252,46 +276,66 @@ impl CompiledJitImage {
         let Some(fast_eligible) = state.fast_eligible.as_deref() else {
             return false;
         };
-        let Ok(batch) = collect_lazy_batch(file, idx, fast_eligible, &self.code_ptrs) else {
-            self.code_ptrs[idx].store(NOT_COMPILABLE, Ordering::Release);
-            return false;
-        };
         let compiled_so_far = self.compiled_functions.load(Ordering::Relaxed);
-        if compiled_so_far.saturating_add(batch.len()) > MO_LIMIT_JIT_FUNCTIONS as usize {
-            state.exhausted = true;
-            self.code_ptrs[idx].store(NOT_COMPILABLE, Ordering::Release);
-            return false;
-        }
-        let existing_bytes = self.code_bytes.load(Ordering::Relaxed);
-        match compile_lazy_batch(
-            file,
-            &self.memory,
-            &batch,
-            fast_eligible,
-            &self.code_ptrs,
-            &state.fast_ptrs,
-            existing_bytes,
-        ) {
-            Ok((entries, new_total_bytes)) => {
+        let max_batch = (MO_LIMIT_JIT_FUNCTIONS as usize).saturating_sub(compiled_so_far);
+        let batch = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            collect_lazy_batch(file, idx, fast_eligible, &self.code_ptrs, max_batch)
+        })) {
+            Ok(Ok(batch)) => batch,
+            Ok(Err(JitError::TooManyFunctions(_))) | Err(_) => {
+                state.exhausted = true;
+                self.code_ptrs[idx].store(NOT_COMPILABLE, Ordering::Release);
+                return false;
+            }
+            Ok(Err(_)) => {
+                self.code_ptrs[idx].store(NOT_COMPILABLE, Ordering::Release);
+                return false;
+            }
+        };
+        let existing_bytes = self
+            .code_bytes
+            .load(Ordering::Relaxed)
+            .max(self.memory.allocated_bytes());
+        let compile_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            compile_lazy_batch(
+                file,
+                &self.memory,
+                &batch,
+                fast_eligible,
+                &self.code_ptrs,
+                &state.fast_ptrs,
+                existing_bytes,
+            )
+        }));
+        match compile_res {
+            Ok(Ok((entries, new_total_bytes))) => {
                 for entry in entries {
                     if let Some(fp) = entry.fast_ptr {
                         state.fast_ptrs[entry.fn_idx] = fp;
                     }
                     self.code_ptrs[entry.fn_idx].store(entry.std_ptr, Ordering::Release);
                 }
-                self.code_bytes.store(new_total_bytes, Ordering::Relaxed);
+                let tracked = new_total_bytes.max(self.memory.allocated_bytes());
+                self.code_bytes.store(tracked, Ordering::Relaxed);
                 self.compiled_functions
                     .fetch_add(batch.len(), Ordering::Relaxed);
                 self.can_enter(function)
             }
-            Err(JitError::CodeBudgetExceeded(_) | JitError::TooManyFunctions(_)) => {
+            Ok(Err(JitError::CodeBudgetExceeded(_) | JitError::TooManyFunctions(_))) | Err(_) => {
+                self.code_bytes
+                    .store(self.memory.allocated_bytes(), Ordering::Relaxed);
                 state.exhausted = true;
                 for &fn_idx in &batch {
                     self.code_ptrs[fn_idx].store(NOT_COMPILABLE, Ordering::Release);
                 }
                 false
             }
-            Err(_) => {
+            Ok(Err(_)) => {
+                let tracked = self.memory.allocated_bytes();
+                self.code_bytes.store(tracked, Ordering::Relaxed);
+                if tracked >= MO_LIMIT_JIT_CODE_BYTES as usize {
+                    state.exhausted = true;
+                }
                 for &fn_idx in &batch {
                     self.code_ptrs[fn_idx].store(NOT_COMPILABLE, Ordering::Release);
                 }
@@ -567,7 +611,10 @@ fn is_scalar_compute_opcode(op: Opcode) -> bool {
     )
 }
 
-fn fast_call_eligible(file: &BytecodeFile, worth: &[bool]) -> Result<Vec<bool>, LoadError> {
+pub(crate) fn fast_call_eligible(
+    file: &BytecodeFile,
+    worth: &[bool],
+) -> Result<Vec<bool>, LoadError> {
     let n = file.functions.len();
     let mut fast = vec![false; n];
     let mut call_edges: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -629,18 +676,22 @@ fn fast_call_eligible(file: &BytecodeFile, worth: &[bool]) -> Result<Vec<bool>, 
         }
         fast[i] = ok;
     }
-    loop {
-        let mut changed = false;
-        for i in 0..n {
-            if fast[i] && call_edges[i].iter().any(|&callee| !fast[callee]) {
-                fast[i] = false;
-                changed = true;
-            }
-        }
-        if !changed {
-            return Ok(fast);
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (caller, callees) in call_edges.iter().enumerate() {
+        for &callee in callees {
+            callers[callee].push(caller);
         }
     }
+    let mut queue: Vec<usize> = (0..n).filter(|&i| !fast[i]).collect();
+    while let Some(bad) = queue.pop() {
+        for &caller in &callers[bad] {
+            if fast[caller] {
+                fast[caller] = false;
+                queue.push(caller);
+            }
+        }
+    }
+    Ok(fast)
 }
 
 pub(crate) fn fast_call_signature(
@@ -743,7 +794,13 @@ fn collect_lazy_batch(
     root: usize,
     fast_eligible: &[bool],
     code_ptrs: &[AtomicUsize],
-) -> Result<Vec<usize>, LoadError> {
+    max_batch: usize,
+) -> Result<Vec<usize>, JitError> {
+    if max_batch == 0 {
+        return Err(JitError::TooManyFunctions(
+            (MO_LIMIT_JIT_FUNCTIONS as usize).saturating_add(1),
+        ));
+    }
     let mut seen = BTreeSet::new();
     let mut pending = Vec::new();
     seen.insert(root);
@@ -760,6 +817,11 @@ fn collect_lazy_batch(
                     && code_ptrs[callee].load(Ordering::Acquire) == UNCOMPILED
                     && seen.insert(callee)
                 {
+                    if seen.len() > max_batch {
+                        return Err(JitError::TooManyFunctions(
+                            (MO_LIMIT_JIT_FUNCTIONS as usize).saturating_add(1),
+                        ));
+                    }
                     pending.push(callee);
                 }
             }

@@ -47,11 +47,21 @@ impl WorkerRuntime<'_, '_, '_> {
         if !need_cur && !need_old {
             return;
         }
-        let limits = self.root_limits;
+        let init_limits = crate::Limits {
+            heap_size: self
+                .root_limits
+                .heap_size
+                .min(mo_def::limits::MO_LIMIT_UPGRADE_RESTART_HEAP as usize),
+            ..self.root_limits
+        };
+        let init_budget = Some(mo_def::limits::MO_LIMIT_UPGRADE_RESTART_WORK);
         let new_cur = if need_cur {
-            let Ok(img) =
-                Image::init_worker(cur_s.file.clone(), Arc::clone(&cur_s.decoded), limits)
-            else {
+            let Ok(img) = Image::init_worker(
+                cur_s.file.clone(),
+                Arc::clone(&cur_s.decoded),
+                init_limits,
+                init_budget,
+            ) else {
                 return;
             };
             CodeGeneration::from_shared(&cur_s, img)
@@ -68,9 +78,14 @@ impl WorkerRuntime<'_, '_, '_> {
                 {
                     Some(local_old.clone_shallow())
                 } else {
-                    Image::init_worker(old_s.file.clone(), Arc::clone(&old_s.decoded), limits)
-                        .ok()
-                        .map(|img| CodeGeneration::from_shared(&old_s, img))
+                    Image::init_worker(
+                        old_s.file.clone(),
+                        Arc::clone(&old_s.decoded),
+                        init_limits,
+                        init_budget,
+                    )
+                    .ok()
+                    .map(|img| CodeGeneration::from_shared(&old_s, img))
                 }
             }
         };

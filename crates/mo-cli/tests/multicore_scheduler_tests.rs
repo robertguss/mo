@@ -1331,3 +1331,92 @@ fn multicore_unified_parity_max_work_and_unused_fake_tests() -> Result<(), Box<d
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn incoming_monitor_limit_blocks_cross_watcher_flood_on_single_target() -> Result<(), Box<dyn Error>>
+{
+    let dir = temp_dir("incoming-monitors")?;
+    let src = dir.join("incoming-monitors.mo");
+    fs::write(
+        &src,
+        r#"module IncomingMonitors
+use Process
+
+fn discard[A, E](r: Result(A, E)) : Unit
+  case r
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+
+fn main(procs: Processes, console: Console) : Unit
+  target = Process.spawn[Int](procs, fn(mb)
+    discard(mb.receive(5.seconds))
+  end) or stop "spawn target"
+
+  (done_pid, done_mb) = Processes.open_mailbox[Int](procs, 16) or stop "done_mb"
+
+  w1 = Process.spawn[Int](procs, fn(mb)
+    var i = 0
+    while i < 600
+      _ = Process.monitor(procs, mb, target) or stop "w1 monitor failed early"
+      i = i + 1
+    end
+    discard(done_pid.send(600))
+    discard(mb.receive(5.seconds))
+  end) or stop "spawn w1"
+
+  w1_done = done_mb.receive(5.seconds) or stop "wait w1"
+  if w1_done != 600
+    stop "w1 count mismatch"
+  end
+
+  _ = Process.spawn[Int](procs, fn(mb)
+    var attached = 0
+    var rejected = false
+    var i = 0
+    while i < 500
+      case Process.monitor(procs, mb, target)
+        Ok(_): attached = attached + 1
+        Error(Process.TooManyMonitors):
+          rejected = true
+          break
+        Error(_): stop "unexpected monitor error"
+      end
+      i = i + 1
+    end
+    if rejected
+      discard(done_pid.send(attached))
+    else
+      discard(done_pid.send(-1))
+    end
+  end) or stop "spawn w2"
+
+  w2_attached = done_mb.receive(5.seconds) or stop "wait w2"
+  if w2_attached != 424
+    stop "expected 424 monitors before TooManyMonitors, got #{w2_attached}"
+  end
+  discard(w1.send(0))
+  discard(target.send(0))
+  console.print("incoming-monitor-cap-ok")
+end
+"#,
+    )?;
+    for sched in ["1", "2"] {
+        let out = Command::new(mo_bin())
+            .args(["run", "--schedulers", sched, src.to_str().unwrap_or("")])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "incoming-monitors --schedulers {sched} failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "incoming-monitor-cap-ok"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

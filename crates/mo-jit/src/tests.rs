@@ -307,3 +307,100 @@ fn eager_enforces_function_limit_and_repeated_drop_reclaims_cleanly() {
         Err(JitError::TooManyFunctions(n)) if n == count
     ));
 }
+
+#[test]
+fn bounded_memory_enforces_page_rounded_budget_and_tracks_aborted_allocs() {
+    use cranelift_jit::{BranchProtection, JITMemoryKind};
+
+    let page = crate::memory::page_size_bytes();
+    let exec = crate::Executable::with_budget(page * 2);
+    let mut handle = exec.memory_handle();
+
+    assert!(handle.allocate(128, 16, JITMemoryKind::Executable).is_ok());
+    assert_eq!(exec.allocated_bytes(), page);
+
+    assert!(handle.finalize(BranchProtection::None).is_ok());
+    assert_eq!(exec.allocated_bytes(), page);
+
+    assert!(handle.allocate(128, 16, JITMemoryKind::Executable).is_ok());
+    assert_eq!(exec.allocated_bytes(), page * 2);
+
+    let err = handle.allocate(128, 16, JITMemoryKind::ReadOnly);
+    assert!(err.is_err());
+    assert_eq!(exec.allocated_bytes(), page * 2);
+    drop(handle);
+    assert_eq!(exec.allocated_bytes(), page * 2);
+}
+
+#[test]
+fn fast_call_eligible_deep_chain_is_linear_and_lazy_batch_stops_at_limit() {
+    let n = 4096usize;
+    let types = TypeTable::finish(vec![scalar_type(TypeKind::Int)], Vec::new()).expect("types");
+    let param = ParameterDef {
+        ty: 0,
+        ownership: ParamOwnership::Owned,
+    };
+    let mut strings = vec!["Main".to_string()];
+    let mut functions = Vec::with_capacity(n);
+    for i in 0..n {
+        strings.push(format!("Main.f{i}"));
+        let code = if i + 1 < n {
+            [
+                op(Opcode::Call, 1, &[1, (i + 1) as u32, 0]),
+                op(Opcode::Ret, 0, &[1]),
+            ]
+            .concat()
+        } else {
+            [op(Opcode::AddInt, 0, &[1, 0, 0]), op(Opcode::Ret, 0, &[1])].concat()
+        };
+        functions.push(FunctionDef {
+            name: (i + 1) as u32,
+            module: 0,
+            kind: FunctionKind::Function,
+            spec_code: false,
+            parameters: vec![param],
+            result_type: 0,
+            capture_types: Vec::new(),
+            register_types: vec![0, 0],
+            code,
+        });
+    }
+    let raw = BytecodeFile {
+        header: Header {
+            magic: BYTECODE_MAGIC,
+            major: BYTECODE_MAJOR,
+            minor: BYTECODE_MINOR,
+            flags: BYTECODE_FLAGS_NONE,
+            checksum: 0,
+        },
+        program_checksum: 0,
+        strings,
+        types,
+        constants: Vec::new(),
+        globals: Vec::new(),
+        init: Vec::new(),
+        functions,
+        code_offsets: Vec::new(),
+        modules: vec![ModuleDef {
+            name: 0,
+            capability_mask: 0,
+            types: Vec::new(),
+            functions: (0..n as u32).collect(),
+            globals: Vec::new(),
+        }],
+        files: Vec::new(),
+        debug: vec![empty_debug(); n],
+        services: Vec::new(),
+    };
+    let verified = mo_bytecode::verify_file(&raw).expect("verify");
+    let mut worth = vec![true; n];
+    worth[n - 1] = false;
+    let start = std::time::Instant::now();
+    let fast = crate::compiler::fast_call_eligible(&verified, &worth).expect("fast eligible");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "fast_call_eligible took {:?}",
+        start.elapsed()
+    );
+    assert!(fast.iter().all(|&f| !f));
+}

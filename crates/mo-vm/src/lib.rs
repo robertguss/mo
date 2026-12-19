@@ -492,6 +492,7 @@ impl Image {
         file: VerifiedBytecode,
         decoded: Arc<DecodedCache>,
         limits: Limits,
+        max_steps: Option<u64>,
     ) -> Result<Self, Box<Defect>> {
         let MaterializedConstants {
             image_heap,
@@ -513,7 +514,7 @@ impl Image {
             trace: None,
         };
         let init_fns: Vec<u32> = image.file.init.clone();
-        let mut budget = None;
+        let mut budget = max_steps;
         for fn_idx in init_fns {
             match run_init_function(&mut image, limits, fn_idx, &mut budget) {
                 Outcome::Returned(_) => {}

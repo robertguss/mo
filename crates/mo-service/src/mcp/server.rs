@@ -297,7 +297,7 @@ impl ProtocolServer {
         let module_hint = crate::store_path::resolve_durable_actor_module(bundle, actor_name);
         let (mut cand_image, cand_service) = load_service_image_with_hint(
             wire,
-            mo_vm::Limits::default(),
+            self.service.limits(),
             Some(actor_name),
             module_hint.as_deref(),
             Some(&meta.schema),

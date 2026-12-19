@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 
 use mo_def::limits::{MO_LIMIT_PROCESS_EXIT_HISTORY, MO_LIMIT_PROCESS_MAILBOX_SIGNALS};
 use mo_heap::HeapBudget;
@@ -27,7 +27,7 @@ pub(crate) struct CoordState {
     pub(crate) monitors: HashMap<u64, MonitorEntry>,
     pub(crate) last_exit_reasons: HashMap<u64, ChargedExitReason>,
     pub(crate) exit_history_order: VecDeque<u64>,
-    pub(crate) bound_caps: Vec<Arc<ProcessesCap>>,
+    pub(crate) bound_caps: Vec<Weak<ProcessesCap>>,
     pub(crate) live_children: usize,
     pub(crate) next_pid: u64,
     pub(crate) next_mailbox_id: u64,
@@ -78,20 +78,25 @@ impl CoordState {
     }
 
     pub(crate) fn track_bound_cap(&mut self, cap: &Arc<ProcessesCap>) {
+        if self.bound_caps.len() >= 64 {
+            self.bound_caps.retain(|w| w.strong_count() > 0);
+        }
         let ptr = Arc::as_ptr(cap);
-        if !self.bound_caps.iter().any(|c| Arc::as_ptr(c) == ptr) {
-            self.bound_caps.push(Arc::clone(cap));
+        if !self.bound_caps.iter().any(|w| w.as_ptr() == ptr) {
+            self.bound_caps.push(Arc::downgrade(cap));
         }
     }
 
     pub(crate) fn reset_bound_caps(&mut self, scheduler_id: u64) {
-        for cap in self.bound_caps.drain(..) {
-            let _ = cap.scheduler_id.compare_exchange(
-                scheduler_id,
-                0,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+        for weak in self.bound_caps.drain(..) {
+            if let Some(cap) = weak.upgrade() {
+                let _ = cap.scheduler_id.compare_exchange(
+                    scheduler_id,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
         }
     }
 
@@ -686,5 +691,39 @@ impl CoordState {
             .collect();
         pids.sort_unstable();
         pids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn bound_caps_prunes_dead_weak_refs_and_resets_live_caps() {
+        let mut st = CoordState::new(0, 1, HeapBudget::new(1024 * 1024));
+        for _ in 0..200 {
+            let dead = Arc::new(ProcessesCap {
+                scheduler_id: AtomicU64::new(7),
+                simulated_seed: None,
+                budget: super::super::types::ChildBudget::root(),
+            });
+            st.track_bound_cap(&dead);
+        }
+        let live = Arc::new(ProcessesCap {
+            scheduler_id: AtomicU64::new(7),
+            simulated_seed: None,
+            budget: super::super::types::ChildBudget::root(),
+        });
+        st.track_bound_cap(&live);
+        st.track_bound_cap(&live);
+        assert!(
+            st.bound_caps.len() <= 65,
+            "dead weak refs were not pruned: {}",
+            st.bound_caps.len()
+        );
+        st.reset_bound_caps(7);
+        assert_eq!(live.scheduler_id.load(Ordering::Acquire), 0);
+        assert!(st.bound_caps.is_empty());
     }
 }

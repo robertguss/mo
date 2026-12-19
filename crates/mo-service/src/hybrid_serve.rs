@@ -710,11 +710,15 @@ fn extract_generation(
     })
 }
 
-fn load_generation_image(wire: &[u8], engine: mo_vm::Engine) -> Result<Image, String> {
+fn load_generation_image(
+    wire: &[u8],
+    limits: Limits,
+    engine: mo_vm::Engine,
+) -> Result<Image, String> {
     let bc = load_bytecode(wire).map_err(|e| format!("bytecode failed verification: {e}"))?;
     let init_limits = Limits {
-        heap_size: MO_LIMIT_UPGRADE_RESTART_HEAP as usize,
-        ..Limits::default()
+        heap_size: limits.heap_size.min(MO_LIMIT_UPGRADE_RESTART_HEAP as usize),
+        ..limits
     };
     let mut image =
         Image::init_bounded(bc, init_limits, MO_LIMIT_UPGRADE_RESTART_WORK).map_err(|b| {
@@ -1349,7 +1353,7 @@ pub fn run_serve_hybrid(
         Arc::clone(&listener_pool),
     );
 
-    let scheduler_image = match load_generation_image(&initial_gen.wire, opts.engine) {
+    let scheduler_image = match load_generation_image(&initial_gen.wire, opts.limits, opts.engine) {
         Ok(img) => img,
         Err(msg) => {
             let _ = writeln!(errors, "error E1409: {msg}");
@@ -1710,7 +1714,8 @@ end
         let actors = extract_durable_actors(&v1_bundle, compiled.image.file());
         assert_eq!(actors.len(), 2);
 
-        let sched_v1 = load_generation_image(&v1_wire, engine).expect("sched v1");
+        let sched_v1 =
+            load_generation_image(&v1_wire, Limits::default(), engine).expect("sched v1");
         let shared_v1 = sched_v1.shared_native_code();
         let v1_ptr = shared_v1.ptr_id();
 
@@ -1885,7 +1890,8 @@ end
         assert_ne!(v2_ptr, s.v1_ptr);
 
         let mut mismatch_img =
-            load_generation_image(&s.v1_wire, mo_vm::Engine::Jit).expect("v1 img");
+            load_generation_image(&s.v1_wire, Limits::default(), mo_vm::Engine::Jit)
+                .expect("v1 img");
         assert!(!mismatch_img.attach_shared_native(&v2_shared));
 
         s.coord.prepare_activation().expect("stage peer Beta");

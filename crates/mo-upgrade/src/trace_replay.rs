@@ -129,8 +129,12 @@ pub(crate) fn compile_trace_source(
     };
     let bc = load_bytecode(&wire)
         .map_err(|e| format!("compiled bytecode does not load: {}", e.reason))?;
-    let image = Image::init(bc, Limits::default())
-        .map_err(|boxed| format!("compiled program could not start: {}", boxed.1.reason))?;
+    let image = Image::init_bounded(
+        bc,
+        Limits::default(),
+        mo_def::limits::MO_LIMIT_UPGRADE_RESTART_WORK,
+    )
+    .map_err(|boxed| format!("compiled program could not start: {}", boxed.1.reason))?;
     Ok((image, wire))
 }
 

@@ -1052,7 +1052,11 @@ fn compile_revision(
             None,
         ));
     };
-    let Ok(img) = Image::init(bc, Limits::default()) else {
+    let Ok(img) = Image::init_bounded(
+        bc,
+        Limits::default(),
+        mo_def::limits::MO_LIMIT_UPGRADE_RESTART_WORK,
+    ) else {
         return Err(OfflineRefusal::new(
             "revised_program",
             "REVISED's compiled program could not start",
@@ -1258,7 +1262,11 @@ pub fn run_replay(opts: &ReplayOptions<'_>, output: &mut dyn Write, errors: &mut
             );
         }
     };
-    let image = match Image::init(bc, Limits::default()) {
+    let image = match Image::init_bounded(
+        bc,
+        Limits::default(),
+        mo_def::limits::MO_LIMIT_UPGRADE_RESTART_WORK,
+    ) {
         Ok(img) => img,
         Err(box_err) => {
             let (bc_err, defect) = *box_err;
@@ -1780,18 +1788,24 @@ pub fn run_query(opts: &QueryOptions<'_>, output: &mut dyn Write, errors: &mut d
             );
         }
     };
-    let image = match Image::init(bc, Limits::default()) {
-        Ok(img) => img,
-        Err(box_err) => {
-            let (bc_err, defect) = *box_err;
-            let _ = write!(errors, "bug: {}", render_defect_raw(&bc_err, &defect));
-            let _ = errors.flush();
-            if opts.json {
-                let _ = write_totals_line(output, 0, 0, 70);
+    let (image, init_remaining) =
+        match Image::init_bounded_remaining(bc, opts.limits, opts.max_work) {
+            Ok(pair) => pair,
+            Err(box_err) => {
+                let (bc_err, mut defect) = *box_err;
+                if defect.limit_name == Some("--max-work") {
+                    defect.reason = "running out of work".to_string();
+                    defect.limit = opts.max_work.min(usize::MAX as u64) as usize;
+                    return emit_query_stop(opts, Some(&bc_err), &defect, output, errors);
+                }
+                let _ = write!(errors, "bug: {}", render_defect_raw(&bc_err, &defect));
+                let _ = errors.flush();
+                if opts.json {
+                    let _ = write_totals_line(output, 0, 0, 70);
+                }
+                return 70;
             }
-            return 70;
-        }
-    };
+        };
 
     let input = match prefetched_input {
         Some(i) => i,
@@ -1873,7 +1887,7 @@ pub fn run_query(opts: &QueryOptions<'_>, output: &mut dyn Write, errors: &mut d
         return emit_query_stop(opts, Some(file), &defect, output, errors);
     }
 
-    let mut remaining = opts.max_work.saturating_add(1);
+    let mut remaining = init_remaining.saturating_add(1);
     let mut keep = || {
         if remaining == 0 {
             false
@@ -2166,5 +2180,68 @@ end
 
         let r_boom = offline_call(&image, 0, 3, &state_bytes, &base_record(false, 3, vec![]));
         assert_eq!(r_boom.outcome.status, OutcomeStatus::Defect);
+    }
+
+    #[test]
+    fn run_query_bounds_looping_global_initializer_by_max_work() {
+        let dir = std::env::temp_dir().join(format!("mo-query-init-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src_path = dir.join("main.mo");
+        let src = r#"module Main
+
+fn spin(n: Int) : Int
+  var i = n
+  while i > 0
+    i = i + 1
+  end
+  i
+end
+
+burn = spin(1)
+
+durable actor Counter
+  state Int = 0
+  calls get
+end
+
+fn get(s: Int, _t: Time) : Int
+  s + burn
+end
+
+fn inspect_state(s: Int) : Int
+  s
+end
+"#;
+        std::fs::write(&src_path, src).expect("write");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let rc = run_query(
+            &QueryOptions {
+                file: src_path.as_os_str().as_encoded_bytes(),
+                function: "inspect_state",
+                data_dir: None,
+                actor: None,
+                artifact: Some(dir.join("missing.moex").as_path()),
+                admin_socket: None,
+                failure_id: 0,
+                recover: false,
+                library: None,
+                json: false,
+                version: "0.9.5",
+                build_digest: [0u8; 32],
+                max_work: 500,
+                limits: Limits::default(),
+            },
+            &mut out,
+            &mut err,
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_ne!(rc, 0, "looping global init must stop within --max-work");
+        let stderr = String::from_utf8_lossy(&err);
+        assert!(
+            stderr.contains("--max-work") || stderr.contains("out of work"),
+            "unexpected stderr: {stderr}"
+        );
     }
 }

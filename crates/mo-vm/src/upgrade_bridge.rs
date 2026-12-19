@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use mo_def::limits::{MO_LIMIT_UPGRADE_RESTART_HEAP, MO_LIMIT_UPGRADE_RESTART_WORK};
+
 use crate::{ActorBackend, Engine, Image, Limits, SharedNativeCode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,8 +77,15 @@ impl UpgradeInput {
             Self::Wire(wire) => PreparedUpgrade::compile(&wire, engine)?,
             Self::Prepared(prepared) => *prepared,
         };
-        let mut image = Image::init(prepared.file, limits)
-            .map_err(|error| format!("failed to initialize upgrade image: {}", error.1.reason))?;
+        let init_limits = Limits {
+            heap_size: limits.heap_size.min(MO_LIMIT_UPGRADE_RESTART_HEAP as usize),
+            ..limits
+        };
+        let mut image =
+            Image::init_bounded(prepared.file, init_limits, MO_LIMIT_UPGRADE_RESTART_WORK)
+                .map_err(|error| {
+                    format!("failed to initialize upgrade image: {}", error.1.reason)
+                })?;
         #[cfg(feature = "jit")]
         {
             image.native = prepared.native;
@@ -282,5 +291,139 @@ impl CodeUpgradeHandle {
             Ok(res) => res,
             Err(_) => Err("live scheduler exited during activation".to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mo_bytecode::{
+        AnchorExpectation, BYTECODE_FLAGS_NONE, BYTECODE_MAGIC, BYTECODE_MAJOR, BYTECODE_MINOR,
+        BytecodeFile, ConstantDef, ConstantValue, DebugEntry, FunctionDef, FunctionKind, GlobalDef,
+        Header, ModuleDef, NO_INDEX, TypeDef, TypeKind, types::TypeTable,
+    };
+    use mo_def::Opcode;
+
+    #[test]
+    fn upgrade_input_init_rejects_looping_global_initializer() {
+        let unit_ty = TypeDef {
+            kind: TypeKind::Unit,
+            parameters: Vec::new(),
+            result: NO_INDEX,
+            function: NO_INDEX,
+            capability: None,
+            name_idx: None,
+            name: None,
+            fields: Vec::new(),
+            cases: Vec::new(),
+            is_reference: false,
+            has_fields: false,
+        };
+        let types = TypeTable::finish(
+            vec![
+                unit_ty.clone(),
+                TypeDef {
+                    kind: TypeKind::Bool,
+                    ..unit_ty
+                },
+            ],
+            Vec::new(),
+        )
+        .expect("types");
+        let code = vec![
+            u32::from(Opcode::Const.number()),
+            1,
+            1,
+            u32::from(Opcode::Branch.number()),
+            1,
+            3,
+            7,
+            u32::from(Opcode::Const.number()),
+            0,
+            0,
+            u32::from(Opcode::SetGlobal.number()),
+            0,
+            0,
+            u32::from(Opcode::Ret.number()),
+            0,
+        ];
+        let raw = BytecodeFile {
+            header: Header {
+                magic: BYTECODE_MAGIC,
+                major: BYTECODE_MAJOR,
+                minor: BYTECODE_MINOR,
+                flags: BYTECODE_FLAGS_NONE,
+                checksum: 0,
+            },
+            program_checksum: 0,
+            strings: vec![
+                "Main".to_string(),
+                "Main.init".to_string(),
+                "Main.g".to_string(),
+            ],
+            types,
+            constants: vec![
+                ConstantDef {
+                    ty: 0,
+                    value: ConstantValue::Immediate64(0u64.to_le_bytes()),
+                },
+                ConstantDef {
+                    ty: 1,
+                    value: ConstantValue::Immediate64(1u64.to_le_bytes()),
+                },
+            ],
+            globals: vec![GlobalDef {
+                ty: 0,
+                name: 2,
+                module: 0,
+            }],
+            init: vec![0],
+            functions: vec![FunctionDef {
+                name: 1,
+                module: 0,
+                kind: FunctionKind::Init,
+                spec_code: false,
+                parameters: Vec::new(),
+                result_type: 0,
+                capture_types: Vec::new(),
+                register_types: vec![0, 1],
+                code,
+            }],
+            code_offsets: Vec::new(),
+            modules: vec![ModuleDef {
+                name: 0,
+                capability_mask: 0,
+                types: Vec::new(),
+                functions: vec![0],
+                globals: vec![0],
+            }],
+            files: Vec::new(),
+            debug: vec![DebugEntry {
+                spans: Vec::new(),
+                names: Vec::new(),
+                text: NO_INDEX,
+                file: NO_INDEX,
+                start: 0,
+                end: 0,
+                subject: NO_INDEX,
+                expectation: AnchorExpectation::NotAnchor,
+                lines: Vec::new(),
+            }],
+            services: Vec::new(),
+        };
+        let verified = mo_bytecode::verify_file(&raw).expect("verify looping init");
+        let prepared = PreparedUpgrade {
+            file: verified,
+            #[cfg(feature = "jit")]
+            native: Default::default(),
+        };
+        let err = UpgradeInput::Prepared(Box::new(prepared))
+            .init(Limits::default(), Engine::Vm)
+            .err()
+            .expect("looping upgrade init must fail within MO_LIMIT_UPGRADE_RESTART_WORK");
+        assert!(
+            err.contains("out of work") || err.contains("budget"),
+            "unexpected error: {err}"
+        );
     }
 }

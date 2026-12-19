@@ -1422,17 +1422,43 @@ fn run_remote_worker(
         h.purge_sync.notify_worker_exit();
     };
 
-    let Ok(cur_img) = Image::init_worker(cur_s.file.clone(), Arc::clone(&cur_s.decoded), limits)
-    else {
+    let init_budget_for = |gen_id: u64| -> (Limits, Option<u64>) {
+        if gen_id > 0 {
+            (
+                Limits {
+                    heap_size: limits
+                        .heap_size
+                        .min(mo_def::limits::MO_LIMIT_UPGRADE_RESTART_HEAP as usize),
+                    ..limits
+                },
+                Some(mo_def::limits::MO_LIMIT_UPGRADE_RESTART_WORK),
+            )
+        } else {
+            (limits, None)
+        }
+    };
+    let (cur_limits, cur_budget) = init_budget_for(cur_s.id);
+    let Ok(cur_img) = Image::init_worker(
+        cur_s.file.clone(),
+        Arc::clone(&cur_s.decoded),
+        cur_limits,
+        cur_budget,
+    ) else {
         finish_worker(&hub, false);
         return;
     };
     let cur_gen = CodeGeneration::from_shared(&cur_s, cur_img);
     drop(cur_s);
     let old_gen = old_s.and_then(|os| {
-        Image::init_worker(os.file.clone(), Arc::clone(&os.decoded), limits)
-            .ok()
-            .map(|img| CodeGeneration::from_shared(&os, img))
+        let (old_limits, old_budget) = init_budget_for(os.id);
+        Image::init_worker(
+            os.file.clone(),
+            Arc::clone(&os.decoded),
+            old_limits,
+            old_budget,
+        )
+        .ok()
+        .map(|img| CodeGeneration::from_shared(&os, img))
     });
     let worker_cs = CodeServer::from_generations(cur_gen, old_gen);
     let Ok(mut worker_host_ctx) = wh.start(Arc::clone(&hub.cancel)) else {
