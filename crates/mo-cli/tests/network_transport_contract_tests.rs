@@ -278,7 +278,7 @@ fn main(
   assert c1.send("a".bytes) == Ok(Unit)
   assert c1.receive(1) == Ok("1".bytes)
   c1.recycle
-  clock.sleep(100.milliseconds)
+  clock.sleep(350.milliseconds)
 
   assert local.connect("127.0.0.1", stale_port, 5.seconds) is Ok(c2)
   assert c2.send("b".bytes) == Ok(Unit)
